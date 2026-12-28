@@ -4,6 +4,7 @@
 //! The catalog/owner authority will issue scoped references and fence deletion;
 //! a digest or physical blob record never grants access to an Agent.
 mod handoff;
+mod inventory;
 mod local;
 mod model_input;
 mod read;
@@ -12,6 +13,10 @@ mod tool;
 #[cfg(any(feature = "sqlite", feature = "network-storage"))]
 pub(crate) use handoff::{HistoricalPeerMedia, PeerMediaRecord};
 pub use handoff::{PeerMediaIntent, PeerMediaOffer};
+pub use inventory::{
+    MediaInventoryEntry, MediaInventoryPage, MediaInventoryRequest, MediaInventorySourceState,
+    MediaInventoryWriterState,
+};
 pub use local::LocalMediaBlobStore;
 pub(crate) use model_input::OriginalMediaReader;
 #[cfg(feature = "sqlite")]
@@ -210,6 +215,19 @@ pub trait MediaBlobStore: Send + Sync {
         source: MediaByteStream,
         max_bytes: Option<u64>,
     ) -> Result<MediaBlob, Error>;
+    /// Optional physical writer closure proof. The default preserves existing
+    /// heterogeneous stores: verified content alone does not prove quiescence.
+    /// An implementing backend must wait for all physical work before attesting.
+    async fn ingest_with_closure(
+        &self,
+        ticket: &MediaStageTicket,
+        source: MediaByteStream,
+        max_bytes: Option<u64>,
+    ) -> Result<(MediaBlob, Option<MediaWriterClosure>), Error> {
+        self.ingest(ticket.incarnation(), source, max_bytes)
+            .await
+            .map(|blob| (blob, None))
+    }
     /// Return only the requested byte interval, checking all touched
     /// immutable manifest chunks before yielding their slices. An adapter
     /// returning unverified storage bytes does not implement this contract.

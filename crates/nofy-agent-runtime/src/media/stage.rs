@@ -2,7 +2,9 @@
 //! tickets. A stage is not a source reference, model-visible object, or
 //! authority to physically delete storage; that requires separate reachability
 //! and writer/read fences in the owning Runtime transaction.
-use super::{MediaBlob, MediaIncarnation};
+use super::{MediaBlob, MediaIncarnation, MediaInventoryPage, MediaInventoryRequest};
+#[cfg(all(test, any(feature = "sqlite", feature = "network-storage")))]
+use super::{MediaInventoryEntry, MediaInventorySourceState, MediaInventoryWriterState};
 use crate::Error;
 use async_trait::async_trait;
 use nofy_tool::runtime::MediaViewProvenance;
@@ -344,8 +346,9 @@ impl MediaStageTicket {
 }
 
 /// Reserved and verified are *not* visible to agents. Abandoned retains the
-/// non-reusable identity, and forbids any later writer acknowledgement; it is
-/// not by itself a physical deletion permit.
+/// non-reusable identity and forbids publication or ordinary late Verify.
+/// A separate physical closure receipt can confirm quiescence without revival;
+/// neither state nor closure alone grants physical deletion.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MediaStageState {
@@ -484,6 +487,47 @@ impl ToolMediaAcceptance {
     }
 }
 
+/// Positive backend acknowledgement after its physical writer has stopped.
+/// Only trusted data-plane adapters may attest this; it is not a model result,
+/// a content hash alone, an expired lease, or a reclamation permit.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaWriterClosure {
+    ticket_digest: String,
+    blob_digest: String,
+}
+
+impl MediaWriterClosure {
+    /// Backend contract: call only after the exact admitted writer has no
+    /// outstanding writes/publication, including detached blocking work.
+    pub fn attest_completed(ticket: &MediaStageTicket, blob: &MediaBlob) -> Result<Self, Error> {
+        ticket.validate()?;
+        blob.validate()?;
+        if blob.incarnation() != ticket.incarnation() {
+            return Err(conflict("writer completion incarnation differs"));
+        }
+        Ok(Self {
+            ticket_digest: crate::system::content_digest(ticket)?,
+            blob_digest: crate::system::content_digest(blob)?,
+        })
+    }
+
+    fn validate_for(&self, ticket: &MediaStageTicket, blob: &MediaBlob) -> Result<(), Error> {
+        if self != &Self::attest_completed(ticket, blob)? {
+            return Err(conflict("writer closure identity differs"));
+        }
+        Ok(())
+    }
+}
+
+/// Missing state means legacy/unknown; Admitted is not evidence of closure.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum MediaWriterLifecycle {
+    Admitted,
+    Closed { receipt: MediaWriterClosure },
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MediaStage {
@@ -493,6 +537,8 @@ pub struct MediaStage {
     mailbox_acceptance: Option<MailboxMediaAcceptance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tool_acceptance: Option<ToolMediaAcceptance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    writer_lifecycle: Option<MediaWriterLifecycle>,
 }
 
 impl MediaStage {
@@ -501,6 +547,19 @@ impl MediaStage {
     }
     pub fn state(&self) -> &MediaStageState {
         &self.state
+    }
+
+    /// Positive physical writer closure, independent of source visibility.
+    pub fn writer_closed(&self) -> bool {
+        matches!(
+            self.writer_lifecycle,
+            Some(MediaWriterLifecycle::Closed { .. })
+        )
+    }
+
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    pub(super) fn writer_admitted(&self) -> bool {
+        self.writer_lifecycle.is_some()
     }
 
     /// A trusted producer can construct the descriptor from a confirmed
@@ -666,6 +725,17 @@ impl MediaStage {
                 return Err(conflict("verified receipt incarnation mismatch"));
             }
         }
+        if let Some(MediaWriterLifecycle::Closed { receipt }) = &self.writer_lifecycle {
+            let blob = match &self.state {
+                MediaStageState::Verified { blob }
+                | MediaStageState::Reachable { blob }
+                | MediaStageState::Abandoned {
+                    verified: Some(blob),
+                } => blob,
+                _ => return Err(conflict("writer closure has no verified blob")),
+            };
+            receipt.validate_for(ticket, blob)?;
+        }
         Ok(())
     }
 }
@@ -744,6 +814,11 @@ pub enum MediaStageCommand {
     /// exact Reserved replay after lost ACK, must never admit a second writer.
     ReserveFresh,
     Verify(MediaBlob),
+    /// Atomically record durable verified bytes and positive backend closure.
+    VerifyClosed {
+        blob: MediaBlob,
+        receipt: MediaWriterClosure,
+    },
     Abandon,
 }
 
@@ -755,12 +830,14 @@ impl MediaStageCommand {
     ) -> Result<MediaStage, Error> {
         ticket.validate()?;
         let Some(mut current) = previous else {
+            let fresh = matches!(&self, Self::ReserveFresh);
             return match self {
                 Self::Reserve | Self::ReserveFresh => Ok(MediaStage {
                     ticket: ticket.clone(),
                     state: MediaStageState::Reserved,
                     mailbox_acceptance: None,
                     tool_acceptance: None,
+                    writer_lifecycle: fresh.then_some(MediaWriterLifecycle::Admitted),
                 }),
                 _ => Err(conflict("original reservation missing")),
             };
@@ -783,6 +860,32 @@ impl MediaStageCommand {
                 MediaStageState::Verified { blob: original }
                 | MediaStageState::Reachable { blob: original },
             ) if &blob == original => {}
+            (Self::VerifyClosed { blob, receipt }, state) => {
+                receipt.validate_for(ticket, &blob)?;
+                match &current.writer_lifecycle {
+                    Some(MediaWriterLifecycle::Admitted) => {}
+                    Some(MediaWriterLifecycle::Closed { receipt: old }) if old == &receipt => {}
+                    _ => return Err(conflict("writer closure requires exact fresh admission")),
+                }
+                current.state = match state {
+                    MediaStageState::Reserved => MediaStageState::Verified { blob },
+                    MediaStageState::Verified { blob: original }
+                    | MediaStageState::Reachable { blob: original }
+                        if original == &blob =>
+                    {
+                        state.clone()
+                    }
+                    MediaStageState::Abandoned { verified }
+                        if verified.as_ref().is_none_or(|original| original == &blob) =>
+                    {
+                        MediaStageState::Abandoned {
+                            verified: Some(blob),
+                        }
+                    }
+                    _ => return Err(conflict("writer closure would replace verified bytes")),
+                };
+                current.writer_lifecycle = Some(MediaWriterLifecycle::Closed { receipt });
+            }
             (Self::Verify(_), _) => {
                 return Err(conflict(
                     "cannot replace or revive verified/abandoned stage",
@@ -801,6 +904,7 @@ impl MediaStageCommand {
                 return Err(conflict("reachable source cannot be abandoned"));
             }
         }
+        current.validate_for(ticket)?;
         Ok(current)
     }
 }
@@ -820,12 +924,14 @@ pub async fn stage_original_bytes(
     if reserved.state() != &MediaStageState::Reserved {
         return Err(conflict("fresh original is not reserved"));
     }
-    let blob = backend
-        .ingest(ticket.incarnation(), source, max_bytes)
+    let (blob, closure) = backend
+        .ingest_with_closure(ticket, source, max_bytes)
         .await?;
-    let verified = catalog
-        .mutate_media_stage(ticket, MediaStageCommand::Verify(blob))
-        .await?;
+    let command = match closure {
+        Some(receipt) => MediaStageCommand::VerifyClosed { blob, receipt },
+        None => MediaStageCommand::Verify(blob),
+    };
+    let verified = catalog.mutate_media_stage(ticket, command).await?;
     verified.validate_for(ticket)?;
     verified.reference()
 }
@@ -849,6 +955,14 @@ pub trait MediaStageCatalog: Send + Sync {
         command: MediaStageCommand,
     ) -> Result<MediaStage, Error>;
     async fn media_stage(&self, ticket: &MediaStageTicket) -> Result<Option<MediaStage>, Error>;
+    /// Native operator/SDK diagnostics only; never exposed as a model tool.
+    async fn media_inventory(
+        &self,
+        request: MediaInventoryRequest,
+    ) -> Result<MediaInventoryPage, Error> {
+        request.validate()?;
+        Err(conflict("native media inventory is unavailable"))
+    }
 }
 #[cfg(all(test, any(feature = "sqlite", feature = "network-storage")))]
 pub(crate) async fn catalog_contract(
@@ -877,6 +991,13 @@ pub(crate) async fn catalog_contract(
     let initial = a.unwrap();
     assert_eq!(initial, b.unwrap());
     assert_eq!(initial.state(), &MediaStageState::Reserved);
+    assert!(!initial.writer_closed());
+    let legacy_payload = serde_json::to_value(&initial).unwrap();
+    assert!(legacy_payload.get("writer_lifecycle").is_none());
+    assert_eq!(
+        serde_json::from_value::<MediaStage>(legacy_payload).unwrap(),
+        initial
+    );
     let wrong = MediaStageTicket {
         writer: MediaIncarnation::new(),
         ..ticket.clone()
@@ -906,6 +1027,23 @@ pub(crate) async fn catalog_contract(
     assert_eq!(
         verified.state(),
         &MediaStageState::Verified { blob: blob.clone() }
+    );
+    assert!(
+        !verified.writer_closed(),
+        "legacy Verify is not closure evidence"
+    );
+    assert!(
+        catalog
+            .mutate_media_stage(
+                &ticket,
+                Command::VerifyClosed {
+                    receipt: MediaWriterClosure::attest_completed(&ticket, &blob).unwrap(),
+                    blob: blob.clone(),
+                }
+            )
+            .await
+            .is_err(),
+        "legacy reservation must not acquire fresh closure"
     );
     assert_eq!(
         catalog
@@ -989,6 +1127,39 @@ async fn physical_ingress_contract(catalog: &dyn MediaStageCatalog, authority: &
     };
     let dir = tempfile::tempdir().unwrap();
     let backend = super::LocalMediaBlobStore::open(&dir.path().join("media")).unwrap();
+    // Existing third-party implementations only implement ingest/read/delete.
+    // The default must preserve content verification without implying closure.
+    struct LegacyBackend<'a>(&'a super::LocalMediaBlobStore);
+    #[async_trait]
+    impl super::MediaBlobStore for LegacyBackend<'_> {
+        async fn ingest(
+            &self,
+            incarnation: &MediaIncarnation,
+            source: super::MediaByteStream,
+            max_bytes: Option<u64>,
+        ) -> Result<MediaBlob, Error> {
+            self.0.ingest(incarnation, source, max_bytes).await
+        }
+        async fn read_range(
+            &self,
+            blob: &MediaBlob,
+            range: std::ops::Range<u64>,
+        ) -> Result<super::MediaByteStream, Error> {
+            self.0.read_range(blob, range).await
+        }
+        async fn delete_incarnation(&self, incarnation: &MediaIncarnation) -> Result<(), Error> {
+            self.0.delete_incarnation(incarnation).await
+        }
+    }
+    let legacy = ticket();
+    let source = Box::pin(futures::stream::iter([Ok(b"legacy".to_vec())]));
+    stage_original_bytes(catalog, &LegacyBackend(&backend), &legacy, source, None)
+        .await
+        .unwrap();
+    let legacy = catalog.media_stage(&legacy).await.unwrap().unwrap();
+    assert!(!legacy.writer_closed());
+    assert!(legacy.reference().is_ok());
+
     let race = ticket();
     let (entered, wait_enter) = oneshot::channel();
     let (resume, wait_resume) = oneshot::channel();
@@ -1020,6 +1191,24 @@ async fn physical_ingress_contract(catalog: &dyn MediaStageCatalog, authority: &
     assert!(duplicate.is_err());
     let verified = first.unwrap();
     assert_eq!(verified.byte_len(), 21);
+    let closed = catalog.media_stage(&race).await.unwrap().unwrap();
+    assert!(closed.writer_closed());
+    let MediaStageState::Verified { blob } = closed.state() else {
+        panic!("expected verified stage")
+    };
+    assert_eq!(
+        catalog
+            .mutate_media_stage(
+                &race,
+                MediaStageCommand::VerifyClosed {
+                    blob: blob.clone(),
+                    receipt: MediaWriterClosure::attest_completed(&race, blob).unwrap(),
+                }
+            )
+            .await
+            .unwrap(),
+        closed
+    );
     assert_eq!(
         catalog
             .media_stage(&race)
@@ -1043,6 +1232,7 @@ async fn physical_ingress_contract(catalog: &dyn MediaStageCatalog, authority: &
     );
     let winning = a.or(b).unwrap();
     assert_eq!(winning.state(), &MediaStageState::Reserved);
+    assert!(!winning.writer_closed());
     assert_eq!(
         catalog.media_stage(&concurrent).await.unwrap(),
         Some(winning)
@@ -1069,6 +1259,321 @@ async fn physical_ingress_contract(catalog: &dyn MediaStageCatalog, authority: &
         catalog.media_stage(&lost).await.unwrap().unwrap().state(),
         &MediaStageState::Reserved
     );
+    assert!(
+        !catalog
+            .media_stage(&lost)
+            .await
+            .unwrap()
+            .unwrap()
+            .writer_closed()
+    );
+
+    // Abandon while a physical stream is alive does not prove quiescence.
+    // When the real backend later finishes, record closure without reviving
+    // the source. The invoking helper must still refuse a reference.
+    let abandoned = ticket();
+    let (entered, wait_enter) = oneshot::channel();
+    let (resume, wait_resume) = oneshot::channel();
+    let delayed = Box::pin(futures::stream::once(async move {
+        entered.send(()).unwrap();
+        wait_resume.await.unwrap();
+        Ok(b"late durable bytes".to_vec())
+    }));
+    let (result, retired) = tokio::join!(
+        stage_original_bytes(catalog, &backend, &abandoned, delayed, None),
+        async {
+            wait_enter.await.unwrap();
+            let retired = catalog
+                .mutate_media_stage(&abandoned, MediaStageCommand::Abandon)
+                .await
+                .unwrap();
+            assert!(!retired.writer_closed());
+            resume.send(()).unwrap();
+            retired
+        }
+    );
+    assert!(
+        result.is_err(),
+        "abandoned bytes must never become a reference"
+    );
+    assert_eq!(
+        retired.state(),
+        &MediaStageState::Abandoned { verified: None }
+    );
+    let closed_retired = catalog.media_stage(&abandoned).await.unwrap().unwrap();
+    assert!(closed_retired.writer_closed());
+    assert!(closed_retired.reference().is_err());
+    let MediaStageState::Abandoned {
+        verified: Some(blob),
+    } = closed_retired.state()
+    else {
+        panic!("late physical receipt missing")
+    };
+    assert_eq!(
+        catalog
+            .mutate_media_stage(
+                &abandoned,
+                MediaStageCommand::VerifyClosed {
+                    blob: blob.clone(),
+                    receipt: MediaWriterClosure::attest_completed(&abandoned, blob).unwrap(),
+                }
+            )
+            .await
+            .unwrap(),
+        closed_retired
+    );
+    let bad = MediaWriterClosure::attest_completed(&abandoned, blob).unwrap();
+    assert!(
+        catalog
+            .mutate_media_stage(
+                &race,
+                MediaStageCommand::VerifyClosed {
+                    blob: blob.clone(),
+                    receipt: bad,
+                }
+            )
+            .await
+            .is_err()
+    );
+
+    // A failed stream or a dropped future is not positive physical closure.
+    let failed = ticket();
+    let error_input = Box::pin(futures::stream::iter([Err(conflict(
+        "injected source failure",
+    ))]));
+    assert!(
+        stage_original_bytes(catalog, &backend, &failed, error_input, None)
+            .await
+            .is_err()
+    );
+    let failed_state = catalog
+        .mutate_media_stage(&failed, MediaStageCommand::Abandon)
+        .await
+        .unwrap();
+    assert!(!failed_state.writer_closed());
+
+    // Force the native create-new publication to fail after streaming and
+    // flushing the temporary file. A storage error is not a close receipt.
+    let blocked = ticket();
+    use super::MediaBlobStore;
+    backend
+        .ingest(
+            blocked.incarnation(),
+            Box::pin(futures::stream::iter([Ok(b"existing".to_vec())])),
+            None,
+        )
+        .await
+        .unwrap();
+    let collision = Box::pin(futures::stream::iter([Ok(b"must not replace".to_vec())]));
+    assert!(
+        stage_original_bytes(catalog, &backend, &blocked, collision, None)
+            .await
+            .is_err()
+    );
+    let blocked_state = catalog
+        .mutate_media_stage(&blocked, MediaStageCommand::Abandon)
+        .await
+        .unwrap();
+    assert!(!blocked_state.writer_closed());
+
+    let cancelled = ticket();
+    let (entered, wait_enter) = oneshot::channel();
+    {
+        let open = Box::pin(futures::stream::once(async move {
+            entered.send(()).unwrap();
+            std::future::pending::<Result<Vec<u8>, Error>>().await
+        }));
+        let pending = stage_original_bytes(catalog, &backend, &cancelled, open, None);
+        tokio::pin!(pending);
+        tokio::select! {
+            result = &mut pending => panic!("writer completed without source: {result:?}"),
+            result = wait_enter => result.unwrap(),
+        }
+        // dropping the in-flight future is intentionally not a receipt
+    }
+    let cancelled_state = catalog
+        .mutate_media_stage(&cancelled, MediaStageCommand::Abandon)
+        .await
+        .unwrap();
+    assert!(!cancelled_state.writer_closed());
+
+    // Simulate a backend that owns a detached asynchronous writer. Dropping
+    // the caller while its ingest is pending must not assert closure, even
+    // when that writer later really publishes a readable immutable blob.
+    struct DetachedBackend {
+        store: super::LocalMediaBlobStore,
+        completed: std::sync::Mutex<Option<oneshot::Sender<MediaBlob>>>,
+    }
+    #[async_trait]
+    impl super::MediaBlobStore for DetachedBackend {
+        async fn ingest(
+            &self,
+            incarnation: &MediaIncarnation,
+            source: super::MediaByteStream,
+            max_bytes: Option<u64>,
+        ) -> Result<MediaBlob, Error> {
+            let store = self.store.clone();
+            let incarnation = incarnation.clone();
+            let completed = self.completed.lock().unwrap().take().unwrap();
+            tokio::spawn(async move {
+                let blob = store.ingest(&incarnation, source, max_bytes).await?;
+                completed.send(blob.clone()).unwrap();
+                Ok(blob)
+            })
+            .await
+            .map_err(|_| conflict("detached test writer join failure"))?
+        }
+        async fn ingest_with_closure(
+            &self,
+            ticket: &MediaStageTicket,
+            source: super::MediaByteStream,
+            max_bytes: Option<u64>,
+        ) -> Result<(MediaBlob, Option<MediaWriterClosure>), Error> {
+            let blob = self.ingest(ticket.incarnation(), source, max_bytes).await?;
+            Ok((
+                blob.clone(),
+                Some(MediaWriterClosure::attest_completed(ticket, &blob)?),
+            ))
+        }
+        async fn read_range(
+            &self,
+            blob: &MediaBlob,
+            range: std::ops::Range<u64>,
+        ) -> Result<super::MediaByteStream, Error> {
+            self.store.read_range(blob, range).await
+        }
+        async fn delete_incarnation(&self, incarnation: &MediaIncarnation) -> Result<(), Error> {
+            self.store.delete_incarnation(incarnation).await
+        }
+    }
+    let detached = ticket();
+    let (completed, wait_completed) = oneshot::channel();
+    let detached_backend = DetachedBackend {
+        store: backend.clone(),
+        completed: std::sync::Mutex::new(Some(completed)),
+    };
+    let (entered, wait_enter) = oneshot::channel();
+    let (release, wait_release) = oneshot::channel();
+    {
+        let source = Box::pin(futures::stream::once(async move {
+            entered.send(()).unwrap();
+            wait_release.await.unwrap();
+            Ok(b"detached physical publish".to_vec())
+        }));
+        let pending = stage_original_bytes(catalog, &detached_backend, &detached, source, None);
+        tokio::pin!(pending);
+        tokio::select! {
+            result = &mut pending => panic!("detached writer completed before release: {result:?}"),
+            result = wait_enter => result.unwrap(),
+        }
+    }
+    let retired = catalog
+        .mutate_media_stage(&detached, MediaStageCommand::Abandon)
+        .await
+        .unwrap();
+    assert!(!retired.writer_closed());
+    release.send(()).unwrap();
+    let blob = wait_completed.await.unwrap();
+    use futures::TryStreamExt;
+    let read = backend
+        .read_range(&blob, 0..blob.byte_len())
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .concat();
+    assert_eq!(read, b"detached physical publish");
+    assert_eq!(
+        catalog.media_stage(&detached).await.unwrap().unwrap(),
+        retired
+    );
+
+    // Query the same native catalog in small pages. No bytes are loaded,
+    // no original row is mutated, and no state is a deletion authorization.
+    assert!(
+        catalog
+            .media_inventory(MediaInventoryRequest {
+                after: None,
+                limit: 0
+            })
+            .await
+            .is_err()
+    );
+    let mut after = None;
+    let mut observed = std::collections::BTreeMap::new();
+    loop {
+        let page = catalog
+            .media_inventory(MediaInventoryRequest {
+                after: after.clone(),
+                limit: 2,
+            })
+            .await
+            .unwrap();
+        assert!(page.entries.len() <= 2);
+        for entry in &page.entries {
+            if let Some(previous) = &after {
+                assert!(entry.incarnation.as_str() > previous.as_str());
+            }
+            assert!(
+                observed
+                    .insert(entry.incarnation.as_str().to_owned(), entry.clone())
+                    .is_none()
+            );
+        }
+        match page.next_after {
+            Some(cursor) => {
+                assert_eq!(page.entries.last().unwrap().incarnation, cursor);
+                after = Some(cursor);
+            }
+            None => break,
+        }
+    }
+    let completed = &observed[race.incarnation().as_str()];
+    assert_eq!(completed.source_state, MediaInventorySourceState::Verified);
+    assert_eq!(completed.writer_state, MediaInventoryWriterState::Closed);
+    assert_eq!(completed.verified_bytes, Some(21));
+    let retired = &observed[abandoned.incarnation().as_str()];
+    assert_eq!(retired.source_state, MediaInventorySourceState::Abandoned);
+    assert_eq!(retired.writer_state, MediaInventoryWriterState::Closed);
+    let unknown = &observed[cancelled.incarnation().as_str()];
+    assert_eq!(unknown.source_state, MediaInventorySourceState::Abandoned);
+    assert_eq!(
+        unknown.writer_state,
+        MediaInventoryWriterState::AdmittedUnclosed
+    );
+    assert_eq!(unknown.verified_bytes, None);
+    assert_eq!(
+        observed[legacy.ticket().incarnation().as_str()].writer_state,
+        MediaInventoryWriterState::AdmittedUnclosed
+    );
+    assert_eq!(
+        catalog.media_stage(&abandoned).await.unwrap().unwrap(),
+        closed_retired
+    );
+}
+
+#[cfg(all(test, any(feature = "sqlite", feature = "network-storage")))]
+async fn inventory_entry(
+    catalog: &dyn MediaStageCatalog,
+    ticket: &MediaStageTicket,
+) -> MediaInventoryEntry {
+    let mut after = None;
+    loop {
+        let page = catalog
+            .media_inventory(MediaInventoryRequest { after, limit: 128 })
+            .await
+            .unwrap();
+        if let Some(entry) = page
+            .entries
+            .into_iter()
+            .find(|entry| &entry.incarnation == ticket.incarnation())
+        {
+            return entry;
+        }
+        after = page.next_after;
+        assert!(after.is_some(), "original missing from native inventory");
+    }
 }
 
 /// Exercise the real queue admission rather than a stand-alone state mock.
@@ -1416,6 +1921,12 @@ pub(crate) async fn publication_contract<
     let delivery = catalog.offer_peer_media(&lease, &offer).await.unwrap();
     assert_eq!(delivery.envelope.address, child_address);
     assert_eq!(delivery.status, InputStatus::Pending);
+    let observed = inventory_entry(catalog, &ticket).await;
+    assert_eq!(observed.source_state, MediaInventorySourceState::Reachable);
+    assert!(
+        observed.indexed_peer_offer,
+        "pending native peer offer remains visible"
+    );
     let repeated = catalog.offer_peer_media(&lease, &offer).await.unwrap();
     assert_eq!(delivery.sequence, repeated.sequence);
     assert_eq!(delivery.digest, repeated.digest);
@@ -1539,6 +2050,11 @@ pub(crate) async fn publication_contract<
     };
     assert_eq!(received_grant.blob().incarnation(), ticket.incarnation());
     assert_eq!(received_grant.reference(), &reference);
+    assert!(
+        inventory_entry(catalog, &ticket)
+            .await
+            .indexed_unreleased_read
+    );
     assert!(matches!(
         catalog
             .hold_context_media(&lease, &received_read)
@@ -1547,6 +2063,8 @@ pub(crate) async fn publication_contract<
         super::MediaReadAdmission::AlreadyHeld
     ));
     catalog.finish_media_read(&received_grant).await.unwrap();
+    // Other holds may remain; a peer pin is not removed by finishing a read.
+    assert!(inventory_entry(catalog, &ticket).await.indexed_peer_offer);
     let sibling_read = super::HistoricalMediaReadRequest::fresh_child(
         sibling_address.clone(),
         reference.clone(),

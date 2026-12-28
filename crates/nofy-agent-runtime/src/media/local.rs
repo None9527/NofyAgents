@@ -179,6 +179,19 @@ impl MediaBlobStore for LocalMediaBlobStore {
         Ok(blob)
     }
 
+    async fn ingest_with_closure(
+        &self,
+        ticket: &MediaStageTicket,
+        source: MediaByteStream,
+        max_bytes: Option<u64>,
+    ) -> Result<(MediaBlob, Option<MediaWriterClosure>), Error> {
+        // Successful ingest awaits flush, sync, descriptor drop, and blocking
+        // durable publish. Error or cancellation yields no closure assertion.
+        let blob = self.ingest(ticket.incarnation(), source, max_bytes).await?;
+        let receipt = MediaWriterClosure::attest_completed(ticket, &blob)?;
+        Ok((blob, Some(receipt)))
+    }
+
     async fn read_range(
         &self,
         blob: &MediaBlob,

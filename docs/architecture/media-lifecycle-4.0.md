@@ -88,6 +88,29 @@ actual writer lifetime; custom stores without a closure proof retain
 the data. Do not convert legacy Reserved/Verified/Abandoned rows to
 closed writers by migration.
 
+Implementation boundary for V4.2:
+
+- The single-use fresh admission persists a writer lifecycle marker. Legacy
+  rows have no marker (unknown); their payload/digest remains unchanged.
+- A trusted data-plane adapter can optionally return a physical completion
+  acknowledgement bound to the exact ticket (authority, store, writer,
+  incarnation, origin) and verified blob manifest. The default adapter
+  method returns verified content only, so third-party stores do not gain
+  a false closure promise.
+- The local adapter attests only after flush, file sync, closing the writer
+  descriptor and awaiting durable create/directory sync. A source error,
+  failed write or dropped future does not synthesize a receipt. This is a
+  trusted adapter contract, not a cryptographic proof that an arbitrary
+  external store actually stopped writing.
+- The existing native stage transaction records VerifyClosed atomically.
+  An Abandon racing with backend completion may keep the verified physical
+  manifest and closure receipt, but remains Abandoned; no reference revives.
+  Missing or mismatched admission, writer, source or bytes cannot be upgraded.
+- Closure is only one prerequisite for any later reconciliation. There is
+  no GC permit, automatic expiry, or physical reclamation here. Legacy and
+  uncertain writers stay retained. Older binaries rejecting the new receipt
+  field fail closed; this is not a claim of downgrade compatibility.
+
 ### V4.3 — bounded diagnostic inventory and native reconciliation
 
 First support bounded, read-only classification of catalog state,
@@ -101,6 +124,17 @@ treated as garbage by age. Reconciliation covers only positively
 abandoned never-published stage and exact completed physical writer
 with no active/uncertain holds. Unknown sources or malformed records
 fail closed.
+
+The initial native diagnostic port is a keyset-paged catalog scan: at
+most one bounded page plus a lookahead record, without loading original
+bytes or mutating records. It validates record and authority identity and
+reports source state, writer state, verified length, and indexed observations
+of unreleased read holds and peer offers. Each query observes only its own
+page; concurrent insertion or updates may change the results. No global
+snapshot or absence of any root is implied. A false index observation never
+authorizes deletion, and the response has no deletion-eligibility flag.
+Unknown or unsupported stores remain explicit. The port is trusted SDK/
+operator diagnostics, not a model tool.
 
 A later explicit native GC permit, if needed, commits a non-revivable
 tombstone and exact incarnation/storage identity in the same authority
@@ -140,3 +174,23 @@ contracts use the same fixture and require their dedicated databases.
 The ordinary Host media suite passed all 16 active tests, and strict
 all-features/all-targets Clippy passed Runtime and Host. No physical
 reclamation was performed.
+
+### V4.2/V4.3 verification evidence (local)
+
+The native shared catalog fixture exercises exact closure, legacy unknown
+state, single admission, abandonment racing completion, dropped/failed
+writes, pagination, indexed read and peer hints, and corrupted record
+rejection. A deterministic detached backend actually publishes bytes
+after its caller is cancelled: the catalog remains Abandoned with no
+closure proof. The finalized Runtime all-features library suite passed
+192 tests (23 ignored); the Host media suite passed all 16 active tests,
+and strict all-targets/all-features Clippy, formatting and repository
+boundary checks passed. The ignored network cases require dedicated
+PostgreSQL/MySQL fixtures and are not claimed as local successes.
+
+Using the real local Qwen4 route, two normal-wire trials retained both
+original images (6,475,703 bytes of source media per request) and
+identified the requested colors correctly. The separate Compact trial
+passed with four physical model calls, one explicit original-image
+recall, and correct first/historical color answers. No raw original
+media was deleted, and diagnostic inventory grants no deletion authority.

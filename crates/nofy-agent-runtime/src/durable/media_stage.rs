@@ -1,7 +1,10 @@
 //! SQLite pre-publication media rows use the original Runtime authority.
 //! There is no separate side database or Agent-facing lookup by digest.
 use super::*;
-use crate::media::{MediaStage, MediaStageCatalog, MediaStageCommand, MediaStageTicket};
+use crate::media::{
+    MediaInventoryEntry, MediaInventoryPage, MediaInventoryRequest, MediaStage, MediaStageCatalog,
+    MediaStageCommand, MediaStageTicket,
+};
 use async_trait::async_trait;
 
 pub(super) fn install(db: &Connection) -> Result<(), Error> {
@@ -311,6 +314,35 @@ impl MediaStageCatalog for SqliteStore {
         }).await
     }
 
+    async fn media_inventory(
+        &self,
+        request: MediaInventoryRequest,
+    ) -> Result<MediaInventoryPage, Error> {
+        request.validate()?;
+        let authority = self.logical_identity().to_owned();
+        self.read_transaction(move |tx| {
+            let mut stmt = tx.prepare("SELECT m.incarnation,m.reference_id,m.digest,m.payload,
+                EXISTS(SELECT 1 FROM agent_runtime_media_reads r WHERE r.incarnation=m.incarnation AND r.released=0),
+                EXISTS(SELECT 1 FROM agent_runtime_media_handoffs h WHERE h.reference_id=m.reference_id)
+                FROM agent_runtime_media_objects m WHERE m.incarnation>?1
+                ORDER BY m.incarnation LIMIT ?2").map_err(db_error)?;
+            let cursor = request.after.as_ref().map_or("", |id| id.as_str());
+            let mut rows = stmt.query(params![cursor, i64::from(request.limit)+1]).map_err(db_error)?;
+            let mut entries = Vec::new();
+            while let Some(row) = rows.next().map_err(db_error)? {
+                let incarnation: String = row.get(0).map_err(db_error)?;
+                let reference_id: String = row.get(1).map_err(db_error)?;
+                let digest: String = row.get(2).map_err(db_error)?;
+                let payload: String = row.get(3).map_err(db_error)?;
+                entries.push(MediaInventoryEntry::from_catalog_row(&authority,
+                    serde_json::from_str(&payload).map_err(db_error)?, &incarnation,
+                    &reference_id, &digest, row.get::<_, bool>(4).map_err(db_error)?,
+                    row.get::<_, bool>(5).map_err(db_error)?)?);
+            }
+            Ok(MediaInventoryPage::bounded(entries, request.limit))
+        }).await
+    }
+
     async fn media_stage(&self, ticket: &MediaStageTicket) -> Result<Option<MediaStage>, Error> {
         self.verify_media_ticket(ticket)?;
         let ticket = ticket.clone();
@@ -347,6 +379,15 @@ mod tests {
             .await
             .unwrap();
         assert!(store.media_stage(&ticket).await.is_err());
+        assert!(
+            store
+                .media_inventory(MediaInventoryRequest {
+                    after: None,
+                    limit: 128
+                })
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

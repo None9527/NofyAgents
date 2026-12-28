@@ -1,7 +1,10 @@
 //! Media stage metadata lives in the same native SQL authority and is
 //! updated under its transaction and original identity check.
 use super::*;
-use crate::media::{MediaStage, MediaStageCatalog, MediaStageCommand, MediaStageTicket};
+use crate::media::{
+    MediaInventoryEntry, MediaInventoryPage, MediaInventoryRequest, MediaStage, MediaStageCatalog,
+    MediaStageCommand, MediaStageTicket,
+};
 use async_trait::async_trait;
 
 impl NetworkRuntimeCore {
@@ -458,6 +461,44 @@ impl MediaStageCatalog for NetworkRuntimeCore {
         };
         tx.commit().await?;
         Ok(committed)
+    }
+
+    async fn media_inventory(
+        &self,
+        request: MediaInventoryRequest,
+    ) -> Result<MediaInventoryPage, Error> {
+        request.validate()?;
+        let mut tx = self.begin().await?;
+        let stmt = self.query(
+            "SELECT m.incarnation,m.reference_id,m.digest,m.payload,
+              CASE WHEN EXISTS(SELECT 1 FROM nofy_runtime_media_reads_v1 r WHERE r.incarnation=m.incarnation AND r.released=0) THEN CAST(1 AS BIGINT) ELSE CAST(0 AS BIGINT) END AS read_hint,
+              CASE WHEN EXISTS(SELECT 1 FROM nofy_runtime_media_handoffs_v1 h WHERE h.reference_id=m.reference_id) THEN CAST(1 AS BIGINT) ELSE CAST(0 AS BIGINT) END AS peer_hint
+              FROM nofy_runtime_media_objects_v1 m WHERE m.incarnation>$1 ORDER BY m.incarnation LIMIT $2",
+            "SELECT m.incarnation,m.reference_id,m.digest,m.payload,
+              CASE WHEN EXISTS(SELECT 1 FROM nofy_runtime_media_reads_v1 r WHERE r.incarnation=m.incarnation AND r.released=0) THEN CAST(1 AS SIGNED) ELSE CAST(0 AS SIGNED) END AS read_hint,
+              CASE WHEN EXISTS(SELECT 1 FROM nofy_runtime_media_handoffs_v1 h WHERE h.reference_id=m.reference_id) THEN CAST(1 AS SIGNED) ELSE CAST(0 AS SIGNED) END AS peer_hint
+              FROM nofy_runtime_media_objects_v1 m WHERE m.incarnation>? ORDER BY m.incarnation LIMIT ?",
+        );
+        let rows = sqlx::query(stmt)
+            .bind(request.after.as_ref().map_or("", |id| id.as_str()))
+            .bind(i64::from(request.limit) + 1)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let mut entries = Vec::with_capacity(rows.len());
+        for row in rows {
+            entries.push(MediaInventoryEntry::from_catalog_row(
+                self.authority_identity(),
+                decode(&row.try_get::<String, _>("payload").map_err(db_error)?)?,
+                &row.try_get::<String, _>("incarnation").map_err(db_error)?,
+                &row.try_get::<String, _>("reference_id").map_err(db_error)?,
+                &row.try_get::<String, _>("digest").map_err(db_error)?,
+                row.try_get::<i64, _>("read_hint").map_err(db_error)? != 0,
+                row.try_get::<i64, _>("peer_hint").map_err(db_error)? != 0,
+            )?);
+        }
+        tx.commit().await?;
+        Ok(MediaInventoryPage::bounded(entries, request.limit))
     }
 
     async fn media_stage(&self, ticket: &MediaStageTicket) -> Result<Option<MediaStage>, Error> {
