@@ -140,9 +140,11 @@ impl NetworkRuntimeCore {
         self.probe_history_catalog().await
     }
     async fn history_trigger_exists(&self, trigger: &str, table: &str) -> Result<bool, Error> {
+        // Both dialects need explicit metadata aliases and canonical text
+        // types: MySQL reports INFORMATION_SCHEMA column names in uppercase.
         let stmt = self.query(
             "SELECT CAST(event_manipulation AS TEXT) AS event_manipulation,CAST(action_timing AS TEXT) AS action_timing,CAST(action_statement AS TEXT) AS action_statement FROM information_schema.triggers WHERE trigger_schema=current_schema() AND trigger_name=$1 AND event_object_table=$2",
-            "SELECT event_manipulation,action_timing,action_statement FROM information_schema.triggers WHERE trigger_schema=DATABASE() AND trigger_name=? AND event_object_table=?",
+            "SELECT CAST(event_manipulation AS CHAR CHARACTER SET utf8mb4) AS event_manipulation,CAST(action_timing AS CHAR CHARACTER SET utf8mb4) AS action_timing,CAST(action_statement AS CHAR CHARACTER SET utf8mb4) AS action_statement FROM information_schema.triggers WHERE trigger_schema=DATABASE() AND trigger_name=? AND event_object_table=?",
         );
         let Some(row) = sqlx::query(stmt)
             .bind(trigger)
@@ -207,7 +209,7 @@ impl NetworkRuntimeCore {
         }
         let stmt = self.query(
             "SELECT CAST(tc.table_name AS TEXT) AS table_name,CAST(kcu.column_name AS TEXT) AS column_name,CAST(ccu.table_name AS TEXT) AS referenced_table_name,CAST(ccu.column_name AS TEXT) AS referenced_column_name,CAST(rc.delete_rule AS TEXT) AS delete_rule FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name=kcu.constraint_name AND tc.constraint_schema=kcu.constraint_schema AND tc.table_name=kcu.table_name JOIN information_schema.referential_constraints rc ON tc.constraint_name=rc.constraint_name AND tc.constraint_schema=rc.constraint_schema JOIN information_schema.constraint_column_usage ccu ON tc.constraint_name=ccu.constraint_name AND tc.constraint_schema=ccu.constraint_schema WHERE tc.constraint_type='FOREIGN KEY' AND tc.table_schema=current_schema() AND tc.table_name IN ('nofy_runtime_history_nodes_v1','nofy_runtime_history_roots_v1')",
-            "SELECT k.table_name,k.column_name,k.referenced_table_name,k.referenced_column_name,r.delete_rule FROM information_schema.key_column_usage k JOIN information_schema.referential_constraints r ON k.constraint_schema=r.constraint_schema AND k.constraint_name=r.constraint_name AND k.table_name=r.table_name WHERE k.table_schema=DATABASE() AND k.referenced_table_name IS NOT NULL AND k.table_name IN ('nofy_runtime_history_nodes_v1','nofy_runtime_history_roots_v1')",
+            "SELECT CAST(k.table_name AS CHAR CHARACTER SET utf8mb4) AS table_name,CAST(k.column_name AS CHAR CHARACTER SET utf8mb4) AS column_name,CAST(k.referenced_table_name AS CHAR CHARACTER SET utf8mb4) AS referenced_table_name,CAST(k.referenced_column_name AS CHAR CHARACTER SET utf8mb4) AS referenced_column_name,CAST(r.delete_rule AS CHAR CHARACTER SET utf8mb4) AS delete_rule FROM information_schema.key_column_usage k JOIN information_schema.referential_constraints r ON k.constraint_schema=r.constraint_schema AND k.constraint_name=r.constraint_name AND k.table_name=r.table_name WHERE k.table_schema=DATABASE() AND k.referenced_table_name IS NOT NULL AND k.table_name IN ('nofy_runtime_history_nodes_v1','nofy_runtime_history_roots_v1')",
         );
         let rows = sqlx::query(stmt)
             .fetch_all(&self.pool)
@@ -262,7 +264,7 @@ impl NetworkRuntimeCore {
         }
         let stmt = self.query(
             "SELECT CAST(tc.constraint_name AS TEXT) AS constraint_name,CAST(kcu.column_name AS TEXT) AS column_name,CAST(kcu.ordinal_position AS BIGINT) AS ordinal_position FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name=kcu.constraint_name AND tc.constraint_schema=kcu.constraint_schema AND tc.table_name=kcu.table_name WHERE tc.table_schema=current_schema() AND tc.table_name='nofy_runtime_history_nodes_v1' AND tc.constraint_type='UNIQUE' ORDER BY tc.constraint_name,kcu.ordinal_position",
-            "SELECT tc.constraint_name,kcu.column_name,kcu.ordinal_position FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name=kcu.constraint_name AND tc.constraint_schema=kcu.constraint_schema AND tc.table_name=kcu.table_name WHERE tc.table_schema=DATABASE() AND tc.table_name='nofy_runtime_history_nodes_v1' AND tc.constraint_type='UNIQUE' ORDER BY tc.constraint_name,kcu.ordinal_position",
+            "SELECT CAST(tc.constraint_name AS CHAR CHARACTER SET utf8mb4) AS constraint_name,CAST(kcu.column_name AS CHAR CHARACTER SET utf8mb4) AS column_name,CAST(kcu.ordinal_position AS SIGNED) AS ordinal_position FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name=kcu.constraint_name AND tc.constraint_schema=kcu.constraint_schema AND tc.table_name=kcu.table_name WHERE tc.table_schema=DATABASE() AND tc.table_name='nofy_runtime_history_nodes_v1' AND tc.constraint_type='UNIQUE' ORDER BY tc.constraint_name,kcu.ordinal_position",
         );
         let mut unique: std::collections::BTreeMap<String, Vec<String>> =
             std::collections::BTreeMap::new();
