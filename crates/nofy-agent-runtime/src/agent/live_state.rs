@@ -129,7 +129,11 @@ impl LiveState {
             messages,
         };
         let mut tail = detached.state.clone();
-        tail.messages = detached.messages[start..].to_vec();
+        tail.messages = detached
+            .messages
+            .get(start..)
+            .ok_or_else(|| crate::Error::Checkpoint("history tail out of bounds".into()))?
+            .to_vec();
         Ok(tail)
     }
     pub(super) fn finish_user_command(
