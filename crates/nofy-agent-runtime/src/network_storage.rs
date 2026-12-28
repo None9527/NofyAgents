@@ -594,6 +594,20 @@ impl NetworkRuntimeCore {
                 .await?;
             return Ok(Some(root.restore(prefix)?));
         }
+        if let Some(head) = root.history_catalog_head.as_ref() {
+            let mut read = self
+                .verify_history_root_with_lock(
+                    tx,
+                    key,
+                    root.checkpoint.revision,
+                    &root.checkpoint.composition,
+                    head,
+                    locked,
+                )
+                .await?;
+            let (messages, _) = read.range(0, head.visible_end()).await?;
+            return Ok(Some(root.restore_catalog(messages)?));
+        }
         let mut checkpoint = root.checkpoint;
         let mut proofs = Vec::new();
         for (source, archive_key) in storage::sources(key, &checkpoint)? {

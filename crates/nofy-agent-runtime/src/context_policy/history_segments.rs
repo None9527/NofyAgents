@@ -138,6 +138,8 @@ pub(crate) struct Root {
     pub(crate) checkpoint: Checkpoint,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) history_head: Option<Head>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) history_catalog_head: Option<super::history_catalog::Head>,
 }
 // Flattening on deserialize routes the nested state through Serde's generic
 // content buffer, which does not preserve JSON numeric map-key decoding (e.g.
@@ -152,6 +154,8 @@ impl<'de> Deserialize<'de> for Root {
             state: RunState,
             #[serde(default)]
             history_head: Option<Head>,
+            #[serde(default)]
+            history_catalog_head: Option<super::history_catalog::Head>,
         }
         let wire = Wire::deserialize(deserializer)?;
         Ok(Self {
@@ -162,6 +166,7 @@ impl<'de> Deserialize<'de> for Root {
                 state: wire.state,
             },
             history_head: wire.history_head,
+            history_catalog_head: wire.history_catalog_head,
         })
     }
 }
@@ -169,9 +174,13 @@ impl Root {
     pub(crate) fn parse(payload: &str) -> Result<Self, Error> {
         let root: Self =
             serde_json::from_str(payload).map_err(|_| invalid("malformed checkpoint envelope"))?;
-        match (root.checkpoint.version, root.history_head.as_ref()) {
-            (1, None) => Ok(root),
-            (2, Some(h))
+        match (
+            root.checkpoint.version,
+            root.history_head.as_ref(),
+            root.history_catalog_head.as_ref(),
+        ) {
+            (1, None, None) => Ok(root),
+            (2, Some(h), None)
                 if h.valid()
                     && root.checkpoint.revision > 0
                     && root
@@ -183,8 +192,44 @@ impl Root {
             {
                 Ok(root)
             }
+            (3, None, Some(head))
+                if root.checkpoint.revision > 0
+                    && root
+                        .checkpoint
+                        .state
+                        .context_progress
+                        .stored_context_sources
+                        .is_empty() =>
+            {
+                head.validate()?;
+                Ok(root)
+            }
             _ => Err(invalid("unsupported or inconsistent storage version")),
         }
+    }
+    /// Full public recovery only. The native catalog reader has already
+    /// checked the actual checkpoint owner/revision/composition and root head,
+    /// and materialized every authorized immutable chunk. Recompute projection
+    /// digests on this cold path instead of trusting a mutable envelope.
+    pub(crate) fn restore_catalog(
+        mut self,
+        mut messages: Vec<Message>,
+    ) -> Result<Checkpoint, Error> {
+        if self.checkpoint.version != 3 || self.history_head.is_some() {
+            return Err(invalid("expected catalog root"));
+        }
+        let head = self
+            .history_catalog_head
+            .take()
+            .ok_or_else(|| invalid("missing catalog root"))?;
+        if u64::try_from(messages.len()).ok() != Some(head.visible_end()) {
+            return Err(invalid("catalog prefix length differs from head"));
+        }
+        messages.append(&mut self.checkpoint.state.messages);
+        self.checkpoint.state.messages = messages;
+        self.checkpoint.version = 1;
+        validate_projections(&self.checkpoint.state, &BTreeSet::new())?;
+        Ok(self.checkpoint)
     }
     pub(crate) fn restore(mut self, prefix: VerifiedPrefix) -> Result<Checkpoint, Error> {
         let head = self
@@ -426,6 +471,7 @@ fn plan_tail(
             root: Root {
                 checkpoint: cp,
                 history_head: None,
+                history_catalog_head: None,
             },
             segment: None,
             proofs,
@@ -494,6 +540,7 @@ fn plan_tail(
         root: Root {
             checkpoint: cp,
             history_head: Some(head),
+            history_catalog_head: None,
         },
         segment,
         proofs,

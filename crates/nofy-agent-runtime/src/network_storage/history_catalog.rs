@@ -477,10 +477,18 @@ impl NetworkRuntimeCore {
         tx: &mut NativeTransaction<'_>,
         key: &str,
         revision: u64,
+        locked: bool,
     ) -> Result<(), Error> {
         self.require_history_foreign_keys(tx).await?;
-        let stmt=self.query("SELECT original_key,revision FROM nofy_runtime_checkpoints_v1 WHERE key_hash=$1 FOR UPDATE",
-            "SELECT original_key,revision FROM nofy_runtime_checkpoints_v1 WHERE key_hash=? FOR UPDATE");
+        let stmt = if locked {
+            self.query("SELECT original_key,revision FROM nofy_runtime_checkpoints_v1 WHERE key_hash=$1 FOR UPDATE",
+                "SELECT original_key,revision FROM nofy_runtime_checkpoints_v1 WHERE key_hash=? FOR UPDATE")
+        } else {
+            self.query(
+                "SELECT original_key,revision FROM nofy_runtime_checkpoints_v1 WHERE key_hash=$1",
+                "SELECT original_key,revision FROM nofy_runtime_checkpoints_v1 WHERE key_hash=?",
+            )
+        };
         let row = sqlx::query(stmt)
             .bind(digest_key(key))
             .fetch_optional(&mut **tx)
@@ -503,7 +511,8 @@ impl NetworkRuntimeCore {
         composition: &str,
         head: &Head,
     ) -> Result<(), Error> {
-        self.history_checkpoint_revision(tx, key, revision).await?;
+        self.history_checkpoint_revision(tx, key, revision, true)
+            .await?;
         let prior = match &head.prefix {
             Some(p) => Some(self.history_node(tx, &p.node).await?),
             None => None,
@@ -557,10 +566,29 @@ impl NetworkRuntimeCore {
         composition: &str,
         expected: &Head,
     ) -> Result<RootRead<'a, 'conn>, Error> {
-        self.history_checkpoint_revision(tx, key, revision).await?;
-        let stmt=self.query(
-            "SELECT checkpoint_owner,revision,composition,lineage,head_node,visible_end FROM nofy_runtime_history_roots_v1 WHERE checkpoint_hash=$1 FOR UPDATE",
-            "SELECT checkpoint_owner,revision,composition,lineage,head_node,visible_end FROM nofy_runtime_history_roots_v1 WHERE checkpoint_hash=? FOR UPDATE");
+        self.verify_history_root_with_lock(tx, key, revision, composition, expected, true)
+            .await
+    }
+    pub(super) async fn verify_history_root_with_lock<'a, 'conn>(
+        &'a self,
+        tx: &'a mut NativeTransaction<'conn>,
+        key: &str,
+        revision: u64,
+        composition: &str,
+        expected: &Head,
+        locked: bool,
+    ) -> Result<RootRead<'a, 'conn>, Error> {
+        self.history_checkpoint_revision(tx, key, revision, locked)
+            .await?;
+        let stmt = if locked {
+            self.query(
+                "SELECT checkpoint_owner,revision,composition,lineage,head_node,visible_end FROM nofy_runtime_history_roots_v1 WHERE checkpoint_hash=$1 FOR UPDATE",
+                "SELECT checkpoint_owner,revision,composition,lineage,head_node,visible_end FROM nofy_runtime_history_roots_v1 WHERE checkpoint_hash=? FOR UPDATE")
+        } else {
+            self.query(
+                "SELECT checkpoint_owner,revision,composition,lineage,head_node,visible_end FROM nofy_runtime_history_roots_v1 WHERE checkpoint_hash=$1",
+                "SELECT checkpoint_owner,revision,composition,lineage,head_node,visible_end FROM nofy_runtime_history_roots_v1 WHERE checkpoint_hash=?")
+        };
         let row = sqlx::query(stmt)
             .bind(digest_key(key))
             .fetch_optional(&mut **tx)

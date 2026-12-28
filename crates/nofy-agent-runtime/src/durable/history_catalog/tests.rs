@@ -253,3 +253,76 @@ fn source_certificate_and_continuation_verified_before_admission() {
     assert!(fork(&tx, &next, next.lineage.clone(), 2).is_err());
     tx.commit().unwrap();
 }
+
+#[test]
+fn version_three_root_restores_logical_checkpoint_only_under_matching_authority() {
+    use crate::context_policy::history_segments::Root;
+    let mut db = fixture();
+    let tx = db.transaction().unwrap();
+    let original = messages("sealed", 9);
+    let tail = messages("live", 2);
+    let mut head = empty("owner");
+    for chunk in original.chunks(3) {
+        head = append(&tx, &head, chunk, vec![]).unwrap();
+    }
+    let logical = Checkpoint {
+        version: 1,
+        revision: 1,
+        composition: "release".into(),
+        state: RunState {
+            messages: original.iter().chain(&tail).cloned().collect(),
+            complete: true,
+            ..Default::default()
+        },
+    };
+    let root = Root {
+        checkpoint: Checkpoint {
+            version: 3,
+            revision: 1,
+            composition: logical.composition.clone(),
+            state: RunState {
+                messages: tail,
+                complete: true,
+                ..Default::default()
+            },
+        },
+        history_head: None,
+        history_catalog_head: Some(head.clone()),
+    };
+    let payload = serde_json::to_string(&root).unwrap();
+    seed_checkpoint(&tx, "owner", 1, "release");
+    tx.execute(
+        "UPDATE agent_runtime_checkpoints SET payload=?1 WHERE key='owner'",
+        [&payload],
+    )
+    .unwrap();
+    // A syntactically valid physical envelope cannot invent relational authority.
+    assert!(crate::durable::decode_checkpoint_payload(&tx, "owner", &payload).is_err());
+    publish_root(&tx, "owner", None, 1, "release", &head).unwrap();
+    let restored = crate::durable::decode_checkpoint_payload(&tx, "owner", &payload).unwrap();
+    assert_eq!(
+        serde_json::to_value(&restored).unwrap(),
+        serde_json::to_value(&logical).unwrap()
+    );
+    assert!(crate::durable::decode_checkpoint_payload(&tx, "missing", &payload).is_err());
+    let mut tampered: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    tampered["composition"] = serde_json::json!("different");
+    assert!(
+        crate::durable::decode_checkpoint_payload(&tx, "owner", &tampered.to_string()).is_err()
+    );
+    tampered["composition"] = serde_json::json!("release");
+    tampered["revision"] = serde_json::json!(2);
+    assert!(
+        crate::durable::decode_checkpoint_payload(&tx, "owner", &tampered.to_string()).is_err()
+    );
+    tampered["revision"] = serde_json::json!(1);
+    tampered["version"] = serde_json::json!(1);
+    assert!(Root::parse(&tampered.to_string()).is_err());
+    tampered["version"] = serde_json::json!(3);
+    tampered["history_head"] = serde_json::json!({"end":9,"digest":"a".repeat(64)});
+    assert!(Root::parse(&tampered.to_string()).is_err());
+    tx.commit().unwrap();
+    let tx = db.transaction().unwrap();
+    let restored = crate::durable::decode_checkpoint_payload(&tx, "owner", &payload).unwrap();
+    assert_eq!(restored.state.messages, logical.state.messages);
+}

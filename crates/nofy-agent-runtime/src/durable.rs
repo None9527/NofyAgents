@@ -30,6 +30,17 @@ pub(crate) fn decode_checkpoint_payload(
         let prefix = load_history_prefix(tx, key, &root.checkpoint.composition, head)?;
         return root.restore(prefix);
     }
+    if let Some(head) = root.history_catalog_head.as_ref() {
+        let read = history_catalog::verify_root(
+            tx,
+            key,
+            root.checkpoint.revision,
+            &root.checkpoint.composition,
+            head,
+        )?;
+        let (messages, _) = read.range(0, head.visible_end())?;
+        return root.restore_catalog(messages);
+    }
     let mut checkpoint = root.checkpoint;
     let mut proofs = Vec::new();
     for (source, archive_key) in storage::sources(key, &checkpoint)? {

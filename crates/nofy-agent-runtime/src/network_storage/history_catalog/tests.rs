@@ -1,5 +1,5 @@
 use super::*;
-use crate::RunState;
+use crate::{RunState, context_policy::history_segments::Root};
 
 fn messages(tag: &str, count: usize) -> Vec<Message> {
     (0..count)
@@ -42,7 +42,16 @@ async fn exercise(url: &str) {
                 .await
                 .unwrap();
         }
-        core.save_checkpoint_raw(&mut tx, &parent, None, cp(1, "old-release"))
+        let mut physical = cp(1, "old-release");
+        physical.version = 3;
+        physical.state.messages = messages("tail", 2);
+        let payload = serde_json::to_string(&Root {
+            checkpoint: physical.clone(),
+            history_head: None,
+            history_catalog_head: Some(head.clone()),
+        })
+        .unwrap();
+        core.save_checkpoint_encoded(&mut tx, &parent, None, physical, payload)
             .await
             .unwrap();
         core.history_publish_root(&mut tx, &parent, None, 1, "old-release", &head)
@@ -64,6 +73,20 @@ async fn exercise(url: &str) {
         let mut tx = core.begin().await.unwrap();
         core.check_lease(&mut tx, &lease).await.unwrap();
         core.check_lease(&mut tx, &child_lease).await.unwrap();
+        let restored = core
+            .load_checkpoint(&mut tx, &parent, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.version, 1);
+        assert_eq!(
+            restored.state.messages,
+            original
+                .iter()
+                .cloned()
+                .chain(messages("tail", 2))
+                .collect::<Vec<_>>()
+        );
         {
             let mut read = core
                 .verify_history_root(&mut tx, &parent, 1, "old-release", &head)
