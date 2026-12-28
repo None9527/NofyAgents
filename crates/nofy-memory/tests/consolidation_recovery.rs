@@ -149,6 +149,24 @@ fn different_consolidation_operations_and_user_write_share_one_scope_gate() {
     );
 }
 
+// Failure injection may renew the lease using the elapsed wall clock before
+// returning. Read the durable expiry rather than guessing that two seconds
+// suffice on every platform/CI runner.
+fn persisted_consolidation_expiry(root: &std::path::Path, operation: OperationId) -> i64 {
+    let scope = UnifiedMemoryLayout::new(root).personal_scope();
+    let db = rusqlite::Connection::open_with_flags(
+        scope.state_database(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    db.query_row(
+        "SELECT lease_until FROM operation_claims WHERE operation_id = ?1",
+        [operation.as_uuid().to_string()],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
 #[test]
 fn every_phase_resumes_the_same_frozen_operation() {
     for point in [
@@ -162,8 +180,19 @@ fn every_phase_resumes_the_same_frozen_operation() {
             engine.execute(&plan, ConsolidationMode::Active, "worker-a", 100, Some(point)),
             Err(ConsolidationError::Injected(actual)) if actual == point
         ));
+        let expiry = persisted_consolidation_expiry(&temp.path().join("memory"), plan.operation_id);
+        assert!(matches!(
+            engine.execute(
+                &plan,
+                ConsolidationMode::Active,
+                "worker-b",
+                expiry - 1,
+                None
+            ),
+            Err(ConsolidationError::Leased)
+        ));
         let receipt = engine
-            .execute(&plan, ConsolidationMode::Active, "worker-b", 102, None)
+            .execute(&plan, ConsolidationMode::Active, "worker-b", expiry, None)
             .unwrap();
         assert_eq!(receipt.operation_id, plan.operation_id);
         assert_eq!(receipt.phase, OperationPhase::Completed);
@@ -298,8 +327,9 @@ fn rename_resumes_after_the_source_was_committed() {
             ConsolidationKillPoint::CanonicalCommitted
         ))
     ));
+    let expiry = persisted_consolidation_expiry(&temp.path().join("memory"), plan.operation_id);
     let receipt = engine
-        .execute(&plan, ConsolidationMode::Active, "worker-b", 102, None)
+        .execute(&plan, ConsolidationMode::Active, "worker-b", expiry, None)
         .unwrap();
     assert_eq!(receipt.phase, OperationPhase::Completed);
     assert!(!scope.topics_directory().join("old.md").exists());
