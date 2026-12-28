@@ -1,6 +1,7 @@
 //! Explicit SQLite persistence. Default runtime users do not load SQLite or
 //! discover a database. Checkpoints and lease fences commit in one transaction.
 use crate::{Checkpoint, Checkpointer, Error};
+pub(crate) mod history_catalog;
 pub mod placement;
 pub mod retention;
 pub mod transport;

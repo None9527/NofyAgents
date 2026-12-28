@@ -11,6 +11,7 @@ mod approval;
 mod budget;
 mod events;
 mod execution;
+mod history_catalog;
 mod hook;
 mod inventory;
 mod mailbox;

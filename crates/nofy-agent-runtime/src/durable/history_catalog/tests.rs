@@ -1,0 +1,255 @@
+use super::*;
+use crate::{Checkpoint, RunState, system};
+
+fn fixture() -> Connection {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.pragma_update(None, "foreign_keys", true).unwrap();
+    db.execute_batch("CREATE TABLE agent_runtime_checkpoints(key TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL)").unwrap();
+    let tx = db.transaction().unwrap();
+    install(&tx).unwrap();
+    tx.commit().unwrap();
+    db
+}
+fn messages(tag: &str, count: usize) -> Vec<Message> {
+    (0..count)
+        .map(|i| Message::User {
+            content: format!("{tag}-{i}"),
+        })
+        .collect()
+}
+fn seed_checkpoint(tx: &Transaction<'_>, key: &str, revision: u64, composition: &str) {
+    // This fixture exercises the private relational catalog. Production
+    // root-v3 decoding and fencing will bind these two relations atomically.
+    let cp = Checkpoint {
+        version: 1,
+        revision,
+        composition: composition.into(),
+        state: RunState::default(),
+    };
+    tx.execute(
+        "INSERT INTO agent_runtime_checkpoints(key,revision,payload) VALUES(?1,?2,?3)",
+        params![
+            key,
+            signed(revision).unwrap(),
+            serde_json::to_string(&cp).unwrap()
+        ],
+    )
+    .unwrap();
+}
+fn empty(key: &str) -> Head {
+    Head::empty(catalog::lineage_id(key, 1, "initial")).unwrap()
+}
+fn counts(db: &Connection) -> (u64, u64, u64) {
+    db.query_row("SELECT (SELECT count(*) FROM agent_runtime_history_blobs_v1),(SELECT count(*) FROM agent_runtime_history_nodes_v1),(SELECT count(*) FROM agent_runtime_history_roots_v1)",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap()
+}
+
+#[test]
+fn indexed_range_and_partial_fork_never_expose_future_or_sibling() {
+    let mut db = fixture();
+    let tx = db.transaction().unwrap();
+    let mut parent = empty("parent");
+    let original = messages("parent", 12);
+    for chunk in original.chunks(4) {
+        parent = append(&tx, &parent, chunk, vec![]).unwrap();
+    }
+    seed_checkpoint(&tx, "parent", 1, "old-release");
+    publish_root(&tx, "parent", None, 1, "old-release", &parent).unwrap();
+
+    let (actual, stats) = verify_root(&tx, "parent", 1, "old-release", &parent)
+        .unwrap()
+        .range(5, 7)
+        .unwrap();
+    assert_eq!(actual, original[5..7]);
+    assert_eq!(stats.chunks, 1);
+    assert_eq!(stats.nodes, 1);
+    assert!(stats.payload_bytes < serde_json::to_vec(&original).unwrap().len() as u64);
+
+    let child_suffix = messages("child", 3);
+    let clipped = fork(&tx, &parent, catalog::lineage_id("child", 1, "fork-5"), 5).unwrap();
+    let child = append(&tx, &clipped, &child_suffix, vec![]).unwrap();
+    seed_checkpoint(&tx, "child", 1, "new-release");
+    publish_root(&tx, "child", None, 1, "new-release", &child).unwrap();
+    let read = verify_root(&tx, "child", 1, "new-release", &child).unwrap();
+    let (actual, stats) = read.range(3, 8).unwrap();
+    let expected = original[3..5]
+        .iter()
+        .chain(&child_suffix)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+    assert_eq!(stats.chunks, 3);
+    assert!(read.range(3, 9).is_err());
+    assert!(verify_root(&tx, "child", 1, "old-release", &parent).is_err());
+
+    // The child can be forked before its local lineage begins.
+    let grand = fork(&tx, &child, catalog::lineage_id("grand", 1, "fork-2"), 2).unwrap();
+    seed_checkpoint(&tx, "grand", 1, "release");
+    publish_root(&tx, "grand", None, 1, "release", &grand).unwrap();
+    assert_eq!(
+        verify_root(&tx, "grand", 1, "release", &grand)
+            .unwrap()
+            .range(0, 2)
+            .unwrap()
+            .0,
+        original[..2]
+    );
+
+    // Identical content is deduplicated, but its root authority is distinct.
+    let unrelated = append(&tx, &empty("other"), &original[..4], vec![]).unwrap();
+    seed_checkpoint(&tx, "other", 1, "new-release");
+    publish_root(&tx, "other", None, 1, "new-release", &unrelated).unwrap();
+    assert_eq!(counts(&tx), (4, 5, 4));
+    assert!(verify_root(&tx, "other", 1, "new-release", &parent).is_err());
+    assert!(verify_root(&tx, "other", 2, "new-release", &unrelated).is_err());
+    tx.commit().unwrap();
+}
+
+#[test]
+fn catalog_positive_references_and_immutable_updates_fail_closed() {
+    let mut db = fixture();
+    let mut head = empty("owner");
+    let first;
+    {
+        let tx = db.transaction().unwrap();
+        head = append(&tx, &head, &messages("a", 4), vec![]).unwrap();
+        first = head.prefix.clone().unwrap().node;
+        head = append(&tx, &head, &messages("b", 4), vec![]).unwrap();
+        seed_checkpoint(&tx, "owner", 1, "release");
+        publish_root(&tx, "owner", None, 1, "release", &head).unwrap();
+        tx.commit().unwrap();
+    }
+    let referenced_blob: String = db
+        .query_row(
+            "SELECT blob_digest FROM agent_runtime_history_nodes_v1 WHERE node_id=?1",
+            [&first],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        db.execute(
+            "DELETE FROM agent_runtime_history_blobs_v1 WHERE digest=?1",
+            [&referenced_blob]
+        )
+        .is_err()
+    );
+    assert!(
+        db.execute(
+            "DELETE FROM agent_runtime_history_nodes_v1 WHERE node_id=?1",
+            [&first]
+        )
+        .is_err()
+    );
+    assert!(
+        db.execute(
+            "DELETE FROM agent_runtime_history_nodes_v1 WHERE node_id=?1",
+            [&head.prefix.as_ref().unwrap().node]
+        )
+        .is_err()
+    );
+    assert!(
+        db.execute(
+            "UPDATE agent_runtime_history_blobs_v1 SET payload=payload || ' ' WHERE digest=?1",
+            [&referenced_blob]
+        )
+        .is_err()
+    );
+    assert!(
+        db.execute(
+            "UPDATE agent_runtime_history_nodes_v1 SET payload=payload || ' ' WHERE node_id=?1",
+            [&first]
+        )
+        .is_err()
+    );
+    assert!(
+        db.execute(
+            "DELETE FROM agent_runtime_checkpoints WHERE key='owner'",
+            []
+        )
+        .is_err()
+    );
+    let before = counts(&db);
+    {
+        let tx = db.transaction().unwrap();
+        let new = append(&tx, &head, &messages("would-rollback", 1), vec![]).unwrap();
+        tx.execute(
+            "UPDATE agent_runtime_checkpoints SET revision=2 WHERE key='owner'",
+            [],
+        )
+        .unwrap();
+        assert!(publish_root(&tx, "owner", Some(0), 2, "release", &new).is_err());
+        tx.rollback().unwrap();
+    }
+    assert_eq!(counts(&db), before);
+    let tx = db.transaction().unwrap();
+    assert_eq!(
+        verify_root(&tx, "owner", 1, "release", &head)
+            .unwrap()
+            .range(0, 8)
+            .unwrap()
+            .0,
+        messages("a", 4)
+            .into_iter()
+            .chain(messages("b", 4))
+            .collect::<Vec<_>>()
+    );
+    tx.commit().unwrap();
+}
+
+#[test]
+fn only_materialized_chunks_are_verified_and_raw_corruption_is_refused() {
+    let mut db = fixture();
+    let tx = db.transaction().unwrap();
+    let mut head = empty("owner");
+    for i in 0..64 {
+        let data = messages(&format!("chunk{i}"), 4);
+        head = append(&tx, &head, &data, vec![]).unwrap();
+    }
+    seed_checkpoint(&tx, "owner", 1, "release");
+    publish_root(&tx, "owner", None, 1, "release", &head).unwrap();
+    let read = verify_root(&tx, "owner", 1, "release", &head).unwrap();
+    let (actual, stats) = read.range(249, 250).unwrap();
+    assert_eq!(actual, messages("chunk62", 4)[1..2]);
+    assert_eq!(stats.chunks, 1);
+    assert_eq!(stats.nodes, 1);
+    assert!(stats.metadata_queries <= 5);
+    tx.commit().unwrap();
+    // Simulate a privileged out-of-band storage mutation, not native API.
+    db.execute_batch("DROP TRIGGER agent_runtime_history_blob_immutable_v1")
+        .unwrap();
+    let target: String = db
+        .query_row(
+            "SELECT blob_digest FROM agent_runtime_history_nodes_v1 WHERE logical_start=248",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    db.execute("UPDATE agent_runtime_history_blobs_v1 SET payload=payload || ' ', byte_len=byte_len+1 WHERE digest=?1",[&target]).unwrap();
+    assert!(probe(&db).is_err());
+    let tx = db.transaction().unwrap();
+    let read = verify_root(&tx, "owner", 1, "release", &head).unwrap();
+    assert!(read.range(249, 250).is_err());
+    assert_eq!(read.range(0, 1).unwrap().0, messages("chunk0", 4)[..1]);
+    tx.commit().unwrap();
+}
+
+#[test]
+fn source_certificate_and_continuation_verified_before_admission() {
+    let mut db = fixture();
+    let tx = db.transaction().unwrap();
+    let head = empty("proof");
+    let data = messages("proof", 4);
+    let mut proof = StoredContextSource {
+        start: 1,
+        end: 3,
+        source_digest: "0".repeat(64),
+    };
+    assert!(append(&tx, &head, &data, vec![proof.clone()]).is_err());
+    assert_eq!(counts(&tx), (0, 0, 0));
+    proof.source_digest = system::content_digest(&&data[1..3]).unwrap();
+    let next = append(&tx, &head, &data, vec![proof]).unwrap();
+    let mut bad = next.clone();
+    bad.prefix.as_mut().unwrap().visible_end = 2;
+    assert!(append(&tx, &bad, &data, vec![]).is_err());
+    assert!(fork(&tx, &next, next.lineage.clone(), 2).is_err());
+    tx.commit().unwrap();
+}
