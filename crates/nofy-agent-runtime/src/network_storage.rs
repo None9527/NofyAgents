@@ -700,7 +700,22 @@ impl NetworkRuntimeCore {
         expected: Option<u64>,
         cp: Checkpoint,
     ) -> Result<(), Error> {
+        self.save_checkpoint_full(tx, key, expected, cp, None)
+            .await
+            .map(|_| ())
+    }
+    async fn save_checkpoint_full(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        key: &str,
+        expected: Option<u64>,
+        cp: Checkpoint,
+        epoch: Option<crate::state::CheckpointEpoch>,
+    ) -> Result<Option<crate::context_policy::history_segments::NativeHistorySeal>, Error> {
         use crate::context_policy::{history_segments, storage};
+        if key.starts_with("history-segment-v1:") {
+            return Err(invalid("immutable history segment address is reserved"));
+        }
         let prior = if expected.is_some() {
             if let Some((revision, payload)) = self.load_checkpoint_payload(tx, key, true).await? {
                 if Some(
@@ -731,21 +746,94 @@ impl NetworkRuntimeCore {
         };
         let plan = history_segments::plan(key, cp, prior)?;
         if plan.root.history_head.is_some() {
-            if let Some((key, segment, payload)) = plan.segment {
-                self.insert_immutable_checkpoint(tx, &key, segment, Some(payload))
-                    .await?;
-            }
-            let payload = encode(&plan.root)?;
-            return self
-                .save_checkpoint_encoded(tx, key, expected, plan.root.checkpoint, payload)
-                .await;
+            let receipt = epoch.and_then(|epoch| plan.seal(key, epoch));
+            self.write_history_plan(tx, key, expected, plan).await?;
+            return Ok(receipt);
         }
         let (encoded, archives) = storage::pack(key, plan.root.checkpoint)?;
         for (archive_key, archive) in archives {
             self.insert_immutable_checkpoint(tx, &archive_key, archive, None)
                 .await?;
         }
-        self.save_checkpoint_raw(tx, key, expected, encoded).await
+        self.save_checkpoint_raw(tx, key, expected, encoded).await?;
+        Ok(None)
+    }
+
+    async fn write_history_plan(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        key: &str,
+        expected: Option<u64>,
+        plan: crate::context_policy::history_segments::Plan,
+    ) -> Result<(), Error> {
+        if let Some((key, segment, payload)) = plan.segment {
+            self.insert_immutable_checkpoint(tx, &key, segment, Some(payload))
+                .await?;
+        }
+        let payload = encode(&plan.root)?;
+        self.save_checkpoint_encoded(tx, key, expected, plan.root.checkpoint, payload)
+            .await
+    }
+
+    async fn save_checkpoint_delta(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        key: &str,
+        expected: Option<u64>,
+        epoch: crate::state::CheckpointEpoch,
+        seal: crate::context_policy::history_segments::NativeHistorySeal,
+        plan: crate::context_policy::history_segments::Plan,
+    ) -> Result<Option<crate::context_policy::history_segments::NativeHistorySeal>, Error> {
+        use crate::context_policy::history_segments::Root;
+        if key.starts_with("history-segment-v1:") {
+            return Err(invalid("immutable history segment address is reserved"));
+        }
+        seal.validate_binding(key, expected, &plan.root.checkpoint.composition, &epoch)?;
+        let (old, root) = self
+            .load_checkpoint_payload(tx, key, true)
+            .await?
+            .ok_or_else(|| invalid("native history root missing"))?;
+        seal.validate_root(
+            &Root::parse(&root)?,
+            u64::try_from(old).map_err(|_| invalid("negative native history revision"))?,
+        )?;
+        // Positive membership under the same root lock and worker lease;
+        // never select old payload bytes. Bound query *batch size*, not the
+        // number of valid segments; avoids one network RTT per segment.
+        let keys: Vec<_> = seal.segment_keys().collect();
+        for batch in keys.chunks(256) {
+            let placeholders = (1..=batch.len())
+                .map(|i| match self.dialect {
+                    NetworkDialect::Postgres => format!("${i}"),
+                    NetworkDialect::MySql => "?".into(),
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT original_key,revision FROM nofy_runtime_checkpoints_v1 WHERE key_hash IN ({placeholders}) FOR UPDATE"
+            );
+            // Only dialect-selected numeric placeholders are generated; every key is bound.
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+            for key in batch {
+                query = query.bind(digest_key(key));
+            }
+            let rows = query.fetch_all(&mut **tx).await.map_err(db_error)?;
+            let mut expected: std::collections::BTreeSet<_> =
+                batch.iter().map(String::as_str).collect();
+            for row in rows {
+                let original: String = row.try_get("original_key").map_err(db_error)?;
+                let revision: i64 = row.try_get("revision").map_err(db_error)?;
+                if revision != 1 || !expected.remove(original.as_str()) {
+                    return Err(invalid("native history segment identity changed"));
+                }
+            }
+            if !expected.is_empty() {
+                return Err(invalid("native history segment missing"));
+            }
+        }
+        let receipt = plan.seal(key, epoch);
+        self.write_history_plan(tx, key, expected, plan).await?;
+        Ok(receipt)
     }
 
     async fn insert_immutable_checkpoint(
@@ -889,21 +977,52 @@ impl NetworkRuntimeCore {
         proof: Option<&Lease>,
         media: Option<crate::media::ToolMediaCommit>,
     ) -> Result<(), Error> {
+        use crate::context_policy::history_segments::NativeHistoryWrite;
+        self.save_bound_native(key, expected, NativeHistoryWrite::full(cp), proof, media)
+            .await
+            .map(|_| ())
+    }
+    async fn save_bound_native(
+        &self,
+        key: &str,
+        expected: Option<u64>,
+        write: crate::context_policy::history_segments::NativeHistoryWrite,
+        proof: Option<&Lease>,
+        media: Option<crate::media::ToolMediaCommit>,
+    ) -> Result<Option<crate::context_policy::history_segments::NativeHistorySeal>, Error> {
+        use crate::context_policy::history_segments::WriteMode;
         let mut tx = self.begin().await?;
         if let Some(proof) = proof {
             self.check_lease(&mut tx, proof).await?;
         }
-        if let Some(media) = &media {
-            let proof =
-                proof.ok_or_else(|| invalid("tool media requires fenced checkpoint writer"))?;
-            self.publish_tool_media(&mut tx, proof, key, expected, &cp, media)
-                .await?;
-        }
-        self.save_checkpoint(&mut tx, key, expected, cp).await?;
+        let epoch = proof.map(Lease::checkpoint_epoch);
+        let receipt = match write.into_mode() {
+            WriteMode::Full(cp) => {
+                if let Some(media) = &media {
+                    let proof = proof
+                        .ok_or_else(|| invalid("tool media requires fenced checkpoint writer"))?;
+                    self.publish_tool_media(&mut tx, proof, key, expected, &cp, media)
+                        .await?;
+                }
+                self.save_checkpoint_full(&mut tx, key, expected, *cp, epoch)
+                    .await?
+            }
+            WriteMode::Delta { seal, plan } => {
+                if media.is_some() {
+                    return Err(invalid("native history delta cannot publish tool media"));
+                }
+                let epoch = epoch.ok_or_else(|| {
+                    invalid("native history delta requires fenced checkpoint writer")
+                })?;
+                self.save_checkpoint_delta(&mut tx, key, expected, epoch, seal, *plan)
+                    .await?
+            }
+        };
         if let Some(proof) = proof {
             self.check_lease(&mut tx, proof).await?;
         }
-        tx.commit().await
+        tx.commit().await?;
+        Ok(receipt)
     }
 }
 
@@ -933,6 +1052,16 @@ impl Checkpointer for NetworkFencedState {
     async fn save(&self, key: &str, expected: Option<u64>, cp: Checkpoint) -> Result<(), Error> {
         self.core
             .save_bound(key, expected, cp, Some(&self.proof), None)
+            .await
+    }
+    async fn save_native(
+        &self,
+        key: &str,
+        expected: Option<u64>,
+        write: crate::context_policy::history_segments::NativeHistoryWrite,
+    ) -> Result<Option<crate::context_policy::history_segments::NativeHistorySeal>, Error> {
+        self.core
+            .save_bound_native(key, expected, write, Some(&self.proof), None)
             .await
     }
     async fn save_tool_media(

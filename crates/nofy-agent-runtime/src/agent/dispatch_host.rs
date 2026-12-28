@@ -31,18 +31,46 @@ impl AgentHost<'_> {
                 .unwrap_or(0)
                 .checked_add(1)
                 .ok_or_else(|| Error::Checkpoint("checkpoint revision exhausted".into()))?;
-            let checkpoint = Checkpoint {
-                version: 1,
-                revision: next,
-                composition: self.agent.composition.clone(),
-                state: self.state.clone(),
-            };
             if let Some(media) = media {
+                // Media publication uses the existing atomic whole-state
+                // validation; never carry a prior receipt through this commit.
+                #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+                self.state.install_seal(None);
+                let checkpoint = Checkpoint {
+                    version: 1,
+                    revision: next,
+                    composition: self.agent.composition.clone(),
+                    state: self.state.clone(),
+                };
                 store
                     .save_tool_media(&self.key, self.revision, checkpoint, media)
                     .await?;
             } else {
-                store.save(&self.key, self.revision, checkpoint).await?;
+                #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+                {
+                    let write = self.state.prepare_write(
+                        &self.key,
+                        self.revision,
+                        next,
+                        &self.agent.composition,
+                        store.fencing_epoch(),
+                    )?;
+                    let receipt = store.save_native(&self.key, self.revision, write).await?;
+                    self.state.install_seal(receipt);
+                }
+                #[cfg(not(any(feature = "sqlite", feature = "network-storage")))]
+                store
+                    .save(
+                        &self.key,
+                        self.revision,
+                        Checkpoint {
+                            version: 1,
+                            revision: next,
+                            composition: self.agent.composition.clone(),
+                            state: self.state.clone(),
+                        },
+                    )
+                    .await?;
             }
             self.revision = Some(next);
         } else if media.is_some() {
@@ -60,7 +88,7 @@ impl AgentHost<'_> {
         mut call: ToolCall,
         resume: bool,
     ) -> Result<Step<RunOutcome>, Error> {
-        if let Some(parse_error) = self.state.malformed_tool_calls.remove(&call.id) {
+        if let Some(parse_error) = self.state.malformed_tool_calls_mut().remove(&call.id) {
             let reason = parse_error.format_for_model(&call.name);
             self.reject_hook_tool(&call, reason, "parse").await?;
             return Ok(Step::Continue);
@@ -247,7 +275,7 @@ impl AgentHost<'_> {
                 .await?;
             return Ok(Step::Continue);
         }
-        self.state.in_flight = Some(call.clone());
+        *self.state.in_flight_mut() = Some(call.clone());
         self.commit().await?;
         self.emit(if resume {
             RunEvent::ToolResumed { call: call.clone() }
@@ -439,7 +467,7 @@ impl AgentHost<'_> {
                 .chars()
                 .take(128)
                 .collect();
-            let previous = &mut self.state.deterministic_tool_failures;
+            let previous = self.state.deterministic_tool_failures_mut();
             if !previous.iter().any(|item| item.key == key) {
                 // Bound only retained negative-evidence memory. Eviction
                 // never blocks a new argument, a different version or a turn.
@@ -449,7 +477,7 @@ impl AgentHost<'_> {
                 previous.push_back(crate::state::DeterministicToolFailure { key, reason });
             }
         }
-        self.state.direct_result_intent = None;
+        *self.state.direct_result_intent_mut() = None;
         let (content, is_error) = match result {
             Ok(output) => (
                 serde_json::to_value(output).map_err(|e| Error::Tool(e.to_string()))?,
@@ -488,7 +516,7 @@ impl AgentHost<'_> {
         } else {
             None
         };
-        self.state.messages.push(message);
+        self.state.append(message);
         if crate::task_evidence::enabled(&self.context)
             && self
                 .agent
@@ -500,8 +528,7 @@ impl AgentHost<'_> {
                 .unwrap_or(0)
                 .checked_add(1)
                 .ok_or_else(|| Error::Checkpoint("checkpoint revision exhausted".into()))?;
-            crate::task_evidence::CommittedToolEvidence::record(
-                &mut self.state,
+            self.state.record_tool_evidence(
                 &crate::events::EventScope::new(&self.agent.name, &self.context),
                 &self.agent.composition,
                 &operation,
@@ -509,19 +536,19 @@ impl AgentHost<'_> {
                 revision,
             )?;
         }
-        self.state.pending_tools.pop_front();
-        self.state.in_flight = None;
+        self.state.pending_tools_mut().pop_front();
+        *self.state.in_flight_mut() = None;
         if let Some((text, value, receipt)) = direct {
-            self.state.output = text;
-            self.state.complete = true;
-            self.state.completion_info = crate::CompletionInfo {
+            *self.state.output_mut() = text;
+            *self.state.complete_mut() = true;
+            *self.state.completion_info_mut() = crate::CompletionInfo {
                 stop_reason: Some("direct_tool_result".into()),
                 structured_output: Some(value),
                 ..Default::default()
             };
-            self.state.direct_result = Some(receipt);
+            *self.state.direct_result_mut() = Some(receipt);
         }
-        self.state.hook_progress.prepared_tool = None;
+        self.state.hook_progress_mut().prepared_tool = None;
         self.queue_hook(
             if is_error {
                 "tool_failure"
@@ -536,7 +563,7 @@ impl AgentHost<'_> {
             Some(completed_call.clone()),
             Some(self.state.messages.len() - 1),
         )?;
-        crate::mailbox::finish_user_command(&mut self.state, &call.id, is_error)?;
+        self.state.finish_user_command(&call.id, is_error)?;
         self.commit_with_media(media).await?;
         if has_media {
             for block in crate::media::tool_model_blocks(&content)

@@ -58,7 +58,7 @@ impl AgentHost<'_> {
                 "recipe progress exceeds 8192 boundaries".into(),
             ));
         }
-        self.state.recipe_progress.pending = Some(PreparedBoundary {
+        self.state.recipe_progress_mut().pending = Some(PreparedBoundary {
             key,
             boundary,
             call,
@@ -99,8 +99,8 @@ impl AgentHost<'_> {
                 .filter(|binding| binding.at == frame.boundary)
                 .collect::<Vec<_>>();
             let Some(binding) = bindings.get(frame.index) else {
-                self.state.recipe_progress.completed.insert(frame.key);
-                self.state.recipe_progress.pending = None;
+                self.state.recipe_progress_mut().completed.insert(frame.key);
+                self.state.recipe_progress_mut().pending = None;
                 self.state.recipe_progress.validate_size()?;
                 self.commit().await?;
                 return Ok(None);
@@ -155,7 +155,7 @@ impl AgentHost<'_> {
                         index: frame.index,
                         value,
                     });
-                    self.state.recipe_progress.pending = Some(frame.clone());
+                    self.state.recipe_progress_mut().pending = Some(frame.clone());
                     self.state.recipe_progress.validate_size()?;
                     self.commit().await?;
                 }
@@ -177,7 +177,7 @@ impl AgentHost<'_> {
             if let StageAction::Pause { reason } = effect.action {
                 // Explicit resume may observe changed approvals/task state.
                 if frame.observation.take().is_some() {
-                    self.state.recipe_progress.pending = Some(frame.clone());
+                    self.state.recipe_progress_mut().pending = Some(frame.clone());
                     self.commit().await?;
                 }
                 return Ok(Some(Step::Complete(RunOutcome::Paused {
@@ -187,13 +187,13 @@ impl AgentHost<'_> {
             }
             if let Some(data) = effect.data {
                 self.state
-                    .recipe_progress
+                    .recipe_progress_mut()
                     .data
                     .insert(binding.name.clone(), data);
             }
             frame.index += 1;
             frame.observation = None;
-            self.state.recipe_progress.pending = Some(frame.clone());
+            self.state.recipe_progress_mut().pending = Some(frame.clone());
             if serde_json::to_vec(&self.state.recipe_progress)
                 .map_err(|e| Error::Checkpoint(e.to_string()))?
                 .len()
@@ -218,15 +218,15 @@ impl AgentHost<'_> {
                             "pending recipe feedback exceeds 256 KiB".into(),
                         ));
                     }
-                    self.state.recipe_progress.feedback.push(content);
+                    self.state.recipe_progress_mut().feedback.push(content);
                     if self.state.pending_tools.is_empty() && self.state.in_flight.is_none() {
-                        self.state.complete = false;
-                        self.state.hook_progress.stop_done = false;
+                        *self.state.complete_mut() = false;
+                        self.state.hook_progress_mut().stop_done = false;
                     }
                 }
                 StageAction::Limit { reason } => {
-                    self.state.recipe_progress.halted = Some(reason);
-                    self.state.recipe_progress.pending = None;
+                    self.state.recipe_progress_mut().halted = Some(reason);
+                    self.state.recipe_progress_mut().pending = None;
                     self.commit().await?;
                     crate::governance::BudgetStopRecorder::record(
                         &self.context,
@@ -239,8 +239,8 @@ impl AgentHost<'_> {
                         .call
                         .as_ref()
                         .ok_or_else(|| Error::Checkpoint("before_tool stage has no call".into()))?;
-                    self.state.recipe_progress.completed.insert(frame.key);
-                    self.state.recipe_progress.pending = None;
+                    self.state.recipe_progress_mut().completed.insert(frame.key);
+                    self.state.recipe_progress_mut().pending = None;
                     self.reject_hook_tool(call, reason, "recipe").await?;
                     return Ok(Some(Step::Continue));
                 }
@@ -264,14 +264,14 @@ impl AgentHost<'_> {
                                 "pending recipe feedback exceeds 256 KiB".into(),
                             ));
                         }
-                        self.state.recipe_progress.feedback.push(content);
+                        self.state.recipe_progress_mut().feedback.push(content);
                     }
-                    self.state.complete = false;
-                    self.state.hook_progress.stop_done = false;
+                    *self.state.complete_mut() = false;
+                    self.state.hook_progress_mut().stop_done = false;
                 }
                 StageAction::CompleteText { max_bytes } => {
                     self.append_recipe_text(&binding.name, max_bytes)?;
-                    self.state.output = self
+                    *self.state.output_mut() = self
                         .state
                         .recipe_progress
                         .text_buffers
@@ -306,14 +306,12 @@ impl AgentHost<'_> {
                 "recipe feedback must wait for paired tool results".into(),
             ));
         }
-        for content in std::mem::take(&mut self.state.recipe_progress.feedback) {
-            self.state
-                .hook_progress
-                .synthetic_inputs
-                .push(self.state.messages.len());
-            self.state.messages.push(Message::User { content });
+        for content in std::mem::take(&mut self.state.recipe_progress_mut().feedback) {
+            let index = self.state.messages.len();
+            self.state.hook_progress_mut().synthetic_inputs.push(index);
+            self.state.append(Message::User { content });
         }
-        self.state.hook_progress.prepared_model = None;
+        self.state.hook_progress_mut().prepared_model = None;
         self.commit().await
     }
     fn append_recipe_text(&mut self, name: &str, max_bytes: u32) -> Result<(), Error> {
@@ -327,18 +325,14 @@ impl AgentHost<'_> {
                     .into(),
             ));
         }
-        let buffer = self
-            .state
-            .recipe_progress
-            .text_buffers
-            .entry(name.into())
-            .or_default();
-        if buffer.len().saturating_add(self.state.output.len()) > max_bytes as usize {
+        let (output, recipe) = self.state.recipe_output_parts();
+        let buffer = recipe.text_buffers.entry(name.into()).or_default();
+        if buffer.len().saturating_add(output.len()) > max_bytes as usize {
             return Err(Error::Composition(
                 "text continuation exceeds the configured byte limit".into(),
             ));
         }
-        buffer.push_str(&self.state.output);
+        buffer.push_str(output);
         Ok(())
     }
 }

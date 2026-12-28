@@ -302,7 +302,13 @@ impl Agent {
             state.direct_result_intent = None;
             state.hook_progress.prepared_tool = None;
             state.pending_tools.pop_front();
-            crate::mailbox::finish_user_command(&mut state, &id, is_error)?;
+            crate::mailbox::finish_user_command(
+                &state.messages,
+                &mut state.input_progress,
+                &mut state.hook_progress,
+                &id,
+                is_error,
+            )?;
         }
         if let Some(message) = message {
             // A newly accepted user submission is a new task authority.
@@ -425,7 +431,7 @@ impl Agent {
             tools,
             context,
             closing: state.complete,
-            state,
+            state: state.into(),
             key,
             revision,
             events,
@@ -463,11 +469,15 @@ impl Agent {
             return Err(Error::Tool(reason));
         }
         match result {
-            Err(Error::Cancelled) => Ok(RunOutcome::Cancelled { state: host.state }),
-            Err(Error::BudgetExceeded) => Ok(RunOutcome::BudgetExceeded { state: host.state }),
+            Err(Error::Cancelled) => Ok(RunOutcome::Cancelled {
+                state: host.state.into_public(),
+            }),
+            Err(Error::BudgetExceeded) => Ok(RunOutcome::BudgetExceeded {
+                state: host.state.into_public(),
+            }),
             Err(Error::GovernancePaused(reason)) => Ok(RunOutcome::Paused {
                 reason,
-                state: host.state,
+                state: host.state.into_public(),
             }),
             result => result,
         }

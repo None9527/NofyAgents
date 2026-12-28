@@ -576,3 +576,233 @@ The root remained 1506 bytes; all three fixture sizes passed full
 history equality, reopening and missing-segment refusal. This proves
 the backend improvement on WSL in Release, but the remaining
 1/10/100 MiB slope and full history memory remain P1/P2 problems.
+
+### P1 native incremental checkpoint: measured first implementation
+
+The ordinary SDK Checkpointer and RunState wire shape remain unchanged.
+The native AgentHost LiveState holds a non-serializable, non-cloneable
+sealed-history receipt. Native storage issues it only after a verified
+transaction commits. Arbitrary mutable access to the public logical
+RunState (including a destructive context rewrite) invalidates it;
+explicit append and narrow metadata access preserve it. An incremental
+write presents the exact owner, composition, worker lease scope/fence,
+expected revision, authenticated prior head and tail, not a caller flag.
+The SQLite, PostgreSQL and MySQL authority adapters implement that
+contract; the actual Host RuntimeHandle forwards it. Generic third-party
+Checkpointers fall back to the full logical API. Atomic typed-media
+publication continues through its original full-state transaction.
+
+Physical v1 and v2 formats remain unchanged. Normal checkpoint writes
+cannot address the immutable segment-key namespace. The native CAS
+checks current root and positive membership/revision of every previously
+verified segment in the transaction without selecting its payload.
+Network membership queries batch up to 256 identities per statement,
+not a limit on valid segments; all values are bound. Newly sealed
+segments are verified/admitted and root advanced in the same
+transaction. No additional storage schema or secondary authority is
+introduced in this stage. This eliminates old-payload work but still
+has O(number of segments) metadata checks and O(new tail bytes);
+it does not yet claim O(1) under increasing segment count. Full
+materialization, recovery and export reverify exact bytes, including
+external database corruption. A database administrator bypassing normal
+native operations can alter bytes without changing row revision; a
+hot metadata CAS deliberately does not rehash archived bytes and
+does not certify detection of such external edits until materialization.
+
+Actual WSL Release profile, same 1/10/100 MiB archived-message fixture
+shape, ten immutable segments, fixed 1 KiB active user tail and nine
+hot metadata commits. The new fixture uses the actual fenced state and
+live owner; root key/composition metadata and the changed small field
+differ from P0 (root 1477 vs 1506 bytes). P0 time excludes initial full
+logical clone; P1 time includes actual tail snapshot plus CAS.
+
+| MiB | P0 default tmpfs save p50/p95 ms | P1 tmpfs p50/p95 ms | P1 ext4 p50/p95 ms |
+|---:|---:|---:|---:|
+| 1 | 1.295 / 1.477 | 0.090 / 0.187 | 1.245 / 1.939 |
+| 10 | 12.167 / 12.561 | 0.186 / 0.379 | 0.680 / 1.331 |
+| 100 | 140.672 / 146.645 | 0.085 / 0.142 | 1.215 / 1.637 |
+
+All three profile sizes preserved all immutable rows, exact full logical
+transcript and recovery by a new store instance. The deliberately
+separate full read/export is **not included** in the P1 hot write timer.
+The profile uses one full seed and 19 typed delta commits per size.
+The timing difference is a real local storage-path result, not a
+model-inference or overall agent speedup, nor a hard latency guarantee.
+
+Two native SQLite contract tests passed (fenced segment append, public
+history rewrite, stale CAS, new lease rejection, positive missing-segment
+refusal and reserved immutable-key rejection). The actual AgentHost
+integration test with a deterministic local model and real typed tool
+executed a 100,000-character first answer followed by a second tool
+turn through the erased native authority. It observed one full entry
+commit and six authenticated incremental commits, one tool execution,
+and exact full durable outcome. No paid inference. PostgreSQL/MySQL
+contract tests are explicitly included in storage CI, and must pass
+before release.
+
+The next consolidation (P2) should design one indexed, durable history
+catalog with range selection, immutable predecessor/root reachability
+and a separate execution authority, rather than create a second
+temporary P1-specific physical schema. That is where segment-count
+checks can become constant with transactional immutable links and
+positive references and cross-composition reuse can be verified.
+Remaining full model-request intent, public tool/context snapshots,
+and cold entry/recovery are separate measured paths; do not shrink the
+model's context window or discard evidence to reach a latency target.
+
+A further matched ext4-location public Release control measured p50/p95
+2.524/2.905 ms (1 MiB), 12.789/14.764 ms (10 MiB) and
+125.808/203.843 ms (100 MiB); native ext4 p50 was 1.245/0.680/1.215 ms.
+At 100 MiB this is roughly 103.5x faster for the measured hot
+checkpoint save, with clone costs excluded from the public baseline
+and included for the native tail. As with all local samples, the
+filesystem-location control is not a measurement of physical block
+writes or a cross-platform latency promise.
+
+The independent segment-count sweep holds the payload population at
+about 100 MiB and the active tail at 1 KiB (Release on ext4). The
+different physical archive byte totals are segment metadata overhead.
+
+| Segments | Hot write p50/p95 ms | Immutable archive bytes | Successful native delta commits |
+|---:|---:|---:|---:|
+| 1 | 1.012 / 1.278 | 104858384 | 10 |
+| 10 | 1.039 / 1.191 | 104866183 | 19 |
+| 100 | 1.205 / 1.624 | 104944903 | 109 |
+| 1000 | 3.613 / 4.170 | 105738703 | 1009 |
+
+Every profile exactly restored after reopen with no missing rows; root
+size 1476–1481 bytes. This demonstrates the remaining metadata slope:
+a thousand segments are not a thousand times slower, but neither
+constant nor free. The indexed predecessor/root catalog proposed for
+P2 should remove that dependence from native metadata commits,
+while lazy range reads continue to reverify any materialized payload.
+The full Runtime all-feature test run (including integration and
+doctests) reported 644 passed, zero failed, 46 ignored across 55
+reported suites. Native network-specific tests remain scheduled for
+actual PostgreSQL/MySQL CI, not counted as passed locally.
+
+### P2 unified history data plane: design gate (not implemented)
+
+P1's 1,000-segment profile measures an approximately 3.6 ms hot write
+despite 100 MiB of archived payload. It proves the byte-volume debt is
+removed and exposes the residual metadata slope. Solve its cause and
+range loading together; do not add a P1-only index that must be
+replaced to support branches and reclamation.
+
+**Physical data and execution authority are distinct.**
+
+A next-format immutable chunk contains ordinary logical messages and
+a codec/version/count, addressed by the digest of its exact serialized
+bytes. No worker, composition, lease, or permission is encoded as
+content identity. A distinct immutable ordered manifest node binds
+chunk identity, absolute logical interval, predecessor, lineage,
+and any certified source-range proof. A durable line of roots binds
+the current checkpoint revision to its exact manifest head, active
+tail and execution authority. Same bytes never imply a permission
+grant, a new physical-effect receipt, or a successful replay.
+
+Use the existing transactional Runtime authority; native tables or
+equivalent constraints must share that same commit as checkpoint CAS
+and lease fencing. The planned reference graph is
+`checkpoint head → manifest node → predecessor + verified chunk`.
+Admit a node only after the bytes, interval continuity and predecessor
+are checked. Normal writes cannot mutate nodes or referenced bytes;
+deletion must not break a positive reference. A current-head metadata
+commit checks its exact fenced lease, root revision, head and catalog
+reference; it need not traverse a previously committed ancestry whose
+positive references are enforced by the same database. Never replace
+positive reference enforcement with an unverified in-memory cache.
+External database corruption is checked at materialization and explicit
+integrity validation. Full cold restoration remains independently
+byte-verified.
+
+**Range access and branch continuity.**
+
+Prefer a relational range index over introducing a bespoke mutable
+tree before measurement. A candidate layout uses a lineage identifier
+with strictly append-only ordered nonoverlapping ranges; each immutable
+lineage has its exact parent/fork head and prefix bound. A branch does
+not copy the parent transcript or broaden its authorized prefix.
+An interval lookup is anchored to its requested head and owning lineage,
+bounded by the fork range and current head, not a loose search by
+session/position that can return a sibling or future segment. Verify
+content/digest and the message/tool-result pairing for every projected
+range. Branching at a segment boundary or within a segment must retain
+the exact logical prefix and reject any tail outside authority. If
+nested-branch depth becomes a measured cost, optimize that index;
+do not impose a fixed branch-depth or context-volume cap.
+
+**Compatibility and placement.**
+
+Do not eagerly rewrite all old user databases or silently delete
+physical v1/v2 data. Decode and verify old roots with the existing
+full compatibility reader; construct a new canonical catalog/manifest
+only through a fenced transactional migration. Preserve logical v1
+Checkpoint/RunState for SDK/plugin boundaries and exports, and read
+legacy physical forms until migrated. One canonical new native write
+path; no independent old/new runtime governance. Audit snapshot,
+database transport, branch, release migration and media authority
+before enabling writes; a historical raw chunk may be content-shared
+across releases, but its new execution/visibility authority must be
+explicitly admitted and old pending effects/receipts stay pinned.
+
+**Native lazy state, not a small context window.**
+
+Keep public checkpoint load as a complete logical export/recovery.
+Internally introduce an authority-scoped history reader with range
+requests and an active tail. Migrate native projection/context and
+evidence paths to it first, then exact request preparation and tool
+dispatch snapshots. Existing arbitrary custom SDK/plugin readers may
+request full materialization, rather than silently losing semantics.
+When a model actually requires full history, materialize full history
+without an artificial 16K/1MiB restriction. Compact summaries select
+context and retain lossless source access; they do not change what
+was committed. An unchanged large pending model request is a separate
+immutable intent artifact with exact gateway/adapter/bytes identity,
+not re-created from a potentially different current projection on
+recovery. Avoid repeated serialization of that unchanged artifact,
+without changing actual model or tool execution decisions.
+
+**Verification before claiming P2.**
+
+- Hot metadata CAS with 1/10/100/1000+ segments under each SQLite,
+  PostgreSQL and MySQL authority: verify old payload bytes read,
+  decoded, rehashed and cloned are zero, and metadata lookup work
+  no longer scales with chain length. Report actual latency, not just
+  a theoretical complexity label.
+- Fixed narrow logical range over 1/10/100 MiB archive: assert only
+  selected chunks are materialized and independently verified.
+  Widening the requested range is intentional work, not a violation
+  of the target; compare full reconstruction bit-for-bit with v1/v2.
+- Missing predecessor/chunk, altered immutable bytes, stale root,
+  duplicate CAS, wrong owner/lease, fork crossing and sibling/future
+  range refusals; migration, reopen, export/import, release switch
+  and real crash/recovery must preserve intent and effect ledger.
+- Actual long turns with model tool pairs, large-media refs, hooks,
+  compact projections, native evidence recall and cross-model handoff;
+  track stored history read bytes separately from truly requested model
+  bytes, latency, tool/model requests, and success. No token savings
+  achieved by restricting intelligence.
+- C10 media and history reclamation stay behind the same durable
+  reachability graph plus pending effects, branch snapshots, export
+  pins, partial handoffs, derivation parents and read holds. No TTL
+  or workspace-file deletion substitutes for proven reachability.
+
+P1 local release-candidate checks: 99 Host library tests passed (2
+ignored), complete Runtime test aggregation 644/0/46, final focused
+native SQLite 3/0/3 (the three ignored are two external database
+contracts and the explicit benchmark). The final focused tests include
+wrong root/composition and stale worker refusal. Strict workspace
+Clippy, format, framework boundaries, platform welds, module sync and
+SDK/MCP contract checks passed. The opaque protocol types are only
+re-exported to let transparent Checkpointer decorators forward them;
+constructors, seal internals and the content write plan remain native.
+No-default-feature SDK still builds with its prior feature-specific
+dead-code warnings.
+
+The pre-P1 soft executable → P1 default executable → pre-P1 soft
+executable repeated the three-revision physical v1/v2 compatibility
+fixture against one isolated database. All raw logical equality and
+known SHA vectors passed, stored segment key and byte digest matched
+the original exactly and the raw-admin corrupted segment was refused.
+This is compatibility evidence, not a claim that P2 has been built.

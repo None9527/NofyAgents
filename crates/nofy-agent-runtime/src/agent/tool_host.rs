@@ -131,9 +131,9 @@ impl AgentHost<'_> {
                 "tool program has no paired result".into(),
             ));
         };
-        self.state.output =
+        *self.state.output_mut() =
             serde_json::to_string(content).map_err(|e| Error::Tool(e.to_string()))?;
-        self.state.complete = true;
+        *self.state.complete_mut() = true;
         self.commit().await
     }
 }

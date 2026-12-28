@@ -87,7 +87,14 @@ fn encode_checkpoint_payload(
     tx: &Transaction<'_>,
     key: &str,
     checkpoint: Checkpoint,
-) -> Result<String, Error> {
+    epoch: Option<crate::state::CheckpointEpoch>,
+) -> Result<
+    (
+        String,
+        Option<crate::context_policy::history_segments::NativeHistorySeal>,
+    ),
+    Error,
+> {
     use crate::context_policy::{history_segments, storage};
     // Only a prior segmented root needs old prefix materialization. This
     // query never returns a full legacy payload just to discover its version.
@@ -110,16 +117,24 @@ fn encode_checkpoint_payload(
     };
     let plan = history_segments::plan(key, checkpoint, prior)?;
     if plan.root.history_head.is_some() {
-        if let Some((segment_key, segment, payload)) = plan.segment {
-            insert_immutable_checkpoint(tx, &segment_key, &segment, Some(payload))?;
-        }
-        return serde_json::to_string(&plan.root).map_err(db_error);
+        let receipt = epoch.and_then(|epoch| plan.seal(key, epoch));
+        return Ok((write_history_plan(tx, plan)?, receipt));
     }
     let (encoded, archives) = storage::pack(key, plan.root.checkpoint)?;
     for (archive_key, archive) in archives {
         insert_immutable_checkpoint(tx, &archive_key, &archive, None)?;
     }
-    serde_json::to_string(&encoded).map_err(db_error)
+    Ok((serde_json::to_string(&encoded).map_err(db_error)?, None))
+}
+
+fn write_history_plan(
+    tx: &Transaction<'_>,
+    plan: crate::context_policy::history_segments::Plan,
+) -> Result<String, Error> {
+    if let Some((segment_key, segment, payload)) = plan.segment {
+        insert_immutable_checkpoint(tx, &segment_key, &segment, Some(payload))?;
+    }
+    serde_json::to_string(&plan.root).map_err(db_error)
 }
 
 fn insert_immutable_checkpoint(
@@ -1042,42 +1057,92 @@ impl SqliteStore {
         lease: Option<Lease>,
         media: Option<crate::media::ToolMediaCommit>,
     ) -> Result<(), Error> {
+        use crate::context_policy::history_segments::NativeHistoryWrite;
+        self.save_guarded_native(
+            key,
+            expected,
+            NativeHistoryWrite::full(checkpoint),
+            lease,
+            media,
+        )
+        .await
+        .map(|_| ())
+    }
+    async fn save_guarded_native(
+        &self,
+        key: &str,
+        expected: Option<u64>,
+        write: crate::context_policy::history_segments::NativeHistoryWrite,
+        lease: Option<Lease>,
+        media: Option<crate::media::ToolMediaCommit>,
+    ) -> Result<Option<crate::context_policy::history_segments::NativeHistorySeal>, Error> {
+        use crate::context_policy::history_segments::{Root, WriteMode};
+        if key.starts_with("history-segment-v1:") {
+            return Err(Error::Checkpoint(
+                "immutable history segment address is reserved".into(),
+            ));
+        }
         let next = expected
             .unwrap_or(0)
             .checked_add(1)
             .ok_or_else(|| Error::Checkpoint("checkpoint revision exhausted".into()))?;
-        if next != checkpoint.revision {
+        let mode = write.into_mode();
+        let supplied = match &mode {
+            WriteMode::Full(cp) => cp.revision,
+            WriteMode::Delta { plan, .. } => plan.root.checkpoint.revision,
+        };
+        if next != supplied {
             return Err(Error::Checkpoint(
                 "checkpoint revision must advance exactly once".into(),
             ));
         }
         let revision = i64::try_from(next).map_err(db_error)?;
-        let expected = expected.map(i64::try_from).transpose().map_err(db_error)?;
+        let expected_db = expected.map(i64::try_from).transpose().map_err(db_error)?;
         let key = key.to_string();
         let clock = self.clock.clone();
         self.transaction_scoped(lease.clone(), move |tx| {
             let now = clock.now_ms();
-            if let Some(lease) = &lease {
-                check_lease(tx, lease, now)?;
-            }
-            if let Some(media) = &media {
-                let lease = lease.as_ref().ok_or_else(||db_error("tool media requires a fenced checkpoint writer"))?;
-                media_stage::publish_tool_media(tx,lease,&key,expected,&checkpoint,media)?;
-            }
-            let payload = encode_checkpoint_payload(tx, &key, checkpoint)?;
+            if let Some(lease) = &lease { check_lease(tx, lease, now)?; }
+            let epoch = lease.as_ref().map(Lease::checkpoint_epoch);
+            let (payload, receipt) = match mode {
+                WriteMode::Full(checkpoint) => {
+                    if let Some(media) = &media {
+                        let lease = lease.as_ref().ok_or_else(||db_error("tool media requires a fenced checkpoint writer"))?;
+                        media_stage::publish_tool_media(tx,lease,&key,expected_db,&checkpoint,media)?;
+                    }
+                    encode_checkpoint_payload(tx, &key, *checkpoint, epoch)?
+                }
+                WriteMode::Delta { seal, plan } => {
+                    if media.is_some() { return Err(db_error("native history delta cannot publish tool media")); }
+                    let epoch = epoch.ok_or_else(|| db_error("native history delta requires a fenced checkpoint writer"))?;
+                    seal.validate_binding(&key, expected, &plan.root.checkpoint.composition, &epoch)?;
+                    let row: Option<(u64, String)> = tx.query_row(
+                        "SELECT revision,payload FROM agent_runtime_checkpoints WHERE key=?1",
+                        [&key], |row| Ok((row.get(0)?, row.get(1)?))
+                    ).optional().map_err(db_error)?;
+                    let (old, root) = row.ok_or_else(|| db_error("native history root missing"))?;
+                    seal.validate_root(&Root::parse(&root)?, old)?;
+                    // Positive membership of every verified segment under the
+                    // same write transaction. Only row identities/revisions,
+                    // never archived payload bytes. No artificial count cap.
+                    let mut query = tx.prepare_cached("SELECT revision FROM agent_runtime_checkpoints WHERE key=?1").map_err(db_error)?;
+                    for segment in seal.segment_keys() {
+                        let old: Option<u64> = query.query_row([segment], |row| row.get(0)).optional().map_err(db_error)?;
+                        if old != Some(1) { return Err(db_error("native history segment missing or changed revision")); }
+                    }
+                    let receipt = plan.seal(&key, epoch);
+                    (write_history_plan(tx, *plan)?, receipt)
+                }
+            };
             const UPDATE_CHECKPOINT: &str = "UPDATE agent_runtime_checkpoints SET revision=?1,payload=?2 WHERE key=?3 AND revision=?4";
             const INSERT_CHECKPOINT: &str = "INSERT INTO agent_runtime_checkpoints(key,revision,payload) VALUES(?1,?2,?3) ON CONFLICT(key) DO NOTHING";
-            let changed = if let Some(expected) = expected {
-                tx.execute(UPDATE_CHECKPOINT, params![revision, payload, key, expected])
-                    .map_err(db_error)?
+            let changed = if let Some(expected) = expected_db {
+                tx.execute(UPDATE_CHECKPOINT, params![revision,payload,key,expected]).map_err(db_error)?
             } else {
-                tx.execute(INSERT_CHECKPOINT, params![key, revision, payload])
-                    .map_err(db_error)?
+                tx.execute(INSERT_CHECKPOINT, params![key,revision,payload]).map_err(db_error)?
             };
-            if changed != 1 {
-                return Err(Error::Checkpoint("concurrent thread update".into()));
-            }
-            Ok(())
+            if changed != 1 { return Err(Error::Checkpoint("concurrent thread update".into())); }
+            Ok(receipt)
         }).await
     }
 }
@@ -1220,6 +1285,16 @@ impl Checkpointer for GuardedCheckpointer {
     ) -> Result<(), Error> {
         self.store
             .save_guarded(key, expected, checkpoint, Some(self.lease.clone()), None)
+            .await
+    }
+    async fn save_native(
+        &self,
+        key: &str,
+        expected: Option<u64>,
+        write: crate::context_policy::history_segments::NativeHistoryWrite,
+    ) -> Result<Option<crate::context_policy::history_segments::NativeHistorySeal>, Error> {
+        self.store
+            .save_guarded_native(key, expected, write, Some(self.lease.clone()), None)
             .await
     }
     async fn save_tool_media(

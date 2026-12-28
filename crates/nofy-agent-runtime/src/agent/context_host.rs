@@ -63,7 +63,7 @@ impl AgentHost<'_> {
             }
         }
         if !proofs.is_empty() {
-            self.state.native_scope_proofs.extend(proofs);
+            self.state.native_scope_proofs_mut().extend(proofs);
             self.commit().await?;
         }
         Ok(())
@@ -74,9 +74,9 @@ impl AgentHost<'_> {
             return Ok(None);
         }
         if self.state.context_progress.step != self.state.steps {
-            self.state.context_progress.step = self.state.steps;
-            self.state.context_progress.completed.clear();
-            self.state.context_progress.pending = None;
+            self.state.context_progress_mut().step = self.state.steps;
+            self.state.context_progress_mut().completed.clear();
+            self.state.context_progress_mut().pending = None;
         }
         let policies = self.agent.context_policies.clone();
         for (identity, policy) in &policies {
@@ -154,7 +154,7 @@ impl AgentHost<'_> {
                 }
                 let Some(plan) = proposal else {
                     self.state
-                        .context_progress
+                        .context_progress_mut()
                         .completed
                         .insert(identity.clone());
                     continue;
@@ -166,7 +166,7 @@ impl AgentHost<'_> {
                 {
                     return Err(Error::Composition("context plan exceeds 64 KiB".into()));
                 }
-                self.state.context_progress.sequence = self
+                self.state.context_progress_mut().sequence = self
                     .state
                     .context_progress
                     .sequence
@@ -186,10 +186,10 @@ impl AgentHost<'_> {
                 if policy.allows_historical_scopes()
                     && prepared.plan.get("manual").and_then(Value::as_bool) == Some(true)
                 {
-                    self.state.context_progress.manual_context_input =
+                    self.state.context_progress_mut().manual_context_input =
                         self.state.hook_progress.input_start_index;
                 }
-                self.state.context_progress.pending = Some(prepared.clone());
+                self.state.context_progress_mut().pending = Some(prepared.clone());
                 self.commit().await?;
                 prepared
             };
@@ -203,9 +203,9 @@ impl AgentHost<'_> {
             match gate.control {
                 HookDecision::Pause { reason } => return Ok(Some(self.hook_pause(reason))),
                 HookDecision::Deny { .. } => {
-                    self.state.context_progress.pending = None;
+                    self.state.context_progress_mut().pending = None;
                     self.state
-                        .context_progress
+                        .context_progress_mut()
                         .completed
                         .insert(identity.clone());
                     self.commit().await?;
@@ -420,7 +420,7 @@ impl AgentHost<'_> {
                         .len()
             {
                 self.agent.validate_live_history(&view).await?;
-                self.state.historical_context_scopes = next.historical_context_scopes;
+                *self.state.historical_context_scopes_mut() = next.historical_context_scopes;
                 projected = Some(view.len());
             }
         }
@@ -603,7 +603,7 @@ impl AgentHost<'_> {
             );
         }
         self.agent.validate_live_history(&messages).await?;
-        self.state.native_epoch_projections = candidate.native_epoch_projections;
+        *self.state.native_epoch_projections_mut() = candidate.native_epoch_projections;
         self.finish_context(
             identity,
             operation,
@@ -646,7 +646,7 @@ impl AgentHost<'_> {
                     "projected context exceeds 16 MiB".into(),
                 ));
             }
-            self.state.context_progress.active_projections =
+            self.state.context_progress_mut().active_projections =
                 candidate.context_progress.active_projections;
             return self
                 .finish_context(
@@ -713,12 +713,12 @@ impl AgentHost<'_> {
             ));
         }
         let before = self.state.messages.len();
-        self.state.hook_progress.input_start_index = self
+        self.state.hook_progress_mut().input_start_index = self
             .state
             .hook_progress
             .input_start_index
             .map(|index| index - update.retained_from + update.retained_at);
-        self.state.hook_progress.synthetic_inputs = self
+        self.state.hook_progress_mut().synthetic_inputs = self
             .state
             .hook_progress
             .synthetic_inputs
@@ -731,12 +731,13 @@ impl AgentHost<'_> {
             )
             .collect();
         // Legacy destructive replacement invalidates raw-index exchange provenance.
-        self.state.native_exchanges.clear();
-        self.state.native_scope_proofs.clear();
-        self.state.native_epoch_projections.clear();
-        self.state.native_epoch_handoff = None;
-        self.state.messages = std::mem::take(&mut update.messages);
-        self.state.input_progress.capture = self
+        self.state.native_exchanges_mut().clear();
+        self.state.native_scope_proofs_mut().clear();
+        self.state.native_epoch_projections_mut().clear();
+        *self.state.native_epoch_handoff_mut() = None;
+        self.state
+            .replace_history(std::mem::take(&mut update.messages));
+        self.state.input_progress_mut().capture = self
             .state
             .input_progress
             .capture
@@ -787,16 +788,17 @@ impl AgentHost<'_> {
         replan: bool,
         usage_already_recorded: bool,
     ) -> Result<(), Error> {
-        self.state.input_tokens = self.state.input_tokens.saturating_add(update.input_tokens);
-        self.state.output_tokens = self
+        *self.state.input_tokens_mut() =
+            self.state.input_tokens.saturating_add(update.input_tokens);
+        *self.state.output_tokens_mut() = self
             .state
             .output_tokens
             .saturating_add(update.output_tokens);
-        self.state.hook_progress.prepared_model = None;
-        self.state.context_progress.pending = None;
+        self.state.hook_progress_mut().prepared_model = None;
+        self.state.context_progress_mut().pending = None;
         if !replan {
             self.state
-                .context_progress
+                .context_progress_mut()
                 .completed
                 .insert(identity.into());
         }

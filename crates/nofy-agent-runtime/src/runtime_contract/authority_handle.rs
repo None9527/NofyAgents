@@ -153,6 +153,15 @@ impl Checkpointer for FencedRuntimeState {
     ) -> Result<(), Error> {
         Checkpointer::save(self.0.as_ref(), key, expected, checkpoint).await
     }
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    async fn save_native(
+        &self,
+        key: &str,
+        expected: Option<u64>,
+        write: crate::context_policy::history_segments::NativeHistoryWrite,
+    ) -> Result<Option<crate::context_policy::history_segments::NativeHistorySeal>, Error> {
+        Checkpointer::save_native(self.0.as_ref(), key, expected, write).await
+    }
     async fn save_tool_media(
         &self,
         key: &str,

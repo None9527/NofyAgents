@@ -30,6 +30,108 @@ impl Head {
             && self.digest.bytes().all(|b| b.is_ascii_hexdigit())
     }
 }
+/// Receipt of an actual fenced native commit, not an external append assertion.
+/// Constructed only after the storage transaction has verified a prefix.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct NativeHistorySeal {
+    owner: String,
+    composition: String,
+    revision: u64,
+    epoch: crate::state::CheckpointEpoch,
+    head: Head,
+    proofs: BTreeSet<ProofKey>,
+    chain: Vec<Head>,
+}
+impl NativeHistorySeal {
+    pub(crate) fn end(&self) -> usize {
+        self.head.end
+    }
+    pub(crate) fn segment_keys(&self) -> impl Iterator<Item = String> + '_ {
+        self.chain
+            .iter()
+            .map(|head| head.key(&self.owner, &self.composition))
+    }
+    pub(crate) fn validate_binding(
+        &self,
+        owner: &str,
+        revision: Option<u64>,
+        composition: &str,
+        epoch: &crate::state::CheckpointEpoch,
+    ) -> Result<(), Error> {
+        if self.owner != owner
+            || Some(self.revision) != revision
+            || self.composition != composition
+            || &self.epoch != epoch
+            || self.chain.last() != Some(&self.head)
+        {
+            return Err(invalid("native history seal authority changed"));
+        }
+        Ok(())
+    }
+    pub(crate) fn validate_root(&self, root: &Root, revision: u64) -> Result<(), Error> {
+        if revision != self.revision
+            || root.checkpoint.revision != revision
+            || root.checkpoint.composition != self.composition
+            || root.history_head.as_ref() != Some(&self.head)
+        {
+            return Err(invalid("native history seal head changed"));
+        }
+        Ok(())
+    }
+}
+
+/// Opaque internal checkpoint request. Third-party Checkpointer implementations
+/// inherit the full-write behavior; only a native live-state owner constructs a delta.
+#[doc(hidden)]
+pub struct NativeHistoryWrite(WriteMode);
+pub(crate) enum WriteMode {
+    Full(Box<Checkpoint>),
+    Delta {
+        seal: NativeHistorySeal,
+        plan: Box<Plan>,
+    },
+}
+impl NativeHistoryWrite {
+    pub(crate) fn full(checkpoint: Checkpoint) -> Self {
+        Self(WriteMode::Full(Box::new(checkpoint)))
+    }
+    #[cfg(test)]
+    pub(crate) fn is_incremental(&self) -> bool {
+        matches!(&self.0, WriteMode::Delta { .. })
+    }
+    pub(crate) fn into_mode(self) -> WriteMode {
+        self.0
+    }
+    pub(crate) fn delta(
+        seal: NativeHistorySeal,
+        live: &RunState,
+        tail: Checkpoint,
+    ) -> Result<Self, Error> {
+        if tail.version != 1
+            || tail.composition != seal.composition
+            || seal.revision.checked_add(1) != Some(tail.revision)
+            || live.messages.get(seal.end()..) != Some(tail.state.messages.as_slice())
+        {
+            return Err(invalid("native history tail does not match live append"));
+        }
+        validate_projections(live, &seal.proofs)?;
+        let should_seal = should_seal(&tail.state, &tail.state.messages)?;
+        let plan = plan_tail(
+            &seal.owner,
+            tail,
+            Some(seal.head.clone()),
+            seal.proofs.clone(),
+            seal.chain.clone(),
+            should_seal,
+        )?;
+        Ok(Self(WriteMode::Delta {
+            seal,
+            plan: Box::new(plan),
+        }))
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct Root {
     #[serde(flatten)]
@@ -96,7 +198,7 @@ impl Root {
         messages.append(&mut self.checkpoint.state.messages);
         self.checkpoint.state.messages = messages;
         self.checkpoint.version = 1;
-        validate_projections(&self.checkpoint, &prefix.proofs)?;
+        validate_projections(&self.checkpoint.state, &prefix.proofs)?;
         Ok(self.checkpoint)
     }
 }
@@ -121,22 +223,22 @@ fn source_key(p: &StoredContextSource) -> ProofKey {
     (p.start, p.end, p.source_digest.clone())
 }
 
-fn validate_projections(cp: &Checkpoint, proofs: &BTreeSet<ProofKey>) -> Result<(), Error> {
-    if !cp.state.context_progress.stored_context_sources.is_empty() {
+fn validate_projections(state: &RunState, proofs: &BTreeSet<ProofKey>) -> Result<(), Error> {
+    if !state.context_progress.stored_context_sources.is_empty() {
         return Err(invalid(
             "segmented checkpoint contains legacy storage references",
         ));
     }
     let mut end = 0;
-    for p in &cp.state.context_progress.active_projections {
+    for p in &state.context_progress.active_projections {
         if p.start < end || p.end <= p.start {
             return Err(invalid("overlapping active projections"));
         }
         end = p.end;
         if proofs.contains(&(p.start, p.end, p.source_digest.clone())) {
-            p.validate_shape(&cp.state)?;
+            p.validate_shape(state)?;
         } else {
-            p.validate(&cp.state)?;
+            p.validate(state)?;
         }
     }
     Ok(())
@@ -148,12 +250,14 @@ pub(crate) struct VerifiedPrefix {
     head: Head,
     messages: Vec<Message>,
     proofs: BTreeSet<ProofKey>,
+    chain: Vec<Head>,
 }
 pub(crate) struct Chain {
     head: Head,
     next: Option<Head>,
     chunks: Vec<Vec<Message>>,
     proofs: BTreeSet<ProofKey>,
+    chain: Vec<Head>,
 }
 impl Chain {
     pub(crate) fn new(head: Head) -> Self {
@@ -162,6 +266,7 @@ impl Chain {
             head,
             chunks: Vec::new(),
             proofs: BTreeSet::new(),
+            chain: Vec::new(),
         }
     }
     pub(crate) fn next(&self) -> Option<&Head> {
@@ -222,6 +327,7 @@ impl Chain {
             previous_end = proof.end;
         }
         self.chunks.push(messages);
+        self.chain.push(head);
         self.next = meta.previous;
         Ok(())
     }
@@ -233,12 +339,33 @@ impl Chain {
             head: self.head,
             messages: self.chunks.into_iter().rev().flatten().collect(),
             proofs: self.proofs,
+            chain: self.chain.into_iter().rev().collect(),
         })
     }
 }
 pub(crate) struct Plan {
     pub(crate) root: Root,
     pub(crate) segment: Option<(String, Checkpoint, String)>,
+    proofs: BTreeSet<ProofKey>,
+    chain: Vec<Head>,
+}
+impl Plan {
+    pub(crate) fn seal(
+        &self,
+        owner: &str,
+        epoch: crate::state::CheckpointEpoch,
+    ) -> Option<NativeHistorySeal> {
+        let head = self.root.history_head.clone()?;
+        Some(NativeHistorySeal {
+            owner: owner.into(),
+            composition: self.root.checkpoint.composition.clone(),
+            revision: self.root.checkpoint.revision,
+            epoch,
+            head,
+            proofs: self.proofs.clone(),
+            chain: self.chain.clone(),
+        })
+    }
 }
 /// Keep existing verified prefix only if the caller's exact logical history
 /// matches. Public arbitrary Checkpointer writes are never assumed append-only.
@@ -255,11 +382,11 @@ pub(crate) fn plan(
         (prefix.head == head
             && prefix.messages.len() == head.end
             && cp.state.messages.get(..head.end) == Some(prefix.messages.as_slice()))
-        .then_some((head, prefix.proofs))
+        .then_some((head, prefix.proofs, prefix.chain))
     });
-    let (prior, proofs) = match verified {
-        Some((head, proofs)) => (Some(head), proofs),
-        None => (None, BTreeSet::new()),
+    let (prior, proofs, chain) = match verified {
+        Some((head, proofs, chain)) => (Some(head), proofs, chain),
+        None => (None, BTreeSet::new(), Vec::new()),
     };
     let start = prior.as_ref().map_or(0, |h| h.end);
     let tail = cp
@@ -267,13 +394,33 @@ pub(crate) fn plan(
         .messages
         .get(start..)
         .ok_or_else(|| invalid("history prefix out of bounds"))?;
-    let seal = !tail.is_empty()
-        && cp.state.complete
-        && !cp.state.has_pending_work()
+    let seal = should_seal(&cp.state, tail)?;
+    if prior.is_some() || seal {
+        validate_projections(&cp.state, &proofs)?;
+    }
+    if start != 0 {
+        cp.state.messages = cp.state.messages.split_off(start);
+    }
+    plan_tail(owner, cp, prior, proofs, chain, seal)
+}
+fn should_seal(state: &RunState, tail: &[Message]) -> Result<bool, Error> {
+    Ok(!tail.is_empty()
+        && state.complete
+        && !state.has_pending_work()
         && serde_json::to_vec(tail)
             .map_err(|_| invalid("history serialization failed"))?
             .len()
-            >= MIN_SEAL_BYTES;
+            >= MIN_SEAL_BYTES)
+}
+fn plan_tail(
+    owner: &str,
+    mut cp: Checkpoint,
+    prior: Option<Head>,
+    mut proofs: BTreeSet<ProofKey>,
+    mut chain: Vec<Head>,
+    seal: bool,
+) -> Result<Plan, Error> {
+    let start = prior.as_ref().map_or(0, |h| h.end);
     if prior.is_none() && !seal {
         return Ok(Plan {
             root: Root {
@@ -281,13 +428,13 @@ pub(crate) fn plan(
                 history_head: None,
             },
             segment: None,
+            proofs,
+            chain,
         });
     }
-    // A new physical encoding does not change context projection rules.
-    validate_projections(&cp, &proofs)?;
     let mut segment = None;
     let head = if seal {
-        let sealed = cp.state.messages.split_off(start);
+        let sealed = std::mem::take(&mut cp.state.messages);
         let end = start
             .checked_add(sealed.len())
             .ok_or_else(|| invalid("history length overflow"))?;
@@ -311,6 +458,7 @@ pub(crate) fn plan(
         }) {
             return Err(invalid("overlapping projection certification"));
         }
+        proofs.extend(certified.iter().map(source_key));
         let meta = Meta {
             kind: "history-segment-v1".into(),
             owner: owner_digest(owner),
@@ -336,11 +484,9 @@ pub(crate) fn plan(
             digest: system::digest_bytes(payload.as_bytes()),
         };
         segment = Some((head.key(owner, &cp.composition), record, payload));
-        cp.state.messages.clear();
+        chain.push(head.clone());
         head
     } else {
-        let tail = cp.state.messages.split_off(start);
-        cp.state.messages = tail;
         prior.ok_or_else(|| invalid("missing reusable prefix"))?
     };
     cp.version = 2;
@@ -350,6 +496,8 @@ pub(crate) fn plan(
             history_head: Some(head),
         },
         segment,
+        proofs,
+        chain,
     })
 }
 

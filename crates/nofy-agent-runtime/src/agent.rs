@@ -13,6 +13,7 @@ mod hook_host;
 mod identity_tests;
 mod input_host;
 mod invocation;
+mod live_state;
 mod loop_host;
 mod model_host;
 mod recipe_host;
@@ -410,7 +411,7 @@ struct AgentHost<'a> {
     // Restored completions are sealed; live ones can still accept queued
     // steering before their first closing boundary.
     closing: bool,
-    state: RunState,
+    state: live_state::LiveState,
     key: String,
     revision: Option<u64>,
     events: Option<mpsc::Sender<RunEvent>>,

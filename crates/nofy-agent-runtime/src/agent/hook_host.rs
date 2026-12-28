@@ -141,7 +141,7 @@ impl Agent {
             tools: self.tools.clone(),
             context: cleanup,
             closing: state.complete,
-            state,
+            state: state.into(),
             key,
             revision,
             events,
@@ -177,7 +177,7 @@ impl Agent {
             let _ = host.commit().await;
         }
         if let Ok(RunOutcome::Cancelled { state } | RunOutcome::BudgetExceeded { state }) = result {
-            *state = host.state;
+            *state = host.state.into_public();
         }
     }
 }
@@ -204,7 +204,7 @@ impl AgentHost<'_> {
     }
     pub(super) fn queue_hook(&mut self, name: &str, operation: String, payload: Value) {
         if self.agent.hooks.is_some() {
-            self.state.hook_progress.facts.push_back(HookFact {
+            self.state.hook_progress_mut().facts.push_back(HookFact {
                 name: name.into(),
                 operation,
                 payload,
@@ -298,19 +298,19 @@ impl AgentHost<'_> {
                     "fact hook attempted to change completed work".into(),
                 ));
             }
-            self.state.hook_progress.facts.pop_front();
+            self.state.hook_progress_mut().facts.pop_front();
             self.commit().await?;
         }
         Ok(None)
     }
     pub(super) async fn refuse_hook(&mut self, reason: String) -> Result<(), Error> {
-        self.state.complete = true;
-        self.state.output = reason.clone();
-        self.state.completion_info.refusal = Some(reason);
-        self.state.direct_result_intent = None;
-        self.state.direct_result = None;
-        self.state.hook_progress.pending_input = None;
-        self.state.hook_progress.prepared_model = None;
+        *self.state.complete_mut() = true;
+        *self.state.output_mut() = reason.clone();
+        self.state.completion_info_mut().refusal = Some(reason);
+        *self.state.direct_result_intent_mut() = None;
+        *self.state.direct_result_mut() = None;
+        self.state.hook_progress_mut().pending_input = None;
+        self.state.hook_progress_mut().prepared_model = None;
         if self
             .state
             .hook_progress
@@ -318,9 +318,9 @@ impl AgentHost<'_> {
             .as_ref()
             .is_some_and(|sources| sources.pending.is_none())
         {
-            self.state.hook_progress.prepared_sources = None;
+            self.state.hook_progress_mut().prepared_sources = None;
         }
-        self.state.hook_progress.stop_done = true;
+        self.state.hook_progress_mut().stop_done = true;
         self.queue_hook(
             "turn_done",
             self.hook_operation("refused"),
@@ -377,8 +377,8 @@ impl AgentHost<'_> {
                 ));
             }
         }
-        self.state.messages.push(message.clone());
-        self.state.hook_progress.pending_input = None;
+        self.state.append(message.clone());
+        self.state.hook_progress_mut().pending_input = None;
         self.queue_hook(
             "turn_start",
             self.hook_operation("start"),
@@ -417,7 +417,7 @@ impl AgentHost<'_> {
             if call.id != original {
                 return Err(Error::Tool("middleware changed tool call identity".into()));
             }
-            self.state.hook_progress.prepared_tool = Some(PreparedTool {
+            self.state.hook_progress_mut().prepared_tool = Some(PreparedTool {
                 call: call.clone(),
                 hooks_done: false,
             });
@@ -460,7 +460,7 @@ impl AgentHost<'_> {
             return Err(Error::Tool("hook changed tool call identity".into()));
         }
         *call = patched;
-        self.state.hook_progress.prepared_tool = Some(PreparedTool {
+        self.state.hook_progress_mut().prepared_tool = Some(PreparedTool {
             call: call.clone(),
             hooks_done: true,
         });
@@ -476,17 +476,17 @@ impl AgentHost<'_> {
         reason: String,
         source: &str,
     ) -> Result<(), Error> {
-        self.state.in_flight = None;
-        self.state.direct_result_intent = None;
-        self.state.hook_progress.prepared_tool = None;
+        *self.state.in_flight_mut() = None;
+        *self.state.direct_result_intent_mut() = None;
+        self.state.hook_progress_mut().prepared_tool = None;
         let result_index = self.state.messages.len();
         let content = json!({"error":reason});
-        self.state.messages.push(Message::Tool {
+        self.state.append(Message::Tool {
             call_id: call.id.clone(),
             content: content.clone(),
             is_error: true,
         });
-        self.state.pending_tools.pop_front();
+        self.state.pending_tools_mut().pop_front();
         let event = if source == "policy" {
             "permission_denied"
         } else {
@@ -504,7 +504,7 @@ impl AgentHost<'_> {
                 Some(result_index),
             )?;
         }
-        crate::mailbox::finish_user_command(&mut self.state, &call.id, true)?;
+        self.state.finish_user_command(&call.id, true)?;
         self.commit().await?;
         self.emit(RunEvent::ToolCompleted {
             call_id: call.id.clone(),
@@ -542,7 +542,7 @@ impl AgentHost<'_> {
                 .as_ref()
                 .is_some_and(|prepared| prepared.context_revisions != revisions)
             {
-                self.state.hook_progress.prepared_model = None;
+                self.state.hook_progress_mut().prepared_model = None;
                 self.commit().await?;
             }
             let prepared = self.state.hook_progress.prepared_model.clone();
@@ -608,7 +608,7 @@ impl AgentHost<'_> {
                         .map_err(|e| Error::Composition(e.to_string()))?
                 ));
                 if self.agent.hooks.is_some() {
-                    self.state.hook_progress.prepared_model = Some(PreparedModel {
+                    self.state.hook_progress_mut().prepared_model = Some(PreparedModel {
                         request: serde_json::to_value(&request)
                             .map_err(|e| Error::Composition(e.to_string()))?,
                         operation: operation.clone(),
@@ -645,7 +645,7 @@ impl AgentHost<'_> {
                         ));
                     }
                 }
-                self.state.hook_progress.prepared_model = Some(PreparedModel {
+                self.state.hook_progress_mut().prepared_model = Some(PreparedModel {
                     request: serde_json::to_value(&request)
                         .map_err(|e| Error::Composition(e.to_string()))?,
                     operation,
@@ -655,7 +655,7 @@ impl AgentHost<'_> {
                 self.commit().await?;
             }
             if self.context_revisions().await? != revisions {
-                self.state.hook_progress.prepared_model = None;
+                self.state.hook_progress_mut().prepared_model = None;
                 self.commit().await?;
                 continue;
             }
@@ -710,8 +710,8 @@ impl AgentHost<'_> {
                     {
                         // The complete prepared request genuinely does not fit;
                         // a different eligible source may now be attempted.
-                        self.state.hook_progress.prepared_model = None;
-                        self.state.hook_progress.prepared_sources = None;
+                        self.state.hook_progress_mut().prepared_model = None;
+                        self.state.hook_progress_mut().prepared_sources = None;
                         self.commit().await?;
                         return Ok(Err(Step::Continue));
                     }
@@ -753,14 +753,12 @@ impl AgentHost<'_> {
         match result.control {
             HookDecision::Pause { reason } => return Ok(Some(self.hook_pause(reason))),
             HookDecision::Deny { reason } => {
-                self.state.hook_progress.stop_attempts =
+                self.state.hook_progress_mut().stop_attempts =
                     self.state.hook_progress.stop_attempts.saturating_add(1);
-                self.state.complete = false;
-                self.state
-                    .hook_progress
-                    .synthetic_inputs
-                    .push(self.state.messages.len());
-                self.state.messages.push(Message::User {
+                *self.state.complete_mut() = false;
+                let index = self.state.messages.len();
+                self.state.hook_progress_mut().synthetic_inputs.push(index);
+                self.state.append(Message::User {
                     content: format!("Stop hook requests further work: {reason}"),
                 });
                 self.commit().await?;
@@ -769,11 +767,11 @@ impl AgentHost<'_> {
             HookDecision::Stop {
                 reason: Some(reason),
             } => {
-                self.state.completion_info.hook_stop_reason = Some(reason);
+                self.state.completion_info_mut().hook_stop_reason = Some(reason);
             }
             _ => {}
         }
-        self.state.hook_progress.stop_done = true;
+        self.state.hook_progress_mut().stop_done = true;
         self.queue_hook(
             "turn_done",
             self.hook_operation("done"),

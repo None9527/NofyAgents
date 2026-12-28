@@ -32,7 +32,7 @@ impl AgentHost<'_> {
             if saved.pending.is_none()
                 && (saved.revisions != revisions || saved.input_digest != input_digest)
             {
-                self.state.hook_progress.prepared_sources = None;
+                self.state.hook_progress_mut().prepared_sources = None;
                 self.commit().await?;
                 return Ok(None);
             }
@@ -91,7 +91,7 @@ impl AgentHost<'_> {
                             "prepared context plan exceeds 16 MiB".into(),
                         ));
                     }
-                    self.state.hook_progress.source_sequence = self
+                    self.state.hook_progress_mut().source_sequence = self
                         .state
                         .hook_progress
                         .source_sequence
@@ -124,7 +124,7 @@ impl AgentHost<'_> {
                         pending: None,
                     });
                     saved.pending = Some(pending.clone());
-                    self.state.hook_progress.prepared_sources = progress.clone();
+                    self.state.hook_progress_mut().prepared_sources = progress.clone();
                     self.commit().await?;
                     Some(pending)
                 } else {
@@ -148,7 +148,7 @@ impl AgentHost<'_> {
             let contribution = match result {
                 Ok(messages) => messages,
                 Err(Error::Cancelled) => {
-                    self.state.hook_progress.prepared_sources = None;
+                    self.state.hook_progress_mut().prepared_sources = None;
                     self.commit().await?;
                     return Err(Error::Cancelled);
                 }
@@ -162,12 +162,12 @@ impl AgentHost<'_> {
                 saved.pending = None;
                 let original_revisions = saved.revisions.clone();
                 let original_input = saved.input_digest.clone();
-                self.state.hook_progress.prepared_sources = progress.clone();
+                self.state.hook_progress_mut().prepared_sources = progress.clone();
                 self.commit().await?;
                 if self.context_revisions().await? != original_revisions
                     || content_digest(&self.state.messages)? != original_input
                 {
-                    self.state.hook_progress.prepared_sources = None;
+                    self.state.hook_progress_mut().prepared_sources = None;
                     self.commit().await?;
                     return Ok(None);
                 }

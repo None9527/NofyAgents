@@ -386,41 +386,40 @@ pub(crate) fn command_operation(
     .map_err(|e| Error::Checkpoint(e.to_string()))
 }
 pub(crate) fn finish_user_command(
-    state: &mut crate::RunState,
+    messages: &[crate::Message],
+    input: &mut InputProgress,
+    hooks: &mut crate::hooks::progress::HookProgress,
     call_id: &str,
     is_error: bool,
 ) -> Result<(), Error> {
-    let Some(command) = &state.input_progress.command else {
+    let Some(command) = &input.command else {
         return Ok(());
     };
     command.validate()?;
     if command.call.id != call_id {
         return Ok(());
     }
-    let index = state
-        .messages
+    let index = messages
         .len()
         .checked_sub(1)
         .ok_or_else(|| Error::Checkpoint("user command has no result".into()))?;
     if !matches!(
-        state.messages.get(index),
+        messages.get(index),
         Some(crate::Message::Tool { call_id: result, .. }) if result == call_id
     ) {
         return Err(Error::Checkpoint(
             "user command result is not paired".into(),
         ));
     }
-    let command = state
-        .input_progress
+    let command = input
         .command
         .take()
         .ok_or_else(|| Error::Checkpoint("pending user command missing".into()))?;
-    state.hook_progress.synthetic_inputs.push(index);
-    state
-        .input_progress
+    hooks.synthetic_inputs.push(index);
+    input
         .delivered
         .insert(command.delivery.sequence, command.delivery.digest.clone());
-    state.input_progress.unacknowledged = Some(InputAcknowledgment {
+    input.unacknowledged = Some(InputAcknowledgment {
         delivery: command.delivery,
         rejection: is_error.then(|| "user tool command returned an error".into()),
         peer_index: None,

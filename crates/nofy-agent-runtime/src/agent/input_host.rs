@@ -65,34 +65,34 @@ impl AgentHost<'_> {
             // A new completion needs its own hook and capture identity. This
             // commits with the accepted input, retaining the root's counters.
             if self.agent.hooks.is_some() {
-                self.state.hook_progress.turn = self
+                self.state.hook_progress_mut().turn = self
                     .state
                     .hook_progress
                     .turn
                     .checked_add(1)
                     .ok_or_else(|| Error::Checkpoint("hook turn ordinal exhausted".into()))?;
-                self.state.hook_progress.stop_attempts = 0;
+                self.state.hook_progress_mut().stop_attempts = 0;
             }
             if self.agent.hooks.is_some()
                 || !self.agent.context_policies.is_empty()
                 || self.agent.recipe.is_some()
             {
-                self.state.context_progress.active_projections =
+                self.state.context_progress_mut().active_projections =
                     crate::context_policy::ActiveContextProjection::anchored_for_next_turn(
                         &self.state,
                     )?;
-                self.state.hook_progress.input_start_index = Some(self.state.messages.len());
-                self.state.hook_progress.synthetic_inputs.clear();
+                self.state.hook_progress_mut().input_start_index = Some(self.state.messages.len());
+                self.state.hook_progress_mut().synthetic_inputs.clear();
             }
         }
-        self.state.complete = false;
-        self.state.output.clear();
-        self.state.completion_info = Default::default();
-        self.state.deterministic_tool_failures.clear();
-        self.state.last_model_discard = None;
-        self.state.direct_result_intent = None;
-        self.state.direct_result = None;
-        self.state.hook_progress.stop_done = false;
+        *self.state.complete_mut() = false;
+        self.state.output_mut().clear();
+        *self.state.completion_info_mut() = Default::default();
+        self.state.deterministic_tool_failures_mut().clear();
+        *self.state.last_model_discard_mut() = None;
+        *self.state.direct_result_intent_mut() = None;
+        *self.state.direct_result_mut() = None;
+        self.state.hook_progress_mut().stop_done = false;
         self.closing = false;
         Ok(())
     }
@@ -126,7 +126,7 @@ impl AgentHost<'_> {
                 .0
                 .acknowledge(&ack.delivery, ack.rejection.clone())
                 .await?;
-            self.state.input_progress.unacknowledged = None;
+            self.state.input_progress_mut().unacknowledged = None;
             self.commit().await?;
             if ack.rejection.is_none()
                 && let MailInput::Interject { message } | MailInput::FollowUp { message } =
@@ -227,8 +227,8 @@ impl AgentHost<'_> {
                 }
             };
             delivery.validate()?;
-            self.state.input_progress.backend = Some(identity);
-            self.state.input_progress.pending = Some(delivery.clone());
+            self.state.input_progress_mut().backend = Some(identity);
+            self.state.input_progress_mut().pending = Some(delivery.clone());
             self.commit().await?;
             delivery
         };
@@ -246,14 +246,16 @@ impl AgentHost<'_> {
             let command = UserToolCommand::from_delivery(delivery)?;
             self.start_mailbox_input()?;
             let index = self.state.messages.len();
-            self.state.messages.push(Message::Assistant {
+            self.state.append(Message::Assistant {
                 content: String::new(),
                 tool_calls: vec![command.call.clone()],
             });
-            self.state.hook_progress.synthetic_inputs.push(index);
-            self.state.pending_tools.push_back(command.call.clone());
-            self.state.input_progress.pending = None;
-            self.state.input_progress.command = Some(command);
+            self.state.hook_progress_mut().synthetic_inputs.push(index);
+            self.state
+                .pending_tools_mut()
+                .push_back(command.call.clone());
+            self.state.input_progress_mut().pending = None;
+            self.state.input_progress_mut().command = Some(command);
             self.commit().await?;
             return Ok(Some(Step::Continue));
         }
@@ -283,8 +285,8 @@ impl AgentHost<'_> {
             }
             self.start_mailbox_input()?;
             let index = self.state.messages.len();
-            self.state.messages.push(view);
-            self.state.hook_progress.synthetic_inputs.push(index);
+            self.state.append(view);
+            self.state.hook_progress_mut().synthetic_inputs.push(index);
             return self.settle_input_at(delivery, None, Some(index)).await;
         }
         let (MailInput::Interject { message: input } | MailInput::FollowUp { message: input }) =
@@ -358,9 +360,9 @@ impl AgentHost<'_> {
         }
         self.start_mailbox_input()?;
         let index = self.state.messages.len();
-        self.state.messages.push(view);
-        self.state.hook_progress.synthetic_inputs.push(index);
-        self.state.input_progress.capture.insert(index, raw);
+        self.state.append(view);
+        self.state.hook_progress_mut().synthetic_inputs.push(index);
+        self.state.input_progress_mut().capture.insert(index, raw);
         self.settle_input(delivery, None).await
     }
     async fn settle_input(
@@ -378,20 +380,20 @@ impl AgentHost<'_> {
     ) -> Result<Option<Step<RunOutcome>>, Error> {
         let rejection = rejection.map(|reason| reason.chars().take(1024).collect::<String>());
         self.state
-            .input_progress
+            .input_progress_mut()
             .delivered
             .insert(delivery.sequence, delivery.digest.clone());
         match delivery.envelope.input.kind() {
             InputKind::Interject => {
-                self.state.input_progress.steering_sequence = Some(self.state.model_sequence)
+                self.state.input_progress_mut().steering_sequence = Some(self.state.model_sequence)
             }
             InputKind::FollowUp => {
-                self.state.input_progress.follow_up_sequence = Some(self.state.model_sequence)
+                self.state.input_progress_mut().follow_up_sequence = Some(self.state.model_sequence)
             }
             _ => {}
         }
-        self.state.input_progress.pending = None;
-        self.state.input_progress.unacknowledged = Some(InputAcknowledgment {
+        self.state.input_progress_mut().pending = None;
+        self.state.input_progress_mut().unacknowledged = Some(InputAcknowledgment {
             delivery,
             rejection,
             peer_index,

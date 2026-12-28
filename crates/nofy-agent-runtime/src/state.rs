@@ -1,4 +1,10 @@
 use crate::{Error, Message, ToolCall};
+// Opaque native commit protocol types permit transparent Checkpointer
+// decorators to forward the trusted request/receipt without acquiring
+// constructors or mutable access to archived payloads.
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+#[doc(hidden)]
+pub use crate::context_policy::history_segments::{NativeHistorySeal, NativeHistoryWrite};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -186,6 +192,27 @@ pub trait Checkpointer: Send + Sync {
         expected: Option<u64>,
         checkpoint: Checkpoint,
     ) -> Result<(), Error>;
+    /// Internal native history commit hook. Generic SDK Checkpointer
+    /// implementations still receive only the ordinary logical checkpoint.
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    #[doc(hidden)]
+    async fn save_native(
+        &self,
+        key: &str,
+        expected: Option<u64>,
+        write: NativeHistoryWrite,
+    ) -> Result<Option<NativeHistorySeal>, Error> {
+        use crate::context_policy::history_segments::WriteMode;
+        match write.into_mode() {
+            WriteMode::Full(checkpoint) => {
+                self.save(key, expected, *checkpoint).await?;
+                Ok(None)
+            }
+            WriteMode::Delta { .. } => Err(Error::Checkpoint(
+                "checkpoint store does not support native history append".into(),
+            )),
+        }
+    }
     /// A media-producing tool settles its immutable source and exact paired
     /// terminal checkpoint in one native authority transaction. Stores that
     /// do not implement the source catalog must fail rather than fabricate a

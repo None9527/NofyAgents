@@ -138,18 +138,18 @@ impl CommittedToolEvidence {
         ))
     }
     pub(crate) fn record(
-        state: &mut RunState,
+        messages: &[Message],
+        evidence: &mut Vec<Self>,
         scope: &EventScope,
         composition: &str,
         operation_id: &str,
         call: &crate::ToolCall,
         revision: u64,
     ) -> Result<(), Error> {
-        let Some(message_index) = state.messages.len().checked_sub(1) else {
+        let Some(message_index) = messages.len().checked_sub(1) else {
             return Err(integrity("result missing"));
         };
-        let source = state
-            .messages
+        let source = messages
             .get(message_index)
             .ok_or_else(|| integrity("result missing"))?;
         let Message::Tool {
@@ -185,14 +185,13 @@ impl CommittedToolEvidence {
             operation_id: operation_id.into(),
         };
         entry.id = entry.identity()?;
-        if state
-            .committed_tool_evidence
+        if evidence
             .iter()
             .any(|r| r.operation_id == entry.operation_id && r.run_id == entry.run_id)
         {
             return Err(integrity("duplicate result operation"));
         }
-        state.committed_tool_evidence.push(entry);
+        evidence.push(entry);
         Ok(())
     }
     fn in_scope(&self, scope: &EventScope, composition: &str, revision: u64) -> bool {

@@ -130,11 +130,11 @@ impl AgentHost<'_> {
         if let HookDecision::Pause { reason } = result.control {
             return Ok(self.hook_pause(reason));
         }
-        self.state.output =
+        *self.state.output_mut() =
             serde_json::to_string(&result).map_err(|e| Error::Checkpoint(e.to_string()))?;
-        self.state.hook_progress.facts.clear();
-        self.state.hook_progress.stop_done = true;
-        self.state.complete = true;
+        self.state.hook_progress_mut().facts.clear();
+        self.state.hook_progress_mut().stop_done = true;
+        *self.state.complete_mut() = true;
         self.commit().await?;
         Ok(Step::Continue)
     }

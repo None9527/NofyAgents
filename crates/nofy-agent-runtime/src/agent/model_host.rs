@@ -58,7 +58,7 @@ impl AgentHost<'_> {
         let projected = crate::context_policy::projected_messages(&self.state)?;
         model.validate_live_history(&projected).await?;
         self.state
-            .native_epoch_handoff
+            .native_epoch_handoff_mut()
             .as_mut()
             .ok_or_else(paused)?
             .consumer_adapter = Some(adapter.to_owned());
@@ -93,8 +93,8 @@ impl AgentHost<'_> {
                 Ok(request) => request,
                 Err(control) => return Ok(control),
             };
-            self.state.steps += 1;
-            self.state.model_sequence = self
+            *self.state.steps_mut() += 1;
+            *self.state.model_sequence_mut() = self
                 .state
                 .model_sequence
                 .checked_add(1)
@@ -111,9 +111,9 @@ impl AgentHost<'_> {
                 context_revisions: self.context_revisions().await?,
             };
             if persistent_model {
-                self.state.pending_model = Some(pending.clone());
+                *self.state.pending_model_mut() = Some(pending.clone());
             }
-            self.state.hook_progress.prepared_sources = None;
+            self.state.hook_progress_mut().prepared_sources = None;
             self.commit().await?;
             pending
         };
@@ -168,8 +168,8 @@ impl AgentHost<'_> {
         // continuing starts another logical request; an abruptly lost worker
         // retains its pending identity and must reconcile the claimed intent.
         if matches!(result, Err(Error::Cancelled)) && persistent_model {
-            self.state.pending_model = None;
-            self.state.hook_progress.prepared_model = None;
+            *self.state.pending_model_mut() = None;
+            self.state.hook_progress_mut().prepared_model = None;
             self.commit().await?;
         }
         if let Some(discard) = discard {
@@ -191,28 +191,26 @@ impl AgentHost<'_> {
                 old.signature == discard.progress_signature
                     && old.control_sequence == self.state.control_sequence
             });
-            self.state.pending_model = None;
-            self.state.hook_progress.prepared_model = None;
-            self.state.input_tokens = self
+            *self.state.pending_model_mut() = None;
+            self.state.hook_progress_mut().prepared_model = None;
+            *self.state.input_tokens_mut() = self
                 .state
                 .input_tokens
                 .saturating_add(discard.usage.input_tokens);
-            self.state.output_tokens = self
+            *self.state.output_tokens_mut() = self
                 .state
                 .output_tokens
                 .saturating_add(discard.usage.output_tokens);
-            self.state.last_model_discard = Some(crate::state::ModelDiscardProgress {
+            *self.state.last_model_discard_mut() = Some(crate::state::ModelDiscardProgress {
                 signature: discard.progress_signature,
                 control_sequence: self.state.control_sequence,
             });
             if !repeated {
                 // Use the same synthetic-input provenance as recipe feedback,
                 // but do not create recipe state when no recipe is installed.
-                self.state
-                    .hook_progress
-                    .synthetic_inputs
-                    .push(self.state.messages.len());
-                self.state.messages.push(Message::User { content: format!(
+                let index = self.state.messages.len();
+                self.state.hook_progress_mut().synthetic_inputs.push(index);
+                self.state.append(Message::User { content: format!(
                     "The preceding model response reached its output limit and was discarded before any local tool call executed (confirmed {} output tokens). Continue the original goal from the last committed evidence. Change your approach: produce a smaller complete action, split large writes or reasoning into independently verifiable steps, and do not assume the truncated response performed any work.",
                     discard.usage.output_tokens
                 ) });
@@ -230,7 +228,7 @@ impl AgentHost<'_> {
             return Ok(Step::Continue);
         }
         let response = result?;
-        self.state.last_model_discard = None;
+        *self.state.last_model_discard_mut() = None;
 
         let mut ids = std::collections::HashSet::new();
         if response
@@ -257,11 +255,11 @@ impl AgentHost<'_> {
                 ));
             }
         }
-        self.state.input_tokens = self
+        *self.state.input_tokens_mut() = self
             .state
             .input_tokens
             .saturating_add(response.input_tokens);
-        self.state.output_tokens = self
+        *self.state.output_tokens_mut() = self
             .state
             .output_tokens
             .saturating_add(response.output_tokens);
@@ -278,22 +276,22 @@ impl AgentHost<'_> {
                 hosted_dependencies,
             )?
         {
-            self.state.native_exchanges.push(boundary);
+            self.state.native_exchanges_mut().push(boundary);
         }
         if response.messages.is_empty() {
-            self.state.messages.push(Message::Assistant {
+            self.state.append(Message::Assistant {
                 content: response.output.clone(),
                 tool_calls: response.tool_calls.clone(),
             });
         } else {
-            self.state.messages.extend(response.messages);
+            self.state.extend(response.messages);
         }
         // Only an explicitly advertised, single final-result call is eligible;
         // a parallel batch, a normal tool, malformed input or a refusal never
         // turns into a terminal answer. Persist the original call, including
         // arguments, so later hooks/middleware cannot silently change intent.
-        self.state.direct_result = None;
-        self.state.direct_result_intent = if response.tool_calls.len() == 1
+        *self.state.direct_result_mut() = None;
+        *self.state.direct_result_intent_mut() = if response.tool_calls.len() == 1
             && response.malformed_tool_calls.is_empty()
             && response.info.refusal.is_none()
             && response.info.structured_output.is_none()
@@ -310,13 +308,13 @@ impl AgentHost<'_> {
         } else {
             None
         };
-        self.state.pending_tools = response.tool_calls.into();
-        self.state.malformed_tool_calls = response.malformed_tool_calls;
-        self.state.complete = self.state.pending_tools.is_empty();
-        self.state.output = response.output.clone();
-        self.state.completion_info = response.info.clone();
-        self.state.hook_progress.prepared_model = None;
-        self.state.pending_model = None;
+        *self.state.pending_tools_mut() = response.tool_calls.into();
+        *self.state.malformed_tool_calls_mut() = response.malformed_tool_calls;
+        *self.state.complete_mut() = self.state.pending_tools.is_empty();
+        *self.state.output_mut() = response.output.clone();
+        *self.state.completion_info_mut() = response.info.clone();
+        self.state.hook_progress_mut().prepared_model = None;
+        *self.state.pending_model_mut() = None;
         self.queue_hook("after_model",self.hook_operation(&format!("model-result:{}",self.state.steps)),json!({"output":self.state.output,"info":self.state.completion_info,"tool_calls":self.state.pending_tools}));
         self.queue_recipe(crate::recipe::Boundary::AfterModel, None, None)?;
         self.commit().await?;
