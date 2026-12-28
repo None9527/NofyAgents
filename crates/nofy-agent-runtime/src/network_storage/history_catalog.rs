@@ -129,7 +129,9 @@ impl NetworkRuntimeCore {
             ),
         ] {
             if !self.history_trigger_exists(trigger, table).await? {
-                sqlx::query(self.query(pg, mysql))
+                // MySQL CREATE TRIGGER is not supported by the prepared-statement
+                // protocol. These are static, dialect-specific DDL statements.
+                sqlx::raw_sql(self.query(pg, mysql))
                     .execute(&self.pool)
                     .await
                     .map_err(db_error)?;
