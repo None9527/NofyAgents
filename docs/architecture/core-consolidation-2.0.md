@@ -412,3 +412,146 @@ whole history and cannot meet the constant-unchanged-prefix work
 objective. Production-profile full checkpoints must be measured
 before making any release performance claim. The persistent digest
 algorithm and bytes must remain SHA-256, not a different hash.
+
+### P0 matched native SHA backend experiment (WSL)
+
+An isolated candidate removes the workspace-wide `force-soft` feature
+from RustCrypto SHA-256 0.10.9; the dependency version, SHA-256 algorithm,
+serialized bytes, history identity domain and verification rules are
+unchanged. Cargo feature inspection confirmed only default/std remain.
+The x86 runtime backend selects acceleration only on a supported CPU;
+do not assert equivalent acceleration on other platforms.
+
+The same SQLite-enabled debug test and component replay (ten immutable
+segments, fixed 1 KiB active tail, nine repetitions, tmpfs) measured:
+
+| Archived MiB | Soft save p50/p95 ms | Default save p50/p95 ms | Soft load p50/p95 ms | Default load p50/p95 ms |
+|---:|---:|---:|---:|---:|
+| 1 | 32.811 / 33.080 | 19.614 / 20.256 | 33.108 / 34.093 | 19.123 / 19.992 |
+| 10 | 304.660 / 304.735 | 175.557 / 179.710 | 295.445 / 297.390 | 170.686 / 178.328 |
+| 100 | 3012.006 / 3013.561 | 1745.983 / 1752.253 | 2958.668 / 2966.006 | 1697.196 / 1712.316 |
+
+The 100 MiB independent raw digest replay fell from 2713.534 to
+1390.261 ms; JSON decode 287.014 to 275.204 ms, fetch 65.000 to
+67.313 ms. Matched full-process peaks (including component replay)
+were 463796 and 463836 KiB. All nine repetitions per size restored
+exact full logical transcripts, root stayed 1506 bytes, ten segment
+records were unchanged and missing-segment controls refused restore.
+The non-SQLite test binary first built in this trial contained zero
+tests; its empty result was not counted.
+
+**This is a CPU-backend improvement, not the C9 P1 exit criterion.**
+The remaining cost still scales linearly with old bytes. Do not
+interpret debug timing as release throughput or the unchanged RSS as
+event-path memory behavior. Public fully mutable Checkpoint remains
+fully verified. Native execution must separately avoid prefix cloning,
+reading, hashing and decoding for a fenced unchanged-history commit;
+the AgentHost commit path currently clones all RunState, while
+run_inner reads a complete logical checkpoint on entry. The legacy
+destructive ContextUpdate replaces the entire message Vec and resets
+raw-index provenance, so it must invalidate any native append witness
+before a full validation path. No changes to context selection or
+model intelligence are implied by the backend experiment.
+
+Cross-backend compatibility was independently exercised in one isolated
+SQLite file by a force-soft build, then a default build, then the
+force-soft build again. Both the physical v1 legacy checkpoint and
+physical v2 segmented checkpoint were saved/restored and appended
+through all three revisions. The single immutable segment retained
+exactly the same physical key and payload SHA-256 at each revision:
+`history-segment-v1:8615a22abeeb48991497be9f0de8375b2a065414ff8b1af4f57be33486acf0cb`,
+payload digest `4b3ae33fa25390c35e1efe79cf198679aa9f46cf6a6419039b56700507db9992`.
+Python hashlib independently verified the actual stored bytes and the
+production length-prefixed owner/composition/end/digest key on both
+uncorrupted revisions. The third revision then modified physical bytes
+without changing valid JSON structure: v2 load refused while the
+unaffected v1 load succeeded. Three standard SHA-256 vectors passed
+both builds. Reproducible test: `history_digest_compat`, compile with
+`--features sqlite,sha2/force-soft` and with `--features sqlite`, then
+run against a new private `sha-compat.sqlite` with revisions 1/2/3
+using the soft/default/soft executables. All-feature Runtime library
+regression with default backend passed 194 tests, 23 ignored, zero
+failures (network tests requiring dedicated DBs not counted).
+
+### P1 implementation boundary after source audit
+
+There are two independent sources of linear work. The native storage
+`encode_checkpoint_payload`/network `save_checkpoint` reload and validate
+the old prefix, and `AgentHost::commit_with_media` clones the entire
+`RunState` before submitting the public full Checkpointer update. The
+latter cannot be fixed by changing only SQL. In addition,
+`run_inner` and terminal-hook cleanup each independently obtain a
+logical full state. P1 targets native *hot* writes first, not cold
+restart or all model-request construction.
+
+Prefer one private native live-history owner with an append-only
+mutation interface (read-only index/slice, append, explicit
+replace-and-invalidate). Ordinary model, input, tool, recipe, hook and
+peer-message paths append; legacy destructive context replacement
+invalidates the seal before changing indexes. Inspect all helpers
+accepting mutable RunState (including finish_user_command and
+CommittedToolEvidence::record); narrow their input to read-only history
+plus the exact metadata they modify, rather than trusting a convention
+that a mutable Vec was not rewritten. Existing SDK logical RunState,
+Checkpoint, public save/load and RunOutcome remain the compatibility
+boundary. An internal state parameterized by the history owner is a
+candidate to avoid duplicating thirty metadata fields; prefer it only
+if existing public struct literals, serde wire and type inference
+remain compatible. Native history may still be resident in a Vec for
+P1, but the sealed prefix must not be cloned or handed to an arbitrary
+mutator in the incremental path. P2 removes the cold full
+materialization requirement and introduces range-based readers, not
+before P1 is proved.
+
+The native segmented-commit authority obtains its seal token from the
+same verified load/commit that produced the state: store identity,
+owner, composition, fenced lease generation, expected revision,
+authenticated head and exact immutable range/certificates. Tokens are
+not serialized or constructible by public Checkpointer callers.
+Store and AgentHost jointly own this path; do not expose an arbitrary
+`trusted_append: bool`. Guarded/native backends opt in through their
+actual execution authority; non-native plugins and arbitrary imported
+checkpoints keep the full validation path. Both empty-root and
+active-tail cases must be supported. No new request-replay behavior.
+
+For storage, inspect one native immutable segment catalog (same database,
+no second authority) with stable predecessor/root references and
+positive reachability enforced within the same transaction. Only
+verified new segments are admitted; once referenced, normal storage
+operations cannot mutate their bytes or remove their predecessors.
+Composition and ownership remain bound for P1. A versioned physical
+format is permissible if old roots are read without data loss and
+one canonical write path is defined; old representations are
+compatibility inputs, not a second runtime route. A migration must
+not require eager rewriting every user database. C10 alone enables
+reclamation after all authorities and pins are accounted for. An
+external raw database administrator, bit rot, or a disabled constraint
+is outside normal native-operation immutability: revalidate the
+digest on every materialization/export/recovery and on explicit
+integrity scrub; do not claim that a metadata-only commit rehashes
+unread bytes. Missing native catalog dependencies, stale heads, or
+invalidated tokens must fail closed, not fall back to a lucky cache.
+
+The fixed-tail P1 benchmark cannot be conflated with a pending model
+request that intentionally contains a full, exact context. Such a
+new request legitimately needs serialization; unchanged pending
+request material must be treated as an independent immutable
+request-intent artifact in a later measured optimization, never
+discarded or regenerated from a different projection on recovery.
+Likewise, media publication must preserve its atomic source/paired
+tool checkpoint transaction, and projections must either carry
+verified exact source certificates or use full validation where
+required. Neither can be silently bypassed to improve a benchmark.
+
+Acceptance: same fixture 1/10/100 MiB, equal new tail, metadata-only
+and append separately; prove native commit avoids old payload read,
+decode, hash and clone by instrumenting those operations, not just
+wall time. Require independent full raw export and restart match;
+arbitrary public rewrite, wrong owner/composition/lease/revision,
+old witness after replacement, out-of-order concurrent update,
+missing catalog segment, invalid context projection, branch/export,
+media publication and unknown tool/model receipts exercise the true
+native path on all three database backends. Keep older public
+Checkpointer tests intact. Only then measure real coding/long-horizon
+tasks with full and compacted request windows to quantify user-visible
+impact, without limiting model context or changing execution decisions.
