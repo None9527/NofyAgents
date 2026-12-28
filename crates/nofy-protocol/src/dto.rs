@@ -462,6 +462,7 @@ pub enum RunControlAction {
 pub enum ApprovalScopeDto {
     #[default]
     Once,
+    Root,
     Session,
     Workspace,
 }

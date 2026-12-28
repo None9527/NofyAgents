@@ -100,9 +100,7 @@ impl SqliteStore {
                 )
                 .map_err(db_error)?;
             }
-            let original_offer=old.get("_rule_offer").cloned().unwrap_or(Value::Null);
-            let mut public=json!({"scopes":["once"],"memory":"not_offered"});
-            if !original_offer.is_null(){let offer:Offer=serde_json::from_value(original_offer).map_err(db_error)?;if offer.request_digest!=digest(&request)?{return Err(invalid("stored offer request changed"));}public=json!({"policy_id":offer.hint.policy_id,"match":offer.hint.summary,"scopes":std::iter::once("once".to_string()).chain(offer.anchors.keys().cloned()).collect::<Vec<_>>(),"memory":"only this compiled rule and the selected original scope"});}
+            let public = crate::runtime_contract::public_approval_scope_offer(&old, &request)?;
             Ok((decision,public))
         }).await
     }

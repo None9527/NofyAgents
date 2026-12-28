@@ -186,6 +186,7 @@ fn retry_ticket_short_id(ticket: &ModelRetryTicket) -> Result<String> {
 fn map_approval_scope(scope: ApprovalScopeDto) -> ApprovalScope {
     match scope {
         ApprovalScopeDto::Once => ApprovalScope::Once,
+        ApprovalScopeDto::Root => ApprovalScope::Root,
         ApprovalScopeDto::Session => ApprovalScope::Session,
         ApprovalScopeDto::Workspace => ApprovalScope::Thread,
     }
@@ -756,6 +757,7 @@ async fn inspect_run_inner<A: RuntimeAuthority>(
                         "call": pending.request.call,
                         "policy_id": pending.request.policy_id,
                         "can_allow_for_session": pending.can_allow_for_session,
+                        "scope_offer": pending.scope_offer,
                     }))
                 })
                 .collect::<Result<Vec<_>>>()?;

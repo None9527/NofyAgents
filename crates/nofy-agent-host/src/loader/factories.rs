@@ -370,6 +370,8 @@ impl ModuleFactory for ProcessToolFactory {
             }
         };
 
+        let confined_workspace =
+            confined_workspace_boundary(&mode, &env.runtime, &directories, value, deps)?;
         let mut tools = nofy_agent_runtime::ToolCatalog::new();
         tools.insert(nofy_agent_runtime::ToolEntry {
             definition: nofy_tool::types::ToolDefinition::function(
@@ -383,6 +385,7 @@ impl ModuleFactory for ProcessToolFactory {
                 artifact,
                 directories,
                 mode,
+                confined_workspace,
             }),
         })?;
         Ok(ModuleInstance::ToolPack(tools))
@@ -403,12 +406,73 @@ enum ExecutionMode {
     },
 }
 
+// A narrow native proof for a single workspace and the existing enforced
+// namespace profile. It is not a grant by itself. Other process profiles
+// retain all existing execution and approval behavior.
+fn confined_workspace_boundary(
+    mode: &ExecutionMode,
+    runtime: &RuntimeSource,
+    directories: &BTreeMap<String, Arc<super::directories::Directory>>,
+    definition: &Value,
+    deps: &BTreeMap<String, ModuleInstance>,
+) -> std::result::Result<Option<nofy_tool::runtime::dispatch::ConfinedWorkspace>, Error> {
+    let ExecutionMode::Namespace { limits, .. } = mode else {
+        return Ok(None);
+    };
+    if limits.network_proxy.is_some()
+        || limits.filesystem_mode != nofy_sandbox::FilesystemMode::WorkspaceWrite
+        || limits.writable_directories.len() != 1
+        || !limits.writable_directories.contains("WORKSPACE")
+        || directories.len() != 1
+    {
+        return Ok(None);
+    }
+    let Some(workspace) = directories.get("WORKSPACE") else {
+        return Ok(None);
+    };
+    if workspace.declaration().access == nofy_sandbox::DirectoryAccess::ReadOnly {
+        return Ok(None);
+    }
+    // Only credential-free standard runtime profiles qualify for this
+    // optional proof. General process profiles are not restricted.
+    let eligible = match runtime {
+        RuntimeSource::Locked(manifest) => manifest.env.is_empty(),
+        RuntimeSource::Local(local) => {
+            local
+                .paths
+                .iter()
+                .all(|mount| nofy_sandbox::fs_util::standard_readonly_runtime_path(&mount.path))
+                && nofy_sandbox::fs_util::standard_readonly_runtime_path(&local.executable)
+                && nofy_sandbox::fs_util::standard_runtime_environment(&local.env)
+        }
+    };
+    if !eligible {
+        return Ok(None);
+    }
+    let mut resources = BTreeMap::new();
+    for (slot, instance) in deps {
+        let ModuleInstance::Resource(resource) = instance else {
+            return Ok(None);
+        };
+        resources.insert(slot, resource.identity());
+    }
+    let identity = content_digest(&("native-confined-workspace-v1", definition, resources))?;
+    let Some(path) = workspace.declaration().path.to_str() else {
+        return Ok(None);
+    };
+    Ok(Some(nofy_tool::runtime::dispatch::ConfinedWorkspace {
+        identity,
+        workspace: path.to_owned(),
+    }))
+}
+
 struct ProcessDispatch {
     config: ToolConfig,
     env: Arc<Environment>,
     artifact: Arc<ArtifactBundle>,
     directories: BTreeMap<String, Arc<super::directories::Directory>>,
     mode: ExecutionMode,
+    confined_workspace: Option<nofy_tool::runtime::dispatch::ConfinedWorkspace>,
 }
 
 #[async_trait::async_trait]
@@ -421,12 +485,27 @@ impl ToolDispatch for ProcessDispatch {
         }
     }
 
+    fn confined_workspace(&self) -> Option<nofy_tool::runtime::dispatch::ConfinedWorkspace> {
+        self.confined_workspace.clone()
+    }
+
     async fn call(
         &self,
         id: nofy_tool::protocol::ToolId,
         args: Value,
         ctx: ToolCallContext,
     ) -> ToolStream<TypedToolOutput> {
+        let confined = ctx.get::<nofy_tool::runtime::dispatch::AuthorizedConfinedWorkspace>();
+        if let Some(required) = confined
+            && self
+                .confined_workspace
+                .as_ref()
+                .is_none_or(|proof| proof.identity != required.0)
+        {
+            return nofy_tool::runtime::terminal_only(Err(tool_error(
+                "confined workspace authorization no longer matches the executor",
+            )));
+        }
         let cancel = ctx
             .get::<nofy_tool::runtime::Cancellation>()
             .map(|c| c.0.clone())
@@ -444,7 +523,7 @@ impl ToolDispatch for ProcessDispatch {
                 self.call_tree(
                     id,
                     args,
-                    cancel,
+                    ctx,
                     TreeBackend::Cgroup(config.clone()),
                     launch.clone(),
                     sandbox.clone(),
@@ -459,7 +538,7 @@ impl ToolDispatch for ProcessDispatch {
                 self.call_tree(
                     id,
                     args,
-                    cancel,
+                    ctx,
                     TreeBackend::Namespace(limits.clone()),
                     launch.clone(),
                     sandbox.clone(),
@@ -798,7 +877,7 @@ impl ProcessDispatch {
         &self,
         id: nofy_tool::protocol::ToolId,
         args: Value,
-        cancel: tokio_util::sync::CancellationToken,
+        ctx: ToolCallContext,
         backend: TreeBackend,
         launch: GuestLaunch,
         mut sandbox: SandboxSpec,
@@ -809,6 +888,13 @@ impl ProcessDispatch {
         let loader = self.env.loader.clone();
         let artifact = self.artifact.clone();
         let runtime = self.env.runtime.clone();
+        let requires_confined_runtime = ctx
+            .get::<nofy_tool::runtime::dispatch::AuthorizedConfinedWorkspace>()
+            .is_some();
+        let cancel = ctx
+            .get::<nofy_tool::runtime::Cancellation>()
+            .map(|c| c.0.clone())
+            .unwrap_or_default();
         let dirs = self.directories.clone();
         let prepare = async {
             let slot = loader
@@ -836,7 +922,19 @@ impl ProcessDispatch {
                         }
                     }
                     (RuntimeSource::Local(config), RuntimeSpec::Local { .. }) => {
-                        config.preflight(&loader.private_root)?
+                        config.preflight(&loader.private_root)?;
+                        if requires_confined_runtime {
+                            for mount in &config.paths {
+                                let path = mount
+                                    .resolved(&loader.private_root)
+                                    .map_err(map_sandbox_err)?;
+                                if !nofy_sandbox::fs_util::standard_readonly_runtime_path(&path) {
+                                    return Err(HostError::Invalid(
+                                        "confined runtime dependency changed authority".into(),
+                                    ));
+                                }
+                            }
+                        }
                     }
                     _ => {
                         return Err(HostError::Invalid("tree environment kind changed".into()));
@@ -926,6 +1024,163 @@ impl ProcessDispatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn confined_workspace_proof_matches_real_namespace_effects() {
+        let profile = ProcessSandboxConfig {
+            backend: nofy_sandbox::SandboxBackend::Namespace,
+            filesystem_mode: nofy_sandbox::FilesystemMode::WorkspaceWrite,
+            ..Default::default()
+        };
+        if let Err(err) = nofy_sandbox::admit_sandbox(&profile) {
+            assert_ne!(
+                std::env::var("NOFY_REQUIRE_SANDBOX").as_deref(),
+                Ok("1"),
+                "{err}"
+            );
+            nofy_test_support::capability::skip("namespace workspace", &err.to_string());
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let private = root.join("private");
+        let workspace = root.join("workspace");
+        let sibling = root.join("sibling");
+        for directory in [&private, &workspace, &sibling] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        let sentinel = sibling.join("private.txt");
+        std::fs::write(&sentinel, "fixture-only").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let loader = Loader::open(&private).unwrap();
+        loader
+            .set_helper(&nofy_sandbox::locate_daemon_binary().unwrap())
+            .unwrap();
+
+        let system_root = PathBuf::from(std::path::MAIN_SEPARATOR_STR);
+        let local = json!({
+            "executable":system_root.join("usr/bin/python3"),"prefix_args":["-s","-B"],
+            "env":{"PATH":"/usr/bin:/bin","LANG":"C.UTF-8","PYTHONDONTWRITEBYTECODE":"1"},
+            "paths":[{"path":system_root.join("usr"),"execute":true},
+                     {"path":system_root.join("lib"),"execute":true},
+                     {"path":system_root.join("lib64"),"execute":true},
+                     {"path":system_root.join("etc/ld.so.cache")}]
+        });
+        let environment = LocalEnvironmentFactory(loader.clone())
+            .build(&local, &Default::default())
+            .unwrap();
+        let code = r#"import json, os, pathlib, socket, sys
+args=json.load(sys.stdin)
+workspace=pathlib.Path(os.environ['NOFY_DIRECTORY_WORKSPACE'])
+(workspace/'result.txt').write_text('ok')
+try:
+ pathlib.Path(args['outside']).read_text()
+ outside=True
+except OSError:
+ outside=False
+try:
+ with socket.create_connection(('127.0.0.1',args['port']),timeout=1):
+  network=True
+except OSError:
+ network=False
+print(json.dumps({'workspace':True,'outside':outside,'network':network}))
+"#;
+        let artifact = nofy_agent_runtime::artifact::ArtifactFactory
+            .build(
+                &json!({"bundle":{"schema_version":1,"files":{"main.py":code}}}),
+                &Default::default(),
+            )
+            .unwrap();
+        let sandbox = process_tree::Factory
+            .build(
+                &serde_json::to_value(&profile).unwrap(),
+                &Default::default(),
+            )
+            .unwrap();
+        let project = super::super::directories::Factory::new(private)
+            .build(
+                &json!({"path":workspace,"access":"read_write_execute"}),
+                &Default::default(),
+            )
+            .unwrap();
+        let definition = json!({"contract":{"name":"probe","timeout_ms":10000},"entrypoint":"main.py","directories":{"WORKSPACE":"workspace"}});
+        let mut deps = BTreeMap::from([
+            ("environment".into(), environment),
+            ("artifact".into(), artifact),
+            ("sandbox".into(), sandbox),
+            ("workspace".into(), project),
+        ]);
+        let ModuleInstance::ToolPack(tools) = ProcessToolFactory.build(&definition, &deps).unwrap()
+        else {
+            panic!("tool pack")
+        };
+        let dispatch = tools.get("probe").unwrap().dispatch.clone();
+        let proof = dispatch
+            .confined_workspace()
+            .expect("native contained workspace profile");
+        assert_eq!(proof.workspace, workspace.to_str().unwrap());
+        let payload = json!({"outside":sentinel,"port":port});
+        let mut wrong = ToolCallContext::default();
+        wrong.insert(nofy_tool::runtime::dispatch::AuthorizedConfinedWorkspace(
+            "0".repeat(64),
+        ));
+        assert!(
+            dispatch
+                .call_terminal(
+                    nofy_tool::protocol::ToolId::new("probe").unwrap(),
+                    payload.clone(),
+                    wrong
+                )
+                .await
+                .is_err()
+        );
+        assert!(!workspace.join("result.txt").exists());
+        let mut approved = ToolCallContext::default();
+        approved.insert(nofy_tool::runtime::dispatch::AuthorizedConfinedWorkspace(
+            proof.identity,
+        ));
+        let actual = dispatch
+            .call_terminal(
+                nofy_tool::protocol::ToolId::new("probe").unwrap(),
+                payload,
+                approved,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            actual.value,
+            json!({"workspace":true,"outside":false,"network":false})
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("result.txt")).unwrap(),
+            "ok"
+        );
+        assert_eq!(std::fs::read_to_string(sentinel).unwrap(), "fixture-only");
+
+        // Additional environment authority is still executable under the
+        // ordinary policy, but is ineligible for the scoped approval.
+        let mut extra = local;
+        extra["env"]["FIXTURE_ONLY_CREDENTIAL"] = json!("not-a-real-secret");
+        deps.insert(
+            "environment".into(),
+            LocalEnvironmentFactory(loader)
+                .build(&extra, &Default::default())
+                .unwrap(),
+        );
+        let ModuleInstance::ToolPack(tools) = ProcessToolFactory.build(&definition, &deps).unwrap()
+        else {
+            panic!("tool pack")
+        };
+        assert!(
+            tools
+                .get("probe")
+                .unwrap()
+                .dispatch
+                .confined_workspace()
+                .is_none()
+        );
+    }
 
     #[tokio::test]
     async fn cancellation_while_waiting_for_preparation_does_not_start_blocking_work() {

@@ -154,7 +154,18 @@ impl AgentHost<'_> {
             .map(|floor| floor.0.iter().map(|(_, policy)| policy.clone()).collect())
             .unwrap_or_default();
         policies.extend(self.agent.policies.iter().cloned());
-        let policy_context = self.context.clone();
+        let mut policy_context = self.context.clone();
+        policy_context
+            .capabilities
+            .remove::<crate::policy::SelectedToolBoundary>();
+        if let Some(boundary) = dispatch.confined_workspace() {
+            policy_context
+                .capabilities
+                .insert(crate::policy::SelectedToolBoundary(
+                    boundary,
+                    Default::default(),
+                ));
+        }
         #[cfg(feature = "sqlite")]
         let policy_context = {
             let mut context = policy_context;
@@ -245,6 +256,15 @@ impl AgentHost<'_> {
         })
         .await?;
         let mut ctx = crate::tools::call_context(&call.id, &self.context)?;
+        if let Some(boundary) = policy_context
+            .capabilities
+            .get::<crate::policy::SelectedToolBoundary>()
+            && boundary.1.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            ctx.insert(nofy_tool::runtime::dispatch::AuthorizedConfinedWorkspace(
+                boundary.0.identity.clone(),
+            ));
+        }
         if resume
             && let Some(receipt) = self
                 .context

@@ -33,6 +33,8 @@ struct Rule {
     arguments_schema: Value,
     #[serde(default)]
     command: Option<CommandRule>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    confined_workspace: bool,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -90,6 +92,11 @@ fn parse(value: &Value) -> Result<Config, Error> {
                 ));
             }
         }
+        if rule.confined_workspace && rule.action != Action::Ask {
+            return Err(error(
+                "confined_workspace requires an explicit ask/grant rule",
+            ));
+        }
         crate::settings::validate_json_schema(&rule.arguments_schema)?;
         if let Some(command) = &rule.command {
             if !command.pointer.is_empty() && !command.pointer.starts_with('/') {
@@ -117,7 +124,7 @@ fn schema() -> Value {
     "unknown_command":{"enum":["allow","deny","ask"],"default":"ask"},
     "rules":{"type":"array","maxItems":256,"items":{"type":"object","additionalProperties":false,"required":["id","action","tools"],"properties":{
         "id":{"type":"string","minLength":1,"maxLength":128},"category":{"type":"string","maxLength":128},"action":{"enum":["allow","deny","ask"]},
-        "tools":{"type":"array","minItems":1,"maxItems":128,"items":{"type":"string","minLength":1,"maxLength":128}},"arguments_schema":{"type":["object","boolean"]},
+        "tools":{"type":"array","minItems":1,"maxItems":128,"items":{"type":"string","minLength":1,"maxLength":128}},"arguments_schema":{"type":["object","boolean"]},"confined_workspace":{"type":"boolean","default":false},
         "command":{"type":"object","additionalProperties":false,"required":["pointer","prefixes"],"properties":{"pointer":{"type":"string","maxLength":1024},"prefixes":{"type":"array","minItems":1,"maxItems":128,"items":{"type":"array","minItems":1,"maxItems":128,"items":{"type":"string","minLength":1,"maxLength":4096}}}}}
     }}}}})
 }
@@ -201,7 +208,14 @@ impl ModuleFactory for ToolRulesFactory {
     }
 }
 impl Rule {
-    fn matches(&self, call: &ToolCall) -> Result<(bool, bool), Error> {
+    fn matches(
+        &self,
+        call: &ToolCall,
+        boundary: Option<&SelectedToolBoundary>,
+    ) -> Result<(bool, bool), Error> {
+        if self.confined_workspace && boundary.is_none() {
+            return Ok((false, false));
+        }
         if !self.tools.iter().any(|pattern| {
             pattern
                 .strip_suffix('*')
@@ -249,8 +263,20 @@ impl Policy for Rules {
         let mut allow = false;
         let mut ask = None;
         let mut unknown = false;
+        let boundary = context
+            .capabilities
+            .get::<SelectedToolBoundary>()
+            .filter(|proof| {
+                proof.0.identity.len() == 64
+                    && proof
+                        .0
+                        .identity
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    && !proof.0.workspace.is_empty()
+            });
         for rule in &self.config.rules {
-            let (matched, dynamic) = rule.matches(call)?;
+            let (matched, dynamic) = rule.matches(call, boundary.as_deref())?;
             unknown |= dynamic;
             if !matched {
                 continue;
@@ -286,10 +312,25 @@ impl Policy for Rules {
             )),
             Action::Ask => {
                 let (rule_key, summary) = if let Some(rule) = ask {
-                    (
-                        crate::system::content_digest(&("matched-rule", &rule.id))?,
-                        json!({"match":"declared_rule","rule":rule}),
-                    )
+                    if rule.confined_workspace {
+                        let scope = boundary
+                            .as_ref()
+                            .ok_or_else(|| error("confined executor proof missing"))?;
+                        (
+                            crate::system::content_digest(&(
+                                "confined-workspace-rule-v1",
+                                &rule.id,
+                                &scope.0.identity,
+                                &call.name,
+                            ))?,
+                            json!({"match":"confined_workspace","rule":rule,"workspace":scope.0.workspace,"boundary_identity":scope.0.identity}),
+                        )
+                    } else {
+                        (
+                            crate::system::content_digest(&("matched-rule", &rule.id))?,
+                            json!({"match":"declared_rule","rule":rule}),
+                        )
+                    }
                 } else {
                     (
                         crate::system::content_digest(&(
@@ -300,18 +341,153 @@ impl Policy for Rules {
                         json!({"match":"same_tool_and_arguments","tool":call.name}),
                     )
                 };
+                // ApprovalRequest.key includes policy_id, not just rule_key.
+                // Bind both for a confined rule so even an already-decided
+                // exact invocation cannot be resumed under changed authority.
+                let policy_id = if ask.is_some_and(|rule| rule.confined_workspace) {
+                    let scope = boundary
+                        .as_ref()
+                        .ok_or_else(|| error("confined executor proof missing"))?;
+                    crate::system::content_digest(&(
+                        "confined-workspace-policy-v1",
+                        &self.identity,
+                        &scope.0.identity,
+                    ))?
+                } else {
+                    self.identity.clone()
+                };
                 let mut context = context.clone();
                 context.capabilities.insert(RuleApprovalHint {
-                    policy_id: self.identity.clone(),
+                    policy_id,
                     rule_key,
                     summary,
                 });
-                self.approval
+                let admission = self
+                    .approval
                     .as_ref()
                     .ok_or_else(|| error("approval Policy is unavailable"))?
                     .admit(call, state, &context)
-                    .await
+                    .await?;
+                if admission == Admission::Allow
+                    && ask.is_some_and(|rule| rule.confined_workspace)
+                    && let Some(scope) = boundary
+                {
+                    scope.1.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(admission)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod confined_workspace_tests {
+    use super::*;
+    use nofy_tool::runtime::dispatch::ConfinedWorkspace;
+    use std::sync::atomic::Ordering;
+
+    struct EchoApproval;
+    #[async_trait]
+    impl Policy for EchoApproval {
+        async fn admit(
+            &self,
+            _: &ToolCall,
+            _: &RunState,
+            context: &RunContext,
+        ) -> Result<Admission, Error> {
+            let hint = context.capabilities.get::<RuleApprovalHint>().unwrap();
+            Ok(Admission::Pause(
+                json!({"policy_id":hint.policy_id,"rule_key":hint.rule_key,"summary":hint.summary}),
+            ))
+        }
+    }
+
+    fn call(argument: &str) -> ToolCall {
+        ToolCall {
+            id: "call".into(),
+            name: "execute".into(),
+            arguments: json!({"argv":[argument],"confined_workspace":true}),
+        }
+    }
+
+    fn policy(delegate: Arc<dyn Policy>) -> Arc<dyn Policy> {
+        let config = json!({"default":"deny","rules":[
+            {"id":"workspace","action":"ask","tools":["execute"],"confined_workspace":true}
+        ]});
+        let deps = BTreeMap::from([("approval".into(), ModuleInstance::Policy(delegate))]);
+        let ModuleInstance::Policy(policy) = ToolRulesFactory.build(&config, &deps).unwrap() else {
+            panic!("expected policy")
+        };
+        policy
+    }
+
+    fn context(identity: &str) -> RunContext {
+        let mut ctx = RunContext::default();
+        ctx.capabilities.insert(SelectedToolBoundary(
+            ConfinedWorkspace {
+                identity: identity.into(),
+                workspace: "fixture-project".into(),
+            },
+            Default::default(),
+        ));
+        ctx
+    }
+
+    #[tokio::test]
+    async fn confined_rule_requires_actual_selection_and_binds_grant_to_executor_scope() {
+        let p = policy(Arc::new(EchoApproval));
+        let state = RunState::default();
+        // Model-supplied JSON is not trusted proof.
+        assert!(matches!(
+            p.admit(&call("first"), &state, &RunContext::default())
+                .await
+                .unwrap(),
+            Admission::Deny(_)
+        ));
+        assert!(matches!(
+            p.admit(&call("first"), &state, &context("invalid"))
+                .await
+                .unwrap(),
+            Admission::Deny(_)
+        ));
+        let a = context(&"a".repeat(64));
+        let b = context(&"b".repeat(64));
+        let Admission::Pause(first) = p.admit(&call("first"), &state, &a).await.unwrap() else {
+            panic!("expected approval")
+        };
+        let Admission::Pause(second) = p.admit(&call("different"), &state, &a).await.unwrap()
+        else {
+            panic!("expected approval")
+        };
+        let Admission::Pause(other) = p.admit(&call("first"), &state, &b).await.unwrap() else {
+            panic!("expected approval")
+        };
+        assert_eq!(first["rule_key"], second["rule_key"]);
+        assert_ne!(first["rule_key"], other["rule_key"]);
+        assert_eq!(first["policy_id"], second["policy_id"]);
+        assert_ne!(first["policy_id"], other["policy_id"]);
+        assert_eq!(first["summary"]["workspace"], "fixture-project");
+        assert!(
+            !a.capabilities
+                .get::<SelectedToolBoundary>()
+                .unwrap()
+                .1
+                .load(Ordering::Relaxed)
+        );
+        // Only the explicit successful approval marks the actual invocation.
+        let allowed = policy(Arc::new(crate::policy::AllowTools));
+        assert_eq!(
+            allowed.admit(&call("first"), &state, &a).await.unwrap(),
+            Admission::Allow
+        );
+        assert!(
+            a.capabilities
+                .get::<SelectedToolBoundary>()
+                .unwrap()
+                .1
+                .load(Ordering::Relaxed)
+        );
+        let invalid = json!({"default":"deny","rules":[{"id":"illegal","action":"allow","tools":["execute"],"confined_workspace":true}]});
+        assert!(ToolRulesFactory.config_dependencies(&invalid).is_err());
     }
 }

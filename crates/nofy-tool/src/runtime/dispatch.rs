@@ -32,6 +32,16 @@ pub trait ToolDispatch: Send + Sync {
         ApprovalEffect::Unknown
     }
 
+    /// Optional native executor boundary, never inferred from a tool name,
+    /// schema, model argument or result. A trusted dispatcher may certify
+    /// this only when execution is confined to the identified workspace,
+    /// pinned read-only runtime dependencies and private scratch, with no
+    /// external network or credential authority. Runtime policies may use
+    /// it to *request* a bounded grant, not as permission on its own.
+    fn confined_workspace(&self) -> Option<ConfinedWorkspace> {
+        None
+    }
+
     /// Opt-in final-result capability. Only a pinned, read-only dispatcher
     /// may certify this contract. Successful calls must already satisfy its
     /// deterministic applicability/result verifier; a failed verifier returns
@@ -109,6 +119,21 @@ pub trait ToolDispatch: Send + Sync {
         ))
     }
 }
+
+/// Native executor scope for an explicit bounded approval. The identity
+/// binds the effective profile, resources and implementation, and changes
+/// whenever they change. Never include actual credentials in this value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfinedWorkspace {
+    pub identity: String,
+    pub workspace: String,
+}
+
+/// Call-local marker emitted only after the runtime's explicit compiled
+/// workspace rule has admitted the invocation. A dispatcher must recheck
+/// the scope before a physical effect; this marker cannot grant authority.
+#[derive(Clone, Debug)]
+pub struct AuthorizedConfinedWorkspace(pub String);
 
 /// Immutable contract for a model-selected final JSON result.
 #[derive(Clone, Debug, PartialEq)]

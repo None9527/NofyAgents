@@ -508,9 +508,15 @@ impl SqliteStore {
                 .map_err(db_error)?
                 .map(|row| {
                     let (payload, can_allow_for_session) = row.map_err(db_error)?;
+                    let request = serde_json::from_str(&payload).map_err(db_error)?;
+                    let scope_offer = crate::runtime_contract::public_approval_scope_offer(
+                        &serde_json::from_str(&payload).map_err(db_error)?,
+                        &request,
+                    )?;
                     Ok(PendingApproval {
-                        request: serde_json::from_str(&payload).map_err(db_error)?,
+                        request,
                         can_allow_for_session: can_allow_for_session.unwrap_or(false),
+                        scope_offer,
                     })
                 })
                 .collect()

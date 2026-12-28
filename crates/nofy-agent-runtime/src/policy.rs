@@ -8,6 +8,14 @@ pub mod command;
 pub(crate) mod rules;
 pub use rules::ToolRulesFactory;
 
+/// Call-local proof copied from the selected native dispatcher, not from
+/// a caller-supplied policy or tool JSON. It is reset on every selection.
+#[derive(Clone)]
+pub(crate) struct SelectedToolBoundary(
+    pub nofy_tool::runtime::dispatch::ConfinedWorkspace,
+    pub Arc<std::sync::atomic::AtomicBool>,
+);
+
 /// Private runtime capability: descendants may add policies, never replace the
 /// inherited floor. Identity includes the host implementation's version.
 #[derive(Clone, Default)]

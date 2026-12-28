@@ -65,19 +65,6 @@ fn payload_object(payload: &mut Value) -> Result<&mut serde_json::Map<String, Va
         .as_object_mut()
         .ok_or_else(|| bad("stored approval payload must be a JSON object"))
 }
-fn scope_offer(payload: &Value, request: &ApprovalRequest) -> Result<Value, Error> {
-    let Some(raw) = payload.get("_rule_offer") else {
-        return Ok(json!({"scopes":["once"],"memory":"not_offered"}));
-    };
-    let offer: ApprovalRuleOffer =
-        serde_json::from_value(raw.clone()).map_err(|_| bad("invalid stored approval offer"))?;
-    if offer.request_digest != content(request)? {
-        return Err(bad("stored offer request changed"));
-    }
-    Ok(
-        json!({"policy_id":offer.hint.policy_id,"match":offer.hint.summary,"scopes":std::iter::once("once".to_string()).chain(offer.anchors.keys().cloned()).collect::<Vec<_>>(),"memory":"only this compiled rule and the selected original scope"}),
-    )
-}
 impl NetworkRuntimeCore {
     async fn read_approval(
         &self,
@@ -673,12 +660,15 @@ impl NetworkRuntimeCore {
                     .and_then(|v| v.get("anchors"))
                     .and_then(|v| v.get("session"))
                     .is_some();
-                PendingApproval {
+                let scope_offer =
+                    crate::runtime_contract::public_approval_scope_offer(&r.payload, &r.request)?;
+                Ok(PendingApproval {
                     request: r.request,
                     can_allow_for_session,
-                }
+                    scope_offer,
+                })
             })
-            .collect())
+            .collect::<Result<Vec<_>, Error>>()?)
     }
     pub async fn recorded_approvals(
         &self,
@@ -850,7 +840,7 @@ impl ApprovalLifecycle for NetworkRuntimeCore {
             return Err(bad("approval offer exceeds 512 KiB"));
         }
         let public = if rule.is_some() {
-            scope_offer(&row.payload, &request)?
+            crate::runtime_contract::public_approval_scope_offer(&row.payload, &request)?
         } else {
             Value::Null
         };

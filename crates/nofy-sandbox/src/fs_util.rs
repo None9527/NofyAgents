@@ -43,6 +43,28 @@ pub fn preserve_standard_runtime_aliases(
     authorized
 }
 
+/// Narrow positive evidence for a local runtime mount used by an optional
+/// confined-workspace approval. Other explicitly declared runtime mounts
+/// remain supported by normal execution, but require their ordinary policy.
+pub fn standard_readonly_runtime_path(path: &Path) -> bool {
+    let root = PathBuf::from(std::path::MAIN_SEPARATOR_STR);
+    ["usr", "lib", "lib64", "bin"]
+        .iter()
+        .any(|segment| nofy_fs::path::starts_with(path, &root.join(segment)))
+        || path == root.join("etc").join("ld.so.cache")
+}
+
+/// Minimal explicit environment of the current native workspace pilot.
+/// This is only capability eligibility, not a limit on arbitrary runtimes.
+pub fn standard_runtime_environment(env: &std::collections::BTreeMap<String, String>) -> bool {
+    env.iter().all(|(key, value)| {
+        matches!(
+            (key.as_str(), value.as_str()),
+            ("PATH", "/usr/bin:/bin") | ("LANG", "C.UTF-8") | ("PYTHONDONTWRITEBYTECODE", "1")
+        )
+    })
+}
+
 pub fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }

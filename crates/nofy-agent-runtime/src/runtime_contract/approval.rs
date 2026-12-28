@@ -19,6 +19,8 @@ pub struct PendingApproval {
     pub request: ApprovalRequest,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub can_allow_for_session: bool,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub scope_offer: Value,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +134,29 @@ pub(crate) struct ApprovalRuleOffer {
     pub(crate) anchors: std::collections::BTreeMap<String, String>,
     pub(crate) request_digest: String,
 }
+/// Public projection of the *stored original* authority offer. Never
+/// recompute a grant from the current request or disclose anchor identities.
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) fn public_approval_scope_offer(
+    payload: &Value,
+    request: &ApprovalRequest,
+) -> Result<Value, Error> {
+    let Some(raw) = payload.get("_rule_offer").filter(|offer| !offer.is_null()) else {
+        return Ok(serde_json::json!({"scopes":["once"],"memory":"not_offered"}));
+    };
+    let offer: ApprovalRuleOffer = serde_json::from_value(raw.clone())
+        .map_err(|_| Error::Checkpoint("invalid stored approval offer".into()))?;
+    offer.hint.validate_for(request)?;
+    if offer.request_digest != crate::system::content_digest(request)? {
+        return Err(Error::Checkpoint("stored offer request changed".into()));
+    }
+    Ok(
+        serde_json::json!({"policy_id":offer.hint.policy_id,"match":offer.hint.summary,
+       "scopes":std::iter::once("once".to_string()).chain(offer.anchors.keys().cloned()).collect::<Vec<_>>(),
+       "memory":"only this compiled rule and the selected original scope"}),
+    )
+}
+
 #[async_trait::async_trait]
 pub trait ApprovalLifecycle: LeaseAuthority {
     async fn request_approval(
