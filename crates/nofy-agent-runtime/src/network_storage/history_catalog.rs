@@ -33,9 +33,60 @@ fn unsigned(n: i64) -> Result<u64, Error> {
 }
 
 impl NetworkRuntimeCore {
+    /// Serialize the additive migration using the existing Runtime authority.
+    /// MySQL DDL auto-commits, so only a separate connection performs DDL;
+    /// no catalog is usable before the original authority marker is committed.
+    pub(super) async fn ensure_history_schema(&self) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let marker = sqlx::query(
+            "SELECT version,identity FROM nofy_runtime_authority_v1 WHERE slot=1 FOR UPDATE",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        if self.decode_identity(&marker)? != self.identity {
+            return Err(invalid("history catalog authority changed"));
+        }
+        self.check_binding(&mut tx).await?;
+        match marker.try_get::<i64, _>("version").map_err(db_error)? {
+            4 => {
+                self.install_history_catalog().await?;
+                // Partial DDL from a failed migration can be probed/reused,
+                // but never bless a catalog already containing data.
+                for stmt in [
+                    "SELECT digest FROM nofy_runtime_history_blobs_v1 LIMIT 1",
+                    "SELECT node_id FROM nofy_runtime_history_nodes_v1 LIMIT 1",
+                    "SELECT checkpoint_hash FROM nofy_runtime_history_roots_v1 LIMIT 1",
+                ] {
+                    if sqlx::query(stmt)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(db_error)?
+                        .is_some()
+                    {
+                        return Err(invalid("unmarked history catalog is populated"));
+                    }
+                }
+                let changed = sqlx::query(
+                    "UPDATE nofy_runtime_authority_v1 SET version=5 WHERE slot=1 AND version=4",
+                )
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?
+                .rows_affected();
+                if changed != 1 {
+                    return Err(invalid("history catalog schema migration lost"));
+                }
+            }
+            5 => self.probe_history_catalog().await?,
+            _ => return Err(invalid("unrecognized history catalog schema")),
+        }
+        tx.commit().await.map_err(db_error)
+    }
+
     /// Called only during guarded additive schema admission (not read/reopen).
     /// The production migration marker is advanced only after all probes pass.
-    pub(super) async fn install_history_catalog(&self) -> Result<(), Error> {
+    async fn install_history_catalog(&self) -> Result<(), Error> {
         let ddl = match self.dialect {
             NetworkDialect::Postgres => PG_DDL,
             NetworkDialect::MySql => MYSQL_DDL,
@@ -112,6 +163,15 @@ impl NetworkRuntimeCore {
         };
         if event != "UPDATE" || timing != "BEFORE" || !body_matches {
             return Err(invalid("history immutable trigger changed"));
+        }
+        if self.dialect == NetworkDialect::Postgres {
+            let enabled = sqlx::query(
+                "SELECT CAST(t.tgenabled AS TEXT) AS enabled FROM pg_trigger t JOIN pg_class c ON t.tgrelid=c.oid JOIN pg_namespace n ON c.relnamespace=n.oid WHERE n.nspname=current_schema() AND c.relname=$1 AND t.tgname=$2 AND NOT t.tgisinternal",
+            ).bind(table).bind(trigger).fetch_one(&self.pool).await.map_err(db_error)?;
+            let enabled: String = enabled.try_get("enabled").map_err(db_error)?;
+            if !matches!(enabled.as_str(), "O" | "A") {
+                return Err(invalid("history immutable trigger disabled"));
+            }
         }
         Ok(true)
     }

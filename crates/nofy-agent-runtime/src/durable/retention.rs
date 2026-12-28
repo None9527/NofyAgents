@@ -312,17 +312,22 @@ fn schema(tx: &Transaction<'_>) -> Result<(), Error> {
         .map_err(|_| failure("retention schema unavailable"))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| failure("retention schema unavailable"))?;
-    if !matches!(versions.as_slice(), [1] | [2] | [3] | [4]) {
+    if !matches!(versions.as_slice(), [1] | [2] | [3] | [4] | [5]) {
         return Err(failure("unsupported retention schema"));
     }
-    if matches!(versions.as_slice(), [2] | [3] | [4]) {
+    if matches!(versions.as_slice(), [2] | [3] | [4] | [5]) {
         super::media_stage::probe(tx)?;
     }
-    if matches!(versions.as_slice(), [3] | [4]) {
+    if matches!(versions.as_slice(), [3] | [4] | [5]) {
         super::media_read::probe(tx)?;
     }
-    if versions == [4] {
+    if matches!(versions.as_slice(), [4] | [5]) {
         super::media_handoff::probe(tx)?;
+    }
+    if versions == [5] {
+        super::history_catalog::probe(tx)?;
+    } else {
+        super::history_catalog::require_unmarked_absent(tx)?;
     }
     const KNOWN: &[&str] = &[
         "schema",
@@ -349,6 +354,11 @@ fn schema(tx: &Transaction<'_>) -> Result<(), Error> {
         "media_objects",
         "media_reads",
         "media_handoffs",
+        // Catalog has only immutable Message bytes, intervals and root
+        // metadata. Declarations remain in the existing checkpoint authority.
+        "history_blobs_v1",
+        "history_nodes_v1",
+        "history_roots_v1",
     ];
     let mut statement = tx
         .prepare(

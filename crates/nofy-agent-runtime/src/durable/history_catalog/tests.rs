@@ -4,7 +4,7 @@ use crate::{Checkpoint, RunState, system};
 fn fixture() -> Connection {
     let mut db = Connection::open_in_memory().unwrap();
     db.pragma_update(None, "foreign_keys", true).unwrap();
-    db.execute_batch("CREATE TABLE agent_runtime_checkpoints(key TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL)").unwrap();
+    db.execute_batch("CREATE TABLE agent_runtime_checkpoints(key TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL); CREATE TABLE agent_runtime_schema(version INTEGER NOT NULL); INSERT INTO agent_runtime_schema(version) VALUES(5)").unwrap();
     let tx = db.transaction().unwrap();
     install(&tx).unwrap();
     tx.commit().unwrap();
@@ -325,4 +325,81 @@ fn version_three_root_restores_logical_checkpoint_only_under_matching_authority(
     let tx = db.transaction().unwrap();
     let restored = crate::durable::decode_checkpoint_payload(&tx, "owner", &payload).unwrap();
     assert_eq!(restored.state.messages, logical.state.messages);
+}
+
+#[tokio::test]
+async fn sqlite_schema_four_migration_and_marked_catalog_probe() {
+    use crate::{Checkpointer, durable::SqliteStore};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("runtime.db");
+    let store = SqliteStore::open(&path).unwrap();
+    let cp = Checkpoint {
+        version: 1,
+        revision: 1,
+        composition: "schema-migration".into(),
+        state: RunState {
+            messages: messages("unchanged", 3),
+            ..Default::default()
+        },
+    };
+    store.save("old", None, cp.clone()).await.unwrap();
+    // Simulate the actual previous durable schema, not a downgraded marker
+    // alongside new tables. Keep existing application rows untouched.
+    store.transaction(|tx| {
+        tx.execute_batch("DROP TABLE agent_runtime_history_roots_v1; DROP TABLE agent_runtime_history_nodes_v1; DROP TABLE agent_runtime_history_blobs_v1; UPDATE agent_runtime_schema SET version=4").map_err(db_error)?;
+        Ok(())
+    }).await.unwrap();
+    drop(store);
+    let store = SqliteStore::open(&path).unwrap();
+    let restored = store.load("old").await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_value(&restored).unwrap(),
+        serde_json::to_value(&cp).unwrap()
+    );
+    store
+        .transaction(|tx| {
+            require_marked(tx)?;
+            probe(tx)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    crate::durable::transport::inspect_snapshot(&path).unwrap();
+    // Marked state must not be reconstructed after a missing immutable trigger.
+    store
+        .transaction(|tx| {
+            tx.execute_batch("DROP TRIGGER agent_runtime_history_blob_immutable_v1")
+                .map_err(db_error)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    drop(store);
+    assert!(SqliteStore::open(&path).is_err());
+    assert!(crate::durable::transport::inspect_snapshot(&path).is_err());
+}
+
+#[tokio::test]
+async fn sqlite_schema_four_refuses_unmarked_catalog_bytes() {
+    use crate::durable::SqliteStore;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("runtime.db");
+    let store = SqliteStore::open(&path).unwrap();
+    store
+        .transaction(|tx| {
+            append(tx, &empty("orphan"), &messages("unexpected", 1), vec![])?;
+            tx.execute("UPDATE agent_runtime_schema SET version=4", [])
+                .map_err(db_error)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    drop(store);
+    assert!(SqliteStore::open(&path).is_err());
+    let db = Connection::open(&path).unwrap();
+    let version: u64 = db
+        .query_row("SELECT version FROM agent_runtime_schema", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 4);
+    assert_eq!(counts(&db), (1, 1, 0));
 }

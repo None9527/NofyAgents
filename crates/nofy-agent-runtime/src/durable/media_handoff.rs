@@ -285,7 +285,7 @@ mod tests {
         let path = dir.path().join("runtime.db");
         let store = SqliteStore::open(&path).unwrap();
         store.transaction(|tx| {
-            tx.execute_batch("DROP TABLE agent_runtime_media_handoffs; UPDATE agent_runtime_schema SET version=3;").map_err(db_error)?;
+            tx.execute_batch("DROP TABLE agent_runtime_media_handoffs; DROP TABLE agent_runtime_history_roots_v1; DROP TABLE agent_runtime_history_nodes_v1; DROP TABLE agent_runtime_history_blobs_v1; UPDATE agent_runtime_schema SET version=3;").map_err(db_error)?;
             Ok(())
         }).await.unwrap();
         drop(store);
@@ -295,7 +295,7 @@ mod tests {
                 let version: i64 = tx
                     .query_row("SELECT version FROM agent_runtime_schema", [], |r| r.get(0))
                     .map_err(db_error)?;
-                assert_eq!(version, 4);
+                assert_eq!(version, 5);
                 super::probe(tx)?;
                 tx.execute_batch("DROP TABLE agent_runtime_media_handoffs")
                     .map_err(db_error)?;

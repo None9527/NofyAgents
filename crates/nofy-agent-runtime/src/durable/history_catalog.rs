@@ -71,6 +71,44 @@ pub(crate) fn install(tx: &Transaction<'_>) -> Result<(), Error> {
     probe(tx)
 }
 
+/// Marked catalog must never be silently adopted from an old physical
+/// checkpoint authority. DDL, the empty check and marker update share a tx.
+pub(crate) fn install_empty(tx: &Transaction<'_>) -> Result<(), Error> {
+    install(tx)?;
+    let populated: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_runtime_history_blobs_v1) OR EXISTS(SELECT 1 FROM agent_runtime_history_nodes_v1) OR EXISTS(SELECT 1 FROM agent_runtime_history_roots_v1)", [], |r| r.get(0),
+    ).map_err(db_error)?;
+    if populated {
+        return Err(invalid("unmarked history catalog is populated"));
+    }
+    Ok(())
+}
+pub(crate) fn require_unmarked_absent(db: &Connection) -> Result<(), Error> {
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('agent_runtime_history_blobs_v1','agent_runtime_history_nodes_v1','agent_runtime_history_roots_v1'))",
+        [], |r| r.get(0),
+    ).map_err(db_error)?;
+    if exists {
+        return Err(invalid(
+            "unmarked history catalog present on read-only authority",
+        ));
+    }
+    Ok(())
+}
+pub(crate) fn require_marked(db: &Connection) -> Result<(), Error> {
+    let marked: bool = db
+        .query_row(
+            "SELECT count(*) = 1 AND min(version) = 5 FROM agent_runtime_schema",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(db_error)?;
+    if !marked {
+        return Err(invalid("history catalog authority is not marked"));
+    }
+    Ok(())
+}
+
 pub(crate) fn probe(db: &Connection) -> Result<(), Error> {
     require_foreign_keys(db)?;
     // Probes never recreate a missing object on retained/read-only placement.
@@ -90,6 +128,31 @@ pub(crate) fn probe(db: &Connection) -> Result<(), Error> {
     ] {
         db.prepare(&format!("SELECT {cols} FROM {table} LIMIT 0"))
             .map_err(db_error)?;
+    }
+    // Native syntax is fixed by SCHEMA. Compare the stored table definitions
+    // too, so probes detect dropped CHECK, NOT NULL or primary-key constraints
+    // even when the columns and foreign references still look plausible.
+    for ddl in SCHEMA
+        .split(';')
+        .map(str::trim)
+        .filter(|s| s.starts_with("CREATE TABLE IF NOT EXISTS "))
+    {
+        let expected = ddl.replacen("CREATE TABLE IF NOT EXISTS ", "CREATE TABLE ", 1);
+        let table = expected
+            .strip_prefix("CREATE TABLE ")
+            .and_then(|s| s.split_once('('))
+            .map(|(name, _)| name)
+            .ok_or_else(|| invalid("invalid catalog schema definition"))?;
+        let actual: String = db
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name=?1",
+                [table],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        if actual != expected {
+            return Err(invalid("catalog table constraints changed"));
+        }
     }
     // Verify immutable trigger identities, not merely that a table exists.
     for (trigger, table, error) in [

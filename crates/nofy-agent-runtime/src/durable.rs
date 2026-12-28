@@ -31,6 +31,7 @@ pub(crate) fn decode_checkpoint_payload(
         return root.restore(prefix);
     }
     if let Some(head) = root.history_catalog_head.as_ref() {
+        history_catalog::require_marked(tx)?;
         let read = history_catalog::verify_root(
             tx,
             key,
@@ -222,9 +223,13 @@ struct PlacedConnection {
     schema: i64,
 }
 pub(super) fn open_readonly_exact(path: &Path) -> Result<Connection, Error> {
-    nofy_sqlite_journal::JournalMode::for_db_path(path)
+    let db = nofy_sqlite_journal::JournalMode::for_db_path(path)
         .open_readonly_exact(path)
-        .map_err(db_error)
+        .map_err(db_error)?;
+    db.pragma_update(None, "foreign_keys", true)
+        .map_err(db_error)?;
+    history_catalog::require_foreign_keys(&db)?;
+    Ok(db)
 }
 
 pub(super) fn connect(path: &Path, writable: bool, create: bool) -> Result<Connection, Error> {
@@ -232,11 +237,15 @@ pub(super) fn connect(path: &Path, writable: bool, create: bool) -> Result<Conne
         return open_readonly_exact(path);
     }
     let mode = nofy_sqlite_journal::JournalMode::for_db_path(path);
-    if create {
-        mode.open_exact(path).map_err(db_error)
+    let db = if create {
+        mode.open_exact(path).map_err(db_error)?
     } else {
-        mode.open_exact_existing(path).map_err(db_error)
-    }
+        mode.open_exact_existing(path).map_err(db_error)?
+    };
+    db.pragma_update(None, "foreign_keys", true)
+        .map_err(db_error)?;
+    history_catalog::require_foreign_keys(&db)?;
+    Ok(db)
 }
 
 pub use crate::lease::Lease;
@@ -381,7 +390,7 @@ impl SqliteStore {
                 .map_err(db_error)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_error)?;
-            if !matches!(versions.as_slice(), [1] | [2] | [3] | [4])
+            if !matches!(versions.as_slice(), [1] | [2] | [3] | [4] | [5])
                 || !matches!(placement::fence::state(&connection)?, Some((identity, true, None)) if identity == owner.authority())
             {
                 return Err(db_error(
@@ -389,14 +398,19 @@ impl SqliteStore {
                 ));
             }
             placement::fence::owned_objects(&connection)?;
-            if matches!(versions.as_slice(), [2] | [3] | [4]) {
+            if matches!(versions.as_slice(), [2] | [3] | [4] | [5]) {
                 media_stage::probe(&connection)?;
             }
-            if matches!(versions.as_slice(), [3] | [4]) {
+            if matches!(versions.as_slice(), [3] | [4] | [5]) {
                 media_read::probe(&connection)?;
             }
-            if versions == [4] {
+            if matches!(versions.as_slice(), [4] | [5]) {
                 media_handoff::probe(&connection)?;
+            }
+            if versions == [5] {
+                history_catalog::probe(&connection)?;
+            } else {
+                history_catalog::require_unmarked_absent(&connection)?;
             }
             connection
                 .pragma_update(None, "synchronous", "FULL")
@@ -654,7 +668,7 @@ impl SqliteStore {
                     )
                     .map_err(db_error)?;
                 }
-                [4] => {
+                [4] | [5] => {
                     media_stage::probe(&tx)?;
                     media_read::probe(&tx)?;
                     media_handoff::probe(&tx)?;
@@ -663,6 +677,20 @@ impl SqliteStore {
                     return Err(Error::Checkpoint(
                         "unsupported runtime database schema".into(),
                     ));
+                }
+            }
+            if versions == [5] {
+                history_catalog::probe(&tx)?;
+            } else {
+                history_catalog::install_empty(&tx)?;
+                let changed = tx
+                    .execute(
+                        "UPDATE agent_runtime_schema SET version=5 WHERE version=4",
+                        [],
+                    )
+                    .map_err(db_error)?;
+                if changed != 1 {
+                    return Err(db_error("history catalog schema migration lost"));
                 }
             }
             crate::admission::marker::check_full(&effective, admission.as_deref())?;
@@ -688,17 +716,22 @@ impl SqliteStore {
                 .map_err(db_error)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_error)?;
-            if !matches!(versions.as_slice(), [1] | [2] | [3] | [4]) {
+            if !matches!(versions.as_slice(), [1] | [2] | [3] | [4] | [5]) {
                 return Err(db_error("unsupported placed runtime database schema"));
             }
-            if matches!(versions.as_slice(), [2] | [3] | [4]) {
+            if matches!(versions.as_slice(), [2] | [3] | [4] | [5]) {
                 media_stage::probe(&connection)?;
             }
-            if matches!(versions.as_slice(), [3] | [4]) {
+            if matches!(versions.as_slice(), [3] | [4] | [5]) {
                 media_read::probe(&connection)?;
             }
-            if versions == [4] {
+            if matches!(versions.as_slice(), [4] | [5]) {
                 media_handoff::probe(&connection)?;
+            }
+            if versions == [5] {
+                history_catalog::probe(&connection)?;
+            } else {
+                history_catalog::require_unmarked_absent(&connection)?;
             }
             placement::fence::owned_objects(&connection)?;
             if admission.is_some() {

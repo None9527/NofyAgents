@@ -124,8 +124,10 @@ impl NetworkRuntimeCore {
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(db_error)?;
-        if self.decode_identity(&marker)? != self.identity {
-            return Err(invalid("retention authority identity changed"));
+        if self.decode_identity(&marker)? != self.identity
+            || marker.try_get::<i64, _>("version").map_err(db_error)? != 5
+        {
+            return Err(invalid("retention authority identity/schema changed"));
         }
         self.check_binding(&mut tx).await?;
         self.check_scheduler(&mut tx, false).await?;

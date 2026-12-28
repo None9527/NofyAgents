@@ -31,6 +31,8 @@ struct Checkpoint {
     composition: String,
     #[serde(default)]
     history_head: Option<crate::context_policy::history_segments::Head>,
+    #[serde(default)]
+    history_catalog_head: Option<crate::context_policy::history_catalog::Head>,
 }
 #[derive(Deserialize)]
 struct SessionProfileRow {
@@ -189,8 +191,10 @@ pub(crate) fn record(
         }
         "checkpoint" => {
             let row: Checkpoint = decode(payload)?;
-            if !matches!((row.version, row.history_head), (1, None) | (2, Some(_))) {
-                return Err(failure("unsupported retained checkpoint version"));
+            match (row.version, row.history_head, row.history_catalog_head) {
+                (1, None, None) | (2, Some(_), None) => {}
+                (3, None, Some(head)) => head.validate()?,
+                _ => return Err(failure("unsupported retained checkpoint version")),
             }
             composition(&row.composition, origin, scan, visit)?;
         }

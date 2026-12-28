@@ -18,9 +18,9 @@ fn cp(revision: u64, composition: &str) -> Checkpoint {
 }
 async fn exercise(url: &str) {
     let core = NetworkRuntimeCore::connect(url).await.unwrap();
-    core.install_history_catalog().await.unwrap();
+    core.ensure_history_schema().await.unwrap();
     // Retry must probe the same objects rather than replace their identity.
-    core.install_history_catalog().await.unwrap();
+    core.ensure_history_schema().await.unwrap();
     let parent = format!("history-v3-parent-{}", uuid::Uuid::new_v4());
     let child = format!("history-v3-child-{}", uuid::Uuid::new_v4());
     let lease = core
