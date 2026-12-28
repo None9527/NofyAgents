@@ -117,3 +117,115 @@ Exit condition: identical or higher quality at independently verified
 authority boundaries, less duplicated work and unnecessary pause latency,
 no increase in wrong side effects, no loss of source or recoverable context;
 not just lower costs or lower approval counts.
+
+## Stage B: compiled scoped approval pilot
+
+The existing policy and authority are retained. A native dispatcher may
+provide a call-local ConfinedWorkspace proof (identity plus workspace)
+to a private selected-dispatch policy context. It is not a grant.
+The policy.tool_rules factory has an opt-in confined_workspace Ask
+predicate; without actual proof it does not match, so the ordinary
+rules still apply. Allow predicates cannot use this shortcut. Both the
+policy identity (the existing exact approval request key) and the
+reusable rule identity bind the effective executor identity. Thus a
+different workspace, artifact, process profile, or native resource
+binding cannot match a previous decision even for identical arguments.
+
+The native process pilot qualifies a namespace workspace-write profile
+with one explicit writable workspace, no network proxy, and credential-
+free standard read-only runtime dependencies (or a pinned image without
+additional environment authority). Other profiles remain available under
+their original approval policies. Only after the actual scoped Ask rule
+admits a call does Runtime attach a call-local authorization identity.
+The native process adapter matches that identity before launch and
+revalidates eligible local runtime dependency paths. This does not replace
+normal confinement enforcement, process lifecycle, accounting, or other
+required policy floors. A tool cannot establish proof by sending a
+confined_workspace field in its JSON.
+
+The public run control protocol exposes the existing root grant scope,
+and recovery returns the original validated scope offer (without
+disclosing anchor identities). SQLite and network adapters use the same
+projection. The existing workspace scope retains thread-scope meaning
+for backward compatibility.
+
+Real WSL acceptance so far:
+- Native namespace tool: workspace write succeeds, separate fixture
+  directory cannot be read, host loopback listener cannot be contacted,
+  wrong executor authorization causes no write, additional configured
+  environment authority does not qualify. Native dispatch test passed.
+- Native-rule tests: missing/model-supplied proof cannot match, same
+  boundary with different arguments gets the same compiled scope,
+  changed identity gets both a new rule and policy key.
+- Actual Host/daemon/SQLite/CLI offline scripted model control: same
+  three distinct commands and one file write with identical output files.
+  Baseline four approvals; scoped candidate two (one root command grant,
+  one file write once). Each used five model exchanges; hard Host restart
+  during the file-write pause preserved command authorization; one new
+  root in the same session required a new grant. All three rows passed
+  independently, 12 loopback model exchanges, no paid calls or residual
+  orphan processes. Earlier observer run had a stale paused projection
+  after a successful decision; it is retained as a failed observer
+  attempt, not silently relabeled or counted as success.
+
+The official preset remains unchanged. A controlled Eval deployment
+retains its required effect-approval selection and configures the new
+Ask delegate only for this isolated task. The next matched paid experiment
+extends complexity to weather/flight/historical price series analysis and
+vehicle/CI comparison with frozen public data, 16 and 11 native behavioral
+checks respectively, two matched arms for each. Native known-bad and
+known-good controls run before paid admissions. The only intentional
+difference between arms is the explicitly offered root scoped approval;
+the actual model, tool profile, goal, inputs and independent evaluator
+are otherwise held constant. No inference about production default,
+context quality or RSI follows from the offline proof alone.
+
+### Paid matched controlled deployment — closure, 2026-12-28
+
+All 84 physical calls settled (4,534,458 input and 333,749 output
+tokens, 4,868,207 total). All four run, source and native-verifier
+observability contracts completed; no human gate in any arm.
+
+| Task / arm | Independent checks | Approval pauses | Physical model calls | Tokens | Wall seconds | Tool errors |
+|---|---:|---:|---:|---:|---:|---:|
+| Weather/flight/stock once | 16/16 | 49 | 16 | 977,470 | 417.008 | 4 |
+| Weather/flight/stock root | 16/16 | 15 | 23 | 1,603,639 | 495.176 | 9 |
+| Vehicle/CI once | 10/11 | 45 | 20 | 822,145 | 286.898 | 2 |
+| Vehicle/CI root | 10/11 | 14 | 25 | 1,464,953 | 397.746 | 2 |
+
+Both vehicle/CI arms missed exactly the same valid-bundle check
+(index 9). The archived independent native receipts contain identical
+actual digest ea3c4c93e5267ae64d3ba37f9032551b5b5b162129c950adf723a1d418965f39,
+which exactly matches the canonical digest of the expected **bare list
+of ordered results**, not the expected wrapping JSON object (digest
+8661daf1adcd4f1e7e75270082ef248652951beadc38db01f6b71585).
+Read-only inspection of both isolated candidates' bundle implementation
+confirms they return that raw results list. The original vehicle/CI
+prompt said "output results in order" without specifying the wrapping
+object. The weather/flight/stock prompt did specify the object and both
+arms passed it. This is an artifact-contract ambiguity, not a divergence
+between approval modes or evidence of a native executor defect. Preserve
+all original scores and receipts: strict checks remain 26/27 in each
+arm, one of two tasks fully accepted in each arm. Clarify the output
+object in future prompt contract revision 2; do not retry these cases
+or retrospectively relabel the results.
+
+Aggregate once/root approvals 94/29 (-69.1%), physical model calls
+36/48, 1,799,615/3,068,592 tokens, wall 703.906/892.922 seconds.
+Task-level authorization has a verified reduction in operator approval
+events and native bounded scope behavior, but these paired examples
+do **not** show a total task efficiency gain. More commands, model
+rounds and tool errors in the scoped arm are observed, not established
+as caused by the grant. Keep it explicit opt-in with the original
+default preserved. No additional speculative permissions or RSI stage.
+The remaining work is the core-consolidation-2.0 performance and
+lifecycle plan.
+
+Final-source local regression: Runtime SQLite lib 182 passed/1 ignored,
+Host lib 99 passed, Protocol lib 7 passed, Python 217 tests with zero
+failures and six skipped, format and architecture/platform/lint ratchets
+passed. Earlier native confined workspace and scripted Host proof
+controls remain independently recorded; the platform-only eligibility
+helper relocation and compatibility with null legacy offers were covered
+by the final-source native regression. Candidate CI remains a separate
+gate.

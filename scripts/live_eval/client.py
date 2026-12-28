@@ -510,6 +510,7 @@ class NofyHttpClient:
         timeout_sec: float = 180.0,
         auto_approve: bool = False,
         on_paused: Callable[[dict[str, Any]], bool] | None = None,
+        approval_scope: Callable[[dict[str, Any]], str] | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Poll `run.wait(mode=settled)` until terminal. Returns (result_body, timed_out)."""
         deadline = time.monotonic() + timeout_sec
@@ -548,6 +549,9 @@ class NofyHttpClient:
                                 continue
                             if len(approved_ids) >= max_auto_approvals:
                                 break
+                            scope = approval_scope(apr) if approval_scope is not None else "once"
+                            if scope not in ("once", "root"):
+                                raise ValueError("invalid isolated evaluation approval scope")
                             ctl = self.run_control(
                                 run_id,
                                 {
@@ -555,7 +559,7 @@ class NofyHttpClient:
                                     "approval_id": aid,
                                     "allow": True,
                                     "continue_run": True,
-                                    "scope": "once",
+                                    "scope": scope,
                                     "idempotency_key": f"live-apr-{aid}",
                                 },
                             )
