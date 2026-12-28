@@ -437,7 +437,7 @@ impl MediaStageCatalog for NetworkRuntimeCore {
                 self.query(
                     concat!(
                         "INSERT INTO nofy_runtime_media_objects_v1(incarnation,reference_id,digest,payload) ",
-                        "VALUES($1,$2,$3,$4) ON CONFLICT(incarnation) DO NOTHING"
+                        "VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING"
                     ),
                     concat!(
                         "INSERT INTO nofy_runtime_media_objects_v1(incarnation,reference_id,digest,payload) ",
@@ -453,8 +453,10 @@ impl MediaStageCatalog for NetworkRuntimeCore {
                 .execute(&mut *tx)
                 .await
                 .map_err(db_error)?;
-            // A competing first writer may have already admitted this exact
-            // reservation. Only that same writer/source identity can replay.
+            // PostgreSQL may detect a concurrent identical reservation on
+            // either unique index. Read back by incarnation and validate the
+            // complete identity; a different incarnation sharing the reference
+            // cannot replay. Fresh admission above remains a strict insert.
             self.media_stage_in_tx(&mut tx, ticket, true)
                 .await?
                 .ok_or_else(|| invalid("reserved media stage missing"))?

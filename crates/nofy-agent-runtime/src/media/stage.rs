@@ -1009,6 +1009,23 @@ pub(crate) async fn catalog_contract(
             .is_err()
     );
     assert!(catalog.media_stage(&wrong).await.is_err());
+    // A conflict on reference_id alone must not be accepted as an
+    // idempotent replay of a different incarnation.
+    let alias = MediaStageTicket {
+        incarnation: MediaIncarnation::new(),
+        ..ticket.clone()
+    };
+    assert!(
+        catalog
+            .mutate_media_stage(&alias, Command::Reserve)
+            .await
+            .is_err()
+    );
+    assert!(catalog.media_stage(&alias).await.unwrap().is_none());
+    assert_eq!(
+        catalog.media_stage(&ticket).await.unwrap(),
+        Some(initial.clone())
+    );
 
     let dir = tempfile::tempdir().unwrap();
     let bytes = LocalMediaBlobStore::open(&dir.path().join("media")).unwrap();
