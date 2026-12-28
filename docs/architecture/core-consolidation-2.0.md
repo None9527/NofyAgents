@@ -555,3 +555,24 @@ native path on all three database backends. Keep older public
 Checkpointer tests intact. Only then measure real coding/long-horizon
 tasks with full and compacted request windows to quantify user-visible
 impact, without limiting model context or changing execution decisions.
+
+### P0 matched release-mode native profile
+
+Both configurations compiled with identical `--release --features sqlite`
+(soft additionally enables `sha2/force-soft`), the same complete native
+SQLite test, nine samples, ten immutable segments, 1 KiB active tail.
+
+| Archived MiB | Soft save p50/p95 ms | Default save p50/p95 ms | Soft load p50/p95 ms | Default load p50/p95 ms |
+|---:|---:|---:|---:|---:|
+| 1 | 3.485 / 4.098 | 1.295 / 1.477 | 3.499 / 4.293 | 1.472 / 1.998 |
+| 10 | 32.248 / 33.135 | 12.167 / 12.561 | 31.629 / 33.196 | 10.907 / 11.838 |
+| 100 | 352.531 / 364.452 | 140.672 / 146.645 | 339.328 / 341.194 | 130.171 / 132.345 |
+
+Actual release savings at 100 MiB: 60.1% write p50 and 61.6% read p50.
+Component-replay SHA-256 263.889 to 51.031 ms, JSON decode 52.538 to
+51.846 ms, fetch 59.719 to 51.616 ms. Full test-process peak was
+501720 versus 501948 KiB (including simultaneous replay intermediates).
+The root remained 1506 bytes; all three fixture sizes passed full
+history equality, reopening and missing-segment refusal. This proves
+the backend improvement on WSL in Release, but the remaining
+1/10/100 MiB slope and full history memory remain P1/P2 problems.
