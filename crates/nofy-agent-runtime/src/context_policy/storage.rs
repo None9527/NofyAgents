@@ -392,14 +392,36 @@ mod tests {
                 let owner = "profile";
                 let encode_start = Instant::now();
                 let (root_bytes, archive_bytes, record_count) = if mode == "segmented" {
-                    let plan =
-                        crate::context_policy::history_segments::plan(owner, cp.clone(), None)
-                            .unwrap();
-                    let segment = plan.segment.as_ref().unwrap();
+                    // Profile the canonical v3 writer, not the read-only v2
+                    // migration fixture. Derive the expected physical records
+                    // from the same plan and native codec before the DB write.
+                    use crate::context_policy::{history_catalog, history_segments};
+                    let mut plan = history_segments::plan_catalog(owner, cp.clone(), None).unwrap();
+                    let mut head = plan.root.history_catalog_head.clone().unwrap();
+                    let mut previous = None;
+                    let mut archive_bytes = 0;
+                    let mut blobs = std::collections::BTreeSet::new();
+                    let count = plan.chunks.len();
+                    assert!(count > 0);
+                    for chunk in &plan.chunks {
+                        let proofs = plan.chunk_proofs(head.visible_end(), chunk.len()).unwrap();
+                        let (blob, node, next) =
+                            history_catalog::append(&head, previous.as_ref(), chunk, proofs)
+                                .unwrap();
+                        archive_bytes += node.bytes.len();
+                        if blobs.insert(blob.id) {
+                            archive_bytes += blob.bytes.len();
+                        }
+                        previous = Some(node);
+                        head = next;
+                    }
+                    assert_eq!(blobs.len(), count);
+                    assert_eq!(head.visible_end(), cp.state.messages.len() as u64);
+                    plan.finish(head).unwrap();
                     (
                         serde_json::to_vec(&plan.root).unwrap().len(),
-                        serde_json::to_vec(&segment.1).unwrap().len(),
-                        1,
+                        archive_bytes,
+                        count,
                     )
                 } else {
                     let (root, records) = pack(owner, cp.clone()).unwrap();
@@ -413,16 +435,9 @@ mod tests {
                     )
                 };
                 let pack_us = encode_start.elapsed().as_micros();
-                assert_eq!(
-                    record_count,
-                    if mode == "segmented" {
-                        1
-                    } else if archive {
-                        count
-                    } else {
-                        0
-                    }
-                );
+                if mode != "segmented" {
+                    assert_eq!(record_count, if archive { count } else { 0 });
+                }
                 let start = Instant::now();
                 store.save(owner, None, cp.clone()).await.unwrap();
                 let initial_save_us = start.elapsed().as_micros();
@@ -445,7 +460,31 @@ mod tests {
                 let db = rusqlite::Connection::open(&path).unwrap();
                 let physical_root:u64=db.query_row("SELECT length(CAST(payload AS BLOB)) FROM agent_runtime_checkpoints WHERE key=?1",[owner],|r|r.get(0)).unwrap();
                 let (companion_count,companion_bytes):(u64,u64)=db.query_row("SELECT count(*),coalesce(sum(length(CAST(payload AS BLOB))),0) FROM agent_runtime_checkpoints WHERE key<>?1",[owner],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
-                assert_eq!(companion_count as usize, record_count);
+                let (companion_count, companion_bytes) = if mode == "segmented" {
+                    assert_eq!(companion_count, 0, "v3 must not write legacy companions");
+                    let (nodes, node_bytes): (u64, u64) = db.query_row(
+                        "SELECT count(*),coalesce(sum(length(CAST(payload AS BLOB))),0) FROM agent_runtime_history_nodes_v1",
+                        [], |r| Ok((r.get(0)?, r.get(1)?)),
+                    ).unwrap();
+                    let (blobs, blob_bytes, messages): (u64, u64, u64) = db.query_row(
+                        "SELECT count(*),coalesce(sum(length(CAST(payload AS BLOB))),0),coalesce(sum(message_count),0) FROM agent_runtime_history_blobs_v1",
+                        [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    ).unwrap();
+                    let (revision, visible_end): (u64, u64) = db.query_row(
+                        "SELECT revision,visible_end FROM agent_runtime_history_roots_v1 WHERE checkpoint_key=?1",
+                        [owner], |r| Ok((r.get(0)?, r.get(1)?)),
+                    ).unwrap();
+                    assert_eq!(nodes as usize, record_count);
+                    assert_eq!(blobs, nodes);
+                    assert_eq!(messages, cp.state.messages.len() as u64);
+                    assert_eq!(visible_end, messages);
+                    assert_eq!(revision, cp.revision);
+                    assert_eq!((node_bytes + blob_bytes) as usize, archive_bytes);
+                    (nodes, node_bytes + blob_bytes)
+                } else {
+                    assert_eq!(companion_count as usize, record_count);
+                    (companion_count, companion_bytes)
+                };
                 write_us.sort_unstable();
                 read_us.sort_unstable();
                 println!(
