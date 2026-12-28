@@ -34,7 +34,7 @@ impl SqliteStore {
                 COALESCE(json_extract(c.payload,'$.kind'),'agent'),p.revision,json_extract(p.payload,'$.version'),
                 json_extract(p.payload,'$.composition')=json_extract(c.payload,'$.composition'),
                 json_extract(p.payload,'$.state.execution_run_id'),COALESCE(json_extract(p.payload,'$.state.model_sequence'),0),
-                json_extract(p.payload,'$.state.in_flight'),json_extract(p.payload,'$.state.pending_tools[0]'),COALESCE(json_type(p.payload,'$.history_head')='object',0)
+                json_extract(p.payload,'$.state.in_flight'),json_extract(p.payload,'$.state.pending_tools[0]'),COALESCE(json_type(p.payload,'$.history_head')='object',0),json_extract(p.payload,'$.history_catalog_head'),p.key,json_extract(p.payload,'$.composition')
                 FROM agent_runtime_children c LEFT JOIN agent_runtime_checkpoints p ON p.key=COALESCE(
                     json_extract(c.payload,'$.checkpoint_key'),printf('%d:%s%s',
                         length(CAST(json_extract(c.payload,'$.agent_name') AS BLOB)),json_extract(c.payload,'$.agent_name'),json_extract(c.payload,'$.thread_id')))
@@ -56,11 +56,19 @@ impl SqliteStore {
                     let version: Option<u32> = row.get(5).map_err(db_error)?;
                     let matches: Option<bool> = row.get(6).map_err(db_error)?;
                     let owner: Option<String> = row.get(7).map_err(db_error)?;
-                    // Advisory metadata accepts either physical storage envelope; the
-                    // reconciliation action still restores and verifies the entire checkpoint.
+                    // Advisory metadata checks the physical envelope and current
+                    // v3 root identity without reading archived message bytes.
                     let history_head: bool = row.get(11).map_err(db_error)?;
-                    if !matches!((version, history_head), (Some(1), false) | (Some(2), true)) || matches != Some(true) || owner.as_ref().is_some_and(|id| id != &run) {
+                    let catalog_head: Option<String> = row.get(12).map_err(db_error)?;
+                    if !matches!((version, history_head, catalog_head.is_some()), (Some(1), false, false) | (Some(2), true, false) | (Some(3), false, true)) || matches != Some(true) || owner.as_ref().is_some_and(|id| id != &run) {
                         return Err(Error::Checkpoint("child recovery checkpoint identity changed".into()));
+                    }
+                    if let Some(raw) = catalog_head {
+                        let head = serde_json::from_str(&raw).map_err(db_error)?;
+                        let key: String = row.get(13).map_err(db_error)?;
+                        let composition: String = row.get(14).map_err(db_error)?;
+                        crate::durable::history_catalog::require_marked(tx)?;
+                        crate::durable::history_catalog::verify_root(tx,&key,revision,&composition,&head)?;
                     }
                     let call: Option<String> = row.get(9).map_err(db_error)?;
                     if let Some(call) = call {

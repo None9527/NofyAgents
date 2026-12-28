@@ -98,7 +98,7 @@ impl NetworkRuntimeCore {
                 .map_err(db_error)?;
         }
         if self.dialect == NetworkDialect::Postgres {
-            let body=sqlx::query("SELECT p.prosrc FROM pg_proc p JOIN pg_namespace n ON p.pronamespace=n.oid WHERE n.nspname=current_schema() AND p.proname='nofy_history_immutable_guard_v1' AND p.pronargs=0")
+            let body = sqlx::query("SELECT p.prosrc FROM pg_proc p JOIN pg_namespace n ON p.pronamespace=n.oid WHERE n.nspname=current_schema() AND p.proname='nofy_history_immutable_guard_v1' AND p.pronargs=0")
                 .fetch_optional(&self.pool).await.map_err(db_error)?;
             match body {
                 None => {
@@ -138,7 +138,7 @@ impl NetworkRuntimeCore {
         self.probe_history_catalog().await
     }
     async fn history_trigger_exists(&self, trigger: &str, table: &str) -> Result<bool, Error> {
-        let stmt=self.query(
+        let stmt = self.query(
             "SELECT event_manipulation,action_timing,action_statement FROM information_schema.triggers WHERE trigger_schema=current_schema() AND trigger_name=$1 AND event_object_table=$2",
             "SELECT event_manipulation,action_timing,action_statement FROM information_schema.triggers WHERE trigger_schema=DATABASE() AND trigger_name=? AND event_object_table=?",
         );
@@ -183,7 +183,7 @@ impl NetworkRuntimeCore {
                 .map_err(db_error)?;
         }
         if self.dialect == NetworkDialect::Postgres {
-            let row=sqlx::query("SELECT p.prosrc FROM pg_proc p JOIN pg_namespace n ON p.pronamespace=n.oid WHERE n.nspname=current_schema() AND p.proname='nofy_history_immutable_guard_v1' AND p.pronargs=0")
+            let row = sqlx::query("SELECT p.prosrc FROM pg_proc p JOIN pg_namespace n ON p.pronamespace=n.oid WHERE n.nspname=current_schema() AND p.proname='nofy_history_immutable_guard_v1' AND p.pronargs=0")
                 .fetch_one(&self.pool).await.map_err(db_error)?;
             if row.try_get::<String, _>("prosrc").map_err(db_error)?.trim() != IMMUTABLE_BODY {
                 return Err(invalid("history immutable function changed"));
@@ -203,7 +203,7 @@ impl NetworkRuntimeCore {
                 return Err(invalid("history immutable trigger missing"));
             }
         }
-        let stmt=self.query(
+        let stmt = self.query(
             "SELECT tc.table_name,kcu.column_name,ccu.table_name AS referenced_table_name,ccu.column_name AS referenced_column_name,rc.delete_rule FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name=kcu.constraint_name AND tc.constraint_schema=kcu.constraint_schema AND tc.table_name=kcu.table_name JOIN information_schema.referential_constraints rc ON tc.constraint_name=rc.constraint_name AND tc.constraint_schema=rc.constraint_schema JOIN information_schema.constraint_column_usage ccu ON tc.constraint_name=ccu.constraint_name AND tc.constraint_schema=ccu.constraint_schema WHERE tc.constraint_type='FOREIGN KEY' AND tc.table_schema=current_schema() AND tc.table_name IN ('nofy_runtime_history_nodes_v1','nofy_runtime_history_roots_v1')",
             "SELECT k.table_name,k.column_name,k.referenced_table_name,k.referenced_column_name,r.delete_rule FROM information_schema.key_column_usage k JOIN information_schema.referential_constraints r ON k.constraint_schema=r.constraint_schema AND k.constraint_name=r.constraint_name AND k.table_name=r.table_name WHERE k.table_schema=DATABASE() AND k.referenced_table_name IS NOT NULL AND k.table_name IN ('nofy_runtime_history_nodes_v1','nofy_runtime_history_roots_v1')",
         );
@@ -258,7 +258,7 @@ impl NetworkRuntimeCore {
         if found != expected {
             return Err(invalid("history positive reference constraints changed"));
         }
-        let stmt=self.query(
+        let stmt = self.query(
             "SELECT tc.constraint_name,kcu.column_name,kcu.ordinal_position FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name=kcu.constraint_name AND tc.constraint_schema=kcu.constraint_schema AND tc.table_name=kcu.table_name WHERE tc.table_schema=current_schema() AND tc.table_name='nofy_runtime_history_nodes_v1' AND tc.constraint_type='UNIQUE' ORDER BY tc.constraint_name,kcu.ordinal_position",
             "SELECT tc.constraint_name,kcu.column_name,kcu.ordinal_position FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name=kcu.constraint_name AND tc.constraint_schema=kcu.constraint_schema AND tc.table_name=kcu.table_name WHERE tc.table_schema=DATABASE() AND tc.table_name='nofy_runtime_history_nodes_v1' AND tc.constraint_type='UNIQUE' ORDER BY tc.constraint_name,kcu.ordinal_position",
         );
@@ -344,7 +344,7 @@ impl NetworkRuntimeCore {
         lineage: &str,
         end: u64,
     ) -> Result<Node, Error> {
-        let stmt=self.query(
+        let stmt = self.query(
             "SELECT node_id,lineage,logical_start,logical_end,predecessor,predecessor_end,blob_digest,payload FROM nofy_runtime_history_nodes_v1 WHERE lineage=$1 AND logical_end<=$2 ORDER BY logical_start LIMIT 1",
             "SELECT node_id,lineage,logical_start,logical_end,predecessor,predecessor_end,blob_digest,payload FROM nofy_runtime_history_nodes_v1 WHERE lineage=? AND logical_end<=? ORDER BY logical_start LIMIT 1");
         verify_node_row(
@@ -362,7 +362,7 @@ impl NetworkRuntimeCore {
         tx: &mut NativeTransaction<'_>,
         plan: &SlicePlan,
     ) -> Result<Vec<Node>, Error> {
-        let stmt=self.query(
+        let stmt = self.query(
             "SELECT logical_end FROM nofy_runtime_history_nodes_v1 WHERE lineage=$1 AND logical_end>=$2 AND logical_end<=$3 ORDER BY logical_end LIMIT 1",
             "SELECT logical_end FROM nofy_runtime_history_nodes_v1 WHERE lineage=? AND logical_end>=? AND logical_end<=? ORDER BY logical_end LIMIT 1");
         let cover: i64 = sqlx::query(stmt)
@@ -375,7 +375,7 @@ impl NetworkRuntimeCore {
             .ok_or_else(|| invalid("history range closing node missing"))?
             .try_get("logical_end")
             .map_err(db_error)?;
-        let stmt=self.query(
+        let stmt = self.query(
             "SELECT node_id,lineage,logical_start,logical_end,predecessor,predecessor_end,blob_digest,payload FROM nofy_runtime_history_nodes_v1 WHERE lineage=$1 AND logical_end>$2 AND logical_end<=$3 ORDER BY logical_end",
             "SELECT node_id,lineage,logical_start,logical_end,predecessor,predecessor_end,blob_digest,payload FROM nofy_runtime_history_nodes_v1 WHERE lineage=? AND logical_end>? AND logical_end<=? ORDER BY logical_end");
         let nodes = sqlx::query(stmt)
@@ -432,7 +432,7 @@ impl NetworkRuntimeCore {
         tx: &mut NativeTransaction<'_>,
         blob: &Blob,
     ) -> Result<(), Error> {
-        let stmt=self.query(
+        let stmt = self.query(
             "INSERT INTO nofy_runtime_history_blobs_v1(digest,byte_len,message_count,payload) VALUES($1,$2,$3,$4) ON CONFLICT(digest) DO NOTHING",
             "INSERT IGNORE INTO nofy_runtime_history_blobs_v1(digest,byte_len,message_count,payload) VALUES(?,?,?,?)");
         let changed = sqlx::query(stmt)
@@ -462,7 +462,7 @@ impl NetworkRuntimeCore {
         tx: &mut NativeTransaction<'_>,
         node: &Node,
     ) -> Result<(), Error> {
-        let stmt=self.query(
+        let stmt = self.query(
             "INSERT INTO nofy_runtime_history_nodes_v1(node_id,lineage,logical_start,logical_end,predecessor,predecessor_end,blob_digest,payload) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(node_id) DO NOTHING",
             "INSERT IGNORE INTO nofy_runtime_history_nodes_v1(node_id,lineage,logical_start,logical_end,predecessor,predecessor_end,blob_digest,payload) VALUES(?,?,?,?,?,?,?,?)");
         let changed = sqlx::query(stmt)
@@ -503,6 +503,7 @@ impl NetworkRuntimeCore {
         self.history_put_node(tx, &node).await?;
         Ok(next)
     }
+    #[cfg(test)]
     pub(super) async fn history_fork(
         &self,
         tx: &mut NativeTransaction<'_>,
@@ -562,6 +563,49 @@ impl NetworkRuntimeCore {
         }
         Ok(())
     }
+    pub(super) async fn history_require_no_root(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        key: &str,
+    ) -> Result<(), Error> {
+        let stmt = self.query(
+            "SELECT checkpoint_owner FROM nofy_runtime_history_roots_v1 WHERE checkpoint_hash=$1",
+            "SELECT checkpoint_owner FROM nofy_runtime_history_roots_v1 WHERE checkpoint_hash=?",
+        );
+        if sqlx::query(stmt)
+            .bind(digest_key(key))
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_error)?
+            .is_some()
+        {
+            return Err(invalid("unexpected history catalog root"));
+        }
+        Ok(())
+    }
+    pub(super) async fn history_remove_root(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        key: &str,
+        old: u64,
+    ) -> Result<(), Error> {
+        self.require_history_foreign_keys(tx).await?;
+        let stmt = self.query(
+            "DELETE FROM nofy_runtime_history_roots_v1 WHERE checkpoint_hash=$1 AND checkpoint_owner=$2 AND revision=$3",
+            "DELETE FROM nofy_runtime_history_roots_v1 WHERE checkpoint_hash=? AND checkpoint_owner=? AND revision=?");
+        let changed = sqlx::query(stmt)
+            .bind(digest_key(key))
+            .bind(key)
+            .bind(signed(old)?)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_error)?
+            .rows_affected();
+        if changed != 1 {
+            return Err(invalid("history catalog root removal CAS lost"));
+        }
+        Ok(())
+    }
     pub(super) async fn history_publish_root(
         &self,
         tx: &mut NativeTransaction<'_>,
@@ -580,7 +624,7 @@ impl NetworkRuntimeCore {
         head.verify_node(prior.as_ref())?;
         let id = head.prefix.as_ref().map(|p| p.node.as_str());
         let changed = if let Some(old) = expected {
-            let stmt=self.query(
+            let stmt = self.query(
                 "UPDATE nofy_runtime_history_roots_v1 SET revision=$1,composition=$2,lineage=$3,head_node=$4,visible_end=$5 WHERE checkpoint_hash=$6 AND revision=$7 AND checkpoint_owner=$8",
                 "UPDATE nofy_runtime_history_roots_v1 SET revision=?,composition=?,lineage=?,head_node=?,visible_end=? WHERE checkpoint_hash=? AND revision=? AND checkpoint_owner=?");
             sqlx::query(stmt)
@@ -597,7 +641,7 @@ impl NetworkRuntimeCore {
                 .map_err(db_error)?
                 .rows_affected()
         } else {
-            let stmt=self.query(
+            let stmt = self.query(
                 "INSERT INTO nofy_runtime_history_roots_v1(checkpoint_hash,checkpoint_owner,revision,composition,lineage,head_node,visible_end) VALUES($1,$2,$3,$4,$5,$6,$7)",
                 "INSERT INTO nofy_runtime_history_roots_v1(checkpoint_hash,checkpoint_owner,revision,composition,lineage,head_node,visible_end) VALUES(?,?,?,?,?,?,?)");
             sqlx::query(stmt)
@@ -618,6 +662,7 @@ impl NetworkRuntimeCore {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub(super) async fn verify_history_root<'a, 'conn>(
         &'a self,
         tx: &'a mut NativeTransaction<'conn>,

@@ -73,7 +73,7 @@ async fn cross_backend_checkpoint() {
         assert!(path.is_file());
     }
     let store = SqliteStore::open(&path).unwrap();
-    for (key, segmented) in [("legacy-v1", false), ("physical-v2", true)] {
+    for (key, segmented) in [("legacy-v1", false), ("physical-v3", true)] {
         if next > 1 {
             let old = store.load(key).await.unwrap().unwrap();
             assert_eq!(
@@ -96,7 +96,7 @@ async fn cross_backend_checkpoint() {
     }
     drop(store);
     let db = rusqlite::Connection::open(&path).unwrap();
-    for (key, version) in [("legacy-v1", 1_u64), ("physical-v2", 2)] {
+    for (key, version) in [("legacy-v1", 1_u64), ("physical-v3", 3)] {
         let (rev, physical): (u64, String) = db
             .query_row(
                 "SELECT revision,payload FROM agent_runtime_checkpoints WHERE key=?1",
@@ -108,32 +108,39 @@ async fn cross_backend_checkpoint() {
         let value: serde_json::Value = serde_json::from_str(&physical).unwrap();
         assert_eq!(value["version"], version);
     }
-    let (key, payload): (String, String) = db.query_row(
-        "SELECT key,payload FROM agent_runtime_checkpoints WHERE key LIKE 'history-segment-v1:%'",
-        [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+    let (key, payload): (String, String) = db
+        .query_row(
+            "SELECT digest,payload FROM agent_runtime_history_blobs_v1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
     let count: u64 = db
         .query_row(
-            "SELECT COUNT(*) FROM agent_runtime_checkpoints WHERE key LIKE 'history-segment-v1:%'",
+            "SELECT COUNT(*) FROM agent_runtime_history_nodes_v1",
             [],
             |row| row.get(0),
         )
         .unwrap();
     assert_eq!(count, 1);
     println!(
-        "immutable-segment {key} {:x}",
+        "immutable-catalog-blob {key} {:x}",
         Sha256::digest(payload.as_bytes())
     );
     if next == 3 {
-        // Seeded with force-soft, appended with default, reopened by force-soft.
-        // Detect byte changes even if the changed payload remains valid JSON.
+        // Raw administrative corruption deliberately bypasses immutable
+        // guard, then restores the exact schema before recovery.
+        db.execute_batch("DROP TRIGGER agent_runtime_history_blob_immutable_v1")
+            .unwrap();
         db.execute(
-            "UPDATE agent_runtime_checkpoints SET payload=?1 WHERE key=?2",
+            "UPDATE agent_runtime_history_blobs_v1 SET payload=?1 WHERE digest=?2",
             rusqlite::params![format!("{payload} "), key],
         )
         .unwrap();
+        db.execute_batch("CREATE TRIGGER agent_runtime_history_blob_immutable_v1\nBEFORE UPDATE ON agent_runtime_history_blobs_v1\nBEGIN SELECT RAISE(ABORT,'immutable history blob'); END;").unwrap();
         drop(db);
         let store = SqliteStore::open(&path).unwrap();
-        assert!(store.load("physical-v2").await.is_err());
+        assert!(store.load("physical-v3").await.is_err());
         assert!(store.load("legacy-v1").await.unwrap().is_some());
     }
 }

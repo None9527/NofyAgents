@@ -45,9 +45,12 @@ impl SqliteStore {
                 composition: bool,
                 version: u32,
                 history_head: bool,
+                catalog_head: Option<String>,
+                key: String,
+                physical_composition: String,
             }
             let row = tx.query_row(
-                "SELECT json_extract(r.payload,'$.thread_id'),p.revision,json_extract(p.payload,'$.state.in_flight'),json_extract(p.payload,'$.state.pending_tools[0]'),json_extract(p.payload,'$.state.execution_run_id'),COALESCE(json_extract(p.payload,'$.state.model_sequence'),0),json_extract(p.payload,'$.composition')=json_extract(r.payload,'$.composition'),json_extract(p.payload,'$.version'),COALESCE(json_type(p.payload,'$.history_head')='object',0)
+                "SELECT json_extract(r.payload,'$.thread_id'),p.revision,json_extract(p.payload,'$.state.in_flight'),json_extract(p.payload,'$.state.pending_tools[0]'),json_extract(p.payload,'$.state.execution_run_id'),COALESCE(json_extract(p.payload,'$.state.model_sequence'),0),json_extract(p.payload,'$.composition')=json_extract(r.payload,'$.composition'),json_extract(p.payload,'$.version'),COALESCE(json_type(p.payload,'$.history_head')='object',0),json_extract(p.payload,'$.history_catalog_head'),p.key,json_extract(p.payload,'$.composition')
                 FROM agent_runtime_runs r JOIN agent_runtime_threads t ON t.key=r.thread_key AND t.active_run=r.id JOIN agent_runtime_checkpoints p ON p.key=r.thread_key WHERE r.id=?1",[&root],
                 |r| Ok(RootRow {
                     thread_id: r.get(0)?,
@@ -59,9 +62,17 @@ impl SqliteStore {
                     composition: r.get(6)?,
                     version: r.get(7)?,
                     history_head: r.get(8)?,
+                    catalog_head: r.get(9)?,
+                    key:r.get(10)?,
+                    physical_composition:r.get(11)?,
                 })).optional().map_err(db_error)?;
-            let Some(RootRow { thread_id, revision, call, front, owner, epoch, composition, version,history_head }) = row else {return Ok(None)};
-            if owner.as_deref() != Some(&root) || !composition || !(version == 1 && !history_head || version == 2 && history_head) {return Err(Error::Checkpoint("root recovery checkpoint identity changed".into()));}
+            let Some(RootRow { thread_id, revision, call, front, owner, epoch, composition, version,history_head,catalog_head,key,physical_composition }) = row else {return Ok(None)};
+            if owner.as_deref() != Some(&root) || !composition || !matches!((version,history_head,catalog_head.is_some()),(1,false,false)|(2,true,false)|(3,false,true)) {return Err(Error::Checkpoint("root recovery checkpoint identity changed".into()));}
+            if let Some(raw) = catalog_head {
+                let head = serde_json::from_str(&raw).map_err(db_error)?;
+                crate::durable::history_catalog::require_marked(tx)?;
+                crate::durable::history_catalog::verify_root(tx,&key,revision,&physical_composition,&head)?;
+            }
             let Some(call) = call else {return Ok(None)};
             let call:ToolCall = serde_json::from_str(&call).map_err(db_error)?;
             let front:Option<ToolCall> = front.map(|s|serde_json::from_str(&s).map_err(db_error)).transpose()?;

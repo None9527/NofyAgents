@@ -96,58 +96,111 @@ fn load_history_prefix(
     chain.finish()
 }
 
-fn encode_checkpoint_payload(
+/// Shared full logical checkpoint writer, including supervisor/hook writes.
+/// Publication of the root envelope and relational reference is one CAS.
+pub(crate) fn save_full_checkpoint(
     tx: &Transaction<'_>,
     key: &str,
+    expected: Option<u64>,
     checkpoint: Checkpoint,
     epoch: Option<crate::state::CheckpointEpoch>,
-) -> Result<
-    (
-        String,
-        Option<crate::context_policy::history_segments::NativeHistorySeal>,
-    ),
-    Error,
-> {
-    use crate::context_policy::{history_segments, storage};
-    // Only a prior segmented root needs old prefix materialization. This
-    // query never returns a full legacy payload just to discover its version.
-    let previous:Option<String>=tx.query_row(
-        "SELECT payload FROM agent_runtime_checkpoints WHERE key=?1 AND json_extract(payload,'$.version')=2",
-        [key],|row|row.get(0)).optional().map_err(db_error)?;
-    let prior = if let Some(payload) = previous {
-        let root = history_segments::Root::parse(&payload)?;
-        if root.checkpoint.composition == checkpoint.composition {
-            let head = root
-                .history_head
-                .ok_or_else(|| Error::Checkpoint("history head missing".into()))?;
-            let messages = load_history_prefix(tx, key, &checkpoint.composition, head.clone())?;
-            Some((head, messages))
+) -> Result<Option<crate::context_policy::history_segments::NativeHistorySeal>, Error> {
+    use crate::context_policy::history_segments::{self, Root};
+    history_catalog::require_marked(tx)?;
+    if key.starts_with("history-segment-v1:") {
+        return Err(db_error("immutable history segment address is reserved"));
+    }
+    let prior: Option<(u64,String)> = tx.query_row(
+        "SELECT revision,payload FROM agent_runtime_checkpoints WHERE key=?1 AND json_extract(payload,'$.version') IN (2,3)",
+        [key], |r| Ok((r.get(0)?,r.get(1)?)),
+    ).optional().map_err(db_error)?;
+    let mut old_catalog = None;
+    let previous = if let Some((rev, payload)) = prior {
+        let root = Root::parse(&payload)?;
+        if Some(rev) != expected || root.checkpoint.revision != rev {
+            return Err(db_error("concurrent history root update"));
+        }
+        if let Some(head) = root.history_catalog_head {
+            let read =
+                history_catalog::verify_root(tx, key, rev, &root.checkpoint.composition, &head)?;
+            let messages = read.range(0, head.visible_end())?.0;
+            old_catalog = Some(rev);
+            Some((Some(head), messages))
+        } else if let Some(head) = root.history_head {
+            history_catalog::require_no_root(tx, key)?;
+            // Legacy physical bytes are verified exactly before migration,
+            // even when the new turn adopts a different composition.
+            let prefix = load_history_prefix(tx, key, &root.checkpoint.composition, head)?;
+            Some((None, prefix.messages))
         } else {
             None
         }
     } else {
+        history_catalog::require_no_root(tx, key)?;
         None
     };
-    let plan = history_segments::plan(key, checkpoint, prior)?;
-    if plan.root.history_head.is_some() {
-        let receipt = epoch.and_then(|epoch| plan.seal(key, epoch));
-        return Ok((write_history_plan(tx, plan)?, receipt));
-    }
-    let (encoded, archives) = storage::pack(key, plan.root.checkpoint)?;
-    for (archive_key, archive) in archives {
-        insert_immutable_checkpoint(tx, &archive_key, &archive, None)?;
-    }
-    Ok((serde_json::to_string(&encoded).map_err(db_error)?, None))
+    let plan = history_segments::plan_catalog(key, checkpoint, previous)?;
+    save_catalog_plan(tx, key, expected, old_catalog, plan, epoch)
 }
 
-fn write_history_plan(
+fn save_catalog_plan(
     tx: &Transaction<'_>,
-    plan: crate::context_policy::history_segments::Plan,
-) -> Result<String, Error> {
-    if let Some((segment_key, segment, payload)) = plan.segment {
-        insert_immutable_checkpoint(tx, &segment_key, &segment, Some(payload))?;
+    key: &str,
+    expected: Option<u64>,
+    old_catalog: Option<u64>,
+    mut plan: crate::context_policy::history_segments::CatalogPlan,
+    epoch: Option<crate::state::CheckpointEpoch>,
+) -> Result<Option<crate::context_policy::history_segments::NativeHistorySeal>, Error> {
+    use crate::context_policy::storage;
+    let next = expected
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| db_error("checkpoint revision exhausted"))?;
+    if next != plan.root.checkpoint.revision {
+        return Err(db_error("checkpoint revision must advance exactly once"));
     }
-    serde_json::to_string(&plan.root).map_err(db_error)
+    let revision = i64::try_from(next).map_err(db_error)?;
+    let expected_db = expected.map(i64::try_from).transpose().map_err(db_error)?;
+    let (payload, head, receipt, composition) =
+        if let Some(mut head) = plan.root.history_catalog_head.clone() {
+            for chunk in std::mem::take(&mut plan.chunks) {
+                let proofs = plan.chunk_proofs(head.visible_end(), chunk.len())?;
+                head = history_catalog::append(tx, &head, &chunk, proofs)?;
+            }
+            plan.finish(head.clone())?;
+            let receipt = epoch.and_then(|epoch| plan.seal(key, epoch));
+            (
+                serde_json::to_string(&plan.root).map_err(db_error)?,
+                Some(head),
+                receipt,
+                plan.root.checkpoint.composition,
+            )
+        } else {
+            let (encoded, archives) = storage::pack(key, plan.root.checkpoint)?;
+            for (archive_key, archive) in archives {
+                insert_immutable_checkpoint(tx, &archive_key, &archive, None)?;
+            }
+            (
+                serde_json::to_string(&encoded).map_err(db_error)?,
+                None,
+                None,
+                encoded.composition,
+            )
+        };
+    let changed = if let Some(expected) = expected_db {
+        tx.execute("UPDATE agent_runtime_checkpoints SET revision=?1,payload=?2 WHERE key=?3 AND revision=?4",params![revision,payload,key,expected]).map_err(db_error)?
+    } else {
+        tx.execute("INSERT INTO agent_runtime_checkpoints(key,revision,payload) VALUES(?1,?2,?3) ON CONFLICT(key) DO NOTHING",params![key,revision,payload]).map_err(db_error)?
+    };
+    if changed != 1 {
+        return Err(db_error("concurrent thread update"));
+    }
+    if let Some(head) = head {
+        history_catalog::publish_root(tx, key, old_catalog, next, &composition, &head)?;
+    } else if let Some(old) = old_catalog {
+        history_catalog::remove_root(tx, key, old)?;
+    }
+    Ok(receipt)
 }
 
 fn insert_immutable_checkpoint(
@@ -1141,54 +1194,71 @@ impl SqliteStore {
                 "checkpoint revision must advance exactly once".into(),
             ));
         }
-        let revision = i64::try_from(next).map_err(db_error)?;
         let expected_db = expected.map(i64::try_from).transpose().map_err(db_error)?;
         let key = key.to_string();
         let clock = self.clock.clone();
         self.transaction_scoped(lease.clone(), move |tx| {
             let now = clock.now_ms();
-            if let Some(lease) = &lease { check_lease(tx, lease, now)?; }
+            if let Some(lease) = &lease {
+                check_lease(tx, lease, now)?;
+            }
             let epoch = lease.as_ref().map(Lease::checkpoint_epoch);
-            let (payload, receipt) = match mode {
+            match mode {
                 WriteMode::Full(checkpoint) => {
                     if let Some(media) = &media {
-                        let lease = lease.as_ref().ok_or_else(||db_error("tool media requires a fenced checkpoint writer"))?;
-                        media_stage::publish_tool_media(tx,lease,&key,expected_db,&checkpoint,media)?;
+                        let lease = lease.as_ref().ok_or_else(|| {
+                            db_error("tool media requires a fenced checkpoint writer")
+                        })?;
+                        media_stage::publish_tool_media(
+                            tx,
+                            lease,
+                            &key,
+                            expected_db,
+                            &checkpoint,
+                            media,
+                        )?;
                     }
-                    encode_checkpoint_payload(tx, &key, *checkpoint, epoch)?
+                    save_full_checkpoint(tx, &key, expected, *checkpoint, epoch)
                 }
                 WriteMode::Delta { seal, plan } => {
-                    if media.is_some() { return Err(db_error("native history delta cannot publish tool media")); }
-                    let epoch = epoch.ok_or_else(|| db_error("native history delta requires a fenced checkpoint writer"))?;
-                    seal.validate_binding(&key, expected, &plan.root.checkpoint.composition, &epoch)?;
-                    let row: Option<(u64, String)> = tx.query_row(
-                        "SELECT revision,payload FROM agent_runtime_checkpoints WHERE key=?1",
-                        [&key], |row| Ok((row.get(0)?, row.get(1)?))
-                    ).optional().map_err(db_error)?;
-                    let (old, root) = row.ok_or_else(|| db_error("native history root missing"))?;
-                    seal.validate_root(&Root::parse(&root)?, old)?;
-                    // Positive membership of every verified segment under the
-                    // same write transaction. Only row identities/revisions,
-                    // never archived payload bytes. No artificial count cap.
-                    let mut query = tx.prepare_cached("SELECT revision FROM agent_runtime_checkpoints WHERE key=?1").map_err(db_error)?;
-                    for segment in seal.segment_keys() {
-                        let old: Option<u64> = query.query_row([segment], |row| row.get(0)).optional().map_err(db_error)?;
-                        if old != Some(1) { return Err(db_error("native history segment missing or changed revision")); }
+                    if media.is_some() {
+                        return Err(db_error("native history delta cannot publish tool media"));
                     }
-                    let receipt = plan.seal(&key, epoch);
-                    (write_history_plan(tx, *plan)?, receipt)
+                    let epoch = epoch.ok_or_else(|| {
+                        db_error("native history delta requires a fenced checkpoint writer")
+                    })?;
+                    seal.validate_binding(
+                        &key,
+                        expected,
+                        &plan.root.checkpoint.composition,
+                        &epoch,
+                    )?;
+                    let row: Option<(u64, String)> = tx
+                        .query_row(
+                            "SELECT revision,payload FROM agent_runtime_checkpoints WHERE key=?1",
+                            [&key],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .optional()
+                        .map_err(db_error)?;
+                    let (old, root) = row.ok_or_else(|| db_error("native history root missing"))?;
+                    let root = Root::parse(&root)?;
+                    seal.validate_root(&root, old)?;
+                    history_catalog::require_marked(tx)?;
+                    // The current immutable head and its positive FK edges
+                    // replace the old per-segment membership scan.
+                    history_catalog::verify_root(
+                        tx,
+                        &key,
+                        old,
+                        &root.checkpoint.composition,
+                        seal.catalog_head(),
+                    )?;
+                    save_catalog_plan(tx, &key, expected, Some(old), *plan, Some(epoch))
                 }
-            };
-            const UPDATE_CHECKPOINT: &str = "UPDATE agent_runtime_checkpoints SET revision=?1,payload=?2 WHERE key=?3 AND revision=?4";
-            const INSERT_CHECKPOINT: &str = "INSERT INTO agent_runtime_checkpoints(key,revision,payload) VALUES(?1,?2,?3) ON CONFLICT(key) DO NOTHING";
-            let changed = if let Some(expected) = expected_db {
-                tx.execute(UPDATE_CHECKPOINT, params![revision,payload,key,expected]).map_err(db_error)?
-            } else {
-                tx.execute(INSERT_CHECKPOINT, params![key,revision,payload]).map_err(db_error)?
-            };
-            if changed != 1 { return Err(Error::Checkpoint("concurrent thread update".into())); }
-            Ok(receipt)
-        }).await
+            }
+        })
+        .await
     }
 }
 

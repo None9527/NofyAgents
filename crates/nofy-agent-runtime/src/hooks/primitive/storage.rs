@@ -45,16 +45,9 @@ fn save(
         .unwrap_or(0)
         .checked_add(1)
         .ok_or_else(|| checkpoint("Hook effect revision exhausted"))?;
-    let payload = serde_json::to_string(&cp).map_err(db_error)?;
-    let changed = if let Some(old) = old {
-        tx.execute("UPDATE agent_runtime_checkpoints SET revision=?1,payload=?2 WHERE key=?3 AND revision=?4",params![cp.revision,payload,key,old]).map_err(db_error)?
-    } else {
-        tx.execute("INSERT INTO agent_runtime_checkpoints(key,revision,payload) VALUES(?1,?2,?3) ON CONFLICT(key) DO NOTHING",params![key,cp.revision,payload]).map_err(db_error)?
-    };
-    if changed != 1 {
-        return Err(checkpoint("Hook effect checkpoint changed"));
-    }
-    Ok(cp.revision)
+    let revision = cp.revision;
+    crate::durable::save_full_checkpoint(tx, key, old, cp, None)?;
+    Ok(revision)
 }
 fn outer(
     tx: &Transaction<'_>,

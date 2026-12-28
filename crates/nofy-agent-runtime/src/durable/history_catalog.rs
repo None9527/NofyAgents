@@ -351,7 +351,7 @@ fn blob(tx: &Transaction<'_>, id: &str) -> Result<Blob, Error> {
 fn put_blob(tx: &Transaction<'_>, blob: &Blob) -> Result<(), Error> {
     let len = i64::try_from(blob.bytes.len())
         .map_err(|_| invalid("chunk length exceeds durable range"))?;
-    let inserted=tx.execute("INSERT INTO agent_runtime_history_blobs_v1(digest,byte_len,message_count,payload) VALUES(?1,?2,?3,?4) ON CONFLICT(digest) DO NOTHING",
+    let inserted = tx.execute("INSERT INTO agent_runtime_history_blobs_v1(digest,byte_len,message_count,payload) VALUES(?1,?2,?3,?4) ON CONFLICT(digest) DO NOTHING",
         params![blob.id,len,signed(blob.count)?,blob.bytes]).map_err(db_error)?;
     if inserted == 0 {
         let existing = self::blob(tx, &blob.id)?;
@@ -364,7 +364,7 @@ fn put_blob(tx: &Transaction<'_>, blob: &Blob) -> Result<(), Error> {
 fn put_node(tx: &Transaction<'_>, node: &Node) -> Result<(), Error> {
     let predecessor = node.previous().map(|p| p.node.as_str());
     let bound = node.previous().map(|p| signed(p.visible_end)).transpose()?;
-    let inserted=tx.execute("INSERT INTO agent_runtime_history_nodes_v1(node_id,lineage,logical_start,logical_end,predecessor,predecessor_end,blob_digest,payload) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(node_id) DO NOTHING",
+    let inserted = tx.execute("INSERT INTO agent_runtime_history_nodes_v1(node_id,lineage,logical_start,logical_end,predecessor,predecessor_end,blob_digest,payload) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(node_id) DO NOTHING",
         params![node.id,node.lineage(),signed(node.start())?,signed(node.end())?,predecessor,bound,node.blob(),node.bytes]).map_err(db_error)?;
     if inserted == 0 && self::node(tx, &node.id)?.bytes != node.bytes {
         return Err(invalid("immutable node collision"));
@@ -393,6 +393,7 @@ pub(crate) fn append(
     put_node(tx, &new_node)?;
     Ok(next)
 }
+#[cfg(test)]
 pub(crate) fn fork(
     tx: &Transaction<'_>,
     head: &Head,
@@ -421,6 +422,32 @@ fn checkpoint_revision(tx: &Transaction<'_>, key: &str, revision: u64) -> Result
     }
     Ok(())
 }
+pub(crate) fn require_no_root(tx: &Transaction<'_>, key: &str) -> Result<(), Error> {
+    if tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_runtime_history_roots_v1 WHERE checkpoint_key=?1)",
+            [key],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(db_error)?
+    {
+        return Err(invalid("unexpected catalog root"));
+    }
+    Ok(())
+}
+pub(crate) fn remove_root(tx: &Transaction<'_>, key: &str, old: u64) -> Result<(), Error> {
+    require_foreign_keys(tx)?;
+    let changed = tx
+        .execute(
+            "DELETE FROM agent_runtime_history_roots_v1 WHERE checkpoint_key=?1 AND revision=?2",
+            params![key, signed(old)?],
+        )
+        .map_err(db_error)?;
+    if changed != 1 {
+        return Err(invalid("catalog root removal CAS lost"));
+    }
+    Ok(())
+}
 pub(crate) fn publish_root(
     tx: &Transaction<'_>,
     key: &str,
@@ -439,7 +466,7 @@ pub(crate) fn publish_root(
     head.verify_node(predecessor.as_ref())?;
     let id = head.prefix.as_ref().map(|p| p.node.as_str());
     let visible = signed(head.visible_end())?;
-    let changed=match expected {
+    let changed = match expected {
         None => tx.execute("INSERT INTO agent_runtime_history_roots_v1(checkpoint_key,revision,composition,lineage,head_node,visible_end) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(checkpoint_key) DO NOTHING",
             params![key,signed(revision)?,composition,head.lineage,id,visible]),
         Some(old) => tx.execute("UPDATE agent_runtime_history_roots_v1 SET revision=?1,composition=?2,lineage=?3,head_node=?4,visible_end=?5 WHERE checkpoint_key=?6 AND revision=?7",

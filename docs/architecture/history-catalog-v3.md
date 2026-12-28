@@ -202,3 +202,20 @@ depending on it. The existing placement/fencing triggers and
 external storage schema probes are a separate layer and remain
 required. C10 may later add exact deletion permits for unreachable
 rows; the absence of a current root alone is not a permit.
+
+## Convergence checkpoint (2026-12-28)
+
+The release boundary is a single canonical v3 sealed write path, existing
+logical v1 SDK and verified v1/v2 physical recovery/migration, atomic native
+root references, and indexed private range materialization. Ordinary complete
+turns can seal immutable chunks; oversized individual messages remain intact.
+No dual native seal/write path, no automatic deletion, no model-context hard cap.
+
+Current public full snapshots and the live Agent state still materialize full
+logical messages; the constant-size metadata commit is not an end-to-end lazy
+Agent or a reduced model request. Existing authorized branch seed behavior stays
+intact; sharing a clipped catalog lineage between production branches and a
+new lazy LiveState are deferred until actual profiling justifies them. The
+private lineage/fork fault fixtures verify the storage contract without
+claiming production branch sharing. Freeze feature expansion and close the
+SQLite, network, host, migration, recovery, lint and three-platform gates first.

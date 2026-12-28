@@ -169,7 +169,7 @@ async fn projected_view_accepts_segmented_child_and_pending_operation() {
     assert_eq!(target.call, call);
     assert_eq!(target.checkpoint_revision, 2);
     store.transaction(move |tx| {
-        tx.execute("UPDATE agent_runtime_checkpoints SET payload=json_remove(payload,'$.history_head') WHERE key=?", [key]).map_err(db_error)?;
+        tx.execute("UPDATE agent_runtime_checkpoints SET payload=json_remove(payload,'$.history_catalog_head') WHERE key=?", [key]).map_err(db_error)?;
         Ok(())
     }).await.unwrap();
     assert!(

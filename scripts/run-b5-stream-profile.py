@@ -163,7 +163,10 @@ def main():
             if a.checkpoint_profile:
                 db=host.state_dir/"runtime.sqlite"
                 with sqlite3.connect(db.as_uri()+"?mode=ro",uri=True) as conn:
-                    groups=conn.execute("""SELECT CASE WHEN key LIKE 'history-segment-v1:%' THEN 'segment' WHEN key LIKE 'context-source-v1:%' THEN 'archive' WHEN json_extract(payload,'$.version')=2 THEN 'segmented_root' ELSE 'legacy_root' END AS shape,count(*),sum(length(CAST(payload AS BLOB))),max(length(CAST(payload AS BLOB))) FROM agent_runtime_checkpoints GROUP BY shape""").fetchall()
+                    groups=conn.execute("""SELECT CASE WHEN key LIKE 'history-segment-v1:%' THEN 'segment' WHEN key LIKE 'context-source-v1:%' THEN 'archive' WHEN json_extract(payload,'$.version')=2 THEN 'segmented_root' WHEN json_extract(payload,'$.version')=3 THEN 'catalog_root' ELSE 'legacy_root' END AS shape,count(*),sum(length(CAST(payload AS BLOB))),max(length(CAST(payload AS BLOB))) FROM agent_runtime_checkpoints GROUP BY shape""").fetchall()
+                    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_runtime_history_blobs_v1'").fetchone():
+                        groups += conn.execute("SELECT 'catalog_blob',count(*),COALESCE(sum(byte_len),0),COALESCE(max(byte_len),0) FROM agent_runtime_history_blobs_v1").fetchall()
+                        groups += conn.execute("SELECT 'catalog_node',count(*),COALESCE(sum(length(CAST(payload AS BLOB))),0),COALESCE(max(length(CAST(payload AS BLOB))),0) FROM agent_runtime_history_nodes_v1").fetchall()
                 row["checkpoint_io"]={kind:{"rows":n,"bytes":total,"max_row_bytes":maximum} for kind,n,total,maximum in groups}
             print(json.dumps(row),flush=True)
             assert not errors,errors

@@ -39,18 +39,16 @@ pub struct NativeHistorySeal {
     composition: String,
     revision: u64,
     epoch: crate::state::CheckpointEpoch,
-    head: Head,
+    head: super::history_catalog::Head,
+    end: usize,
     proofs: BTreeSet<ProofKey>,
-    chain: Vec<Head>,
 }
 impl NativeHistorySeal {
     pub(crate) fn end(&self) -> usize {
-        self.head.end
+        self.end
     }
-    pub(crate) fn segment_keys(&self) -> impl Iterator<Item = String> + '_ {
-        self.chain
-            .iter()
-            .map(|head| head.key(&self.owner, &self.composition))
+    pub(crate) fn catalog_head(&self) -> &super::history_catalog::Head {
+        &self.head
     }
     pub(crate) fn validate_binding(
         &self,
@@ -63,7 +61,7 @@ impl NativeHistorySeal {
             || Some(self.revision) != revision
             || self.composition != composition
             || &self.epoch != epoch
-            || self.chain.last() != Some(&self.head)
+            || u64::try_from(self.end).ok() != Some(self.head.visible_end())
         {
             return Err(invalid("native history seal authority changed"));
         }
@@ -73,7 +71,7 @@ impl NativeHistorySeal {
         if revision != self.revision
             || root.checkpoint.revision != revision
             || root.checkpoint.composition != self.composition
-            || root.history_head.as_ref() != Some(&self.head)
+            || root.history_catalog_head.as_ref() != Some(&self.head)
         {
             return Err(invalid("native history seal head changed"));
         }
@@ -89,7 +87,7 @@ pub(crate) enum WriteMode {
     Full(Box<Checkpoint>),
     Delta {
         seal: NativeHistorySeal,
-        plan: Box<Plan>,
+        plan: Box<CatalogPlan>,
     },
 }
 impl NativeHistoryWrite {
@@ -116,15 +114,19 @@ impl NativeHistoryWrite {
             return Err(invalid("native history tail does not match live append"));
         }
         validate_projections(live, &seal.proofs)?;
-        let should_seal = should_seal(&tail.state, &tail.state.messages)?;
-        let plan = plan_tail(
-            &seal.owner,
-            tail,
-            Some(seal.head.clone()),
-            seal.proofs.clone(),
-            seal.chain.clone(),
-            should_seal,
-        )?;
+        let start = seal.end();
+        let seal_count = if should_seal(&tail.state, &tail.state.messages)? {
+            tail.state.messages.len()
+        } else {
+            0
+        };
+        let proofs = verified_active_proofs(
+            live,
+            start
+                .checked_add(seal_count)
+                .ok_or_else(|| invalid("catalog end overflow"))?,
+        );
+        let plan = catalog_plan_tail(tail, Some(seal.head.clone()), seal_count, proofs)?;
         Ok(Self(WriteMode::Delta {
             seal,
             plan: Box::new(plan),
@@ -293,16 +295,14 @@ fn validate_projections(state: &RunState, proofs: &BTreeSet<ProofKey>) -> Result
 /// contiguous segment chain in the calling storage transaction.
 pub(crate) struct VerifiedPrefix {
     head: Head,
-    messages: Vec<Message>,
+    pub(crate) messages: Vec<Message>,
     proofs: BTreeSet<ProofKey>,
-    chain: Vec<Head>,
 }
 pub(crate) struct Chain {
     head: Head,
     next: Option<Head>,
     chunks: Vec<Vec<Message>>,
     proofs: BTreeSet<ProofKey>,
-    chain: Vec<Head>,
 }
 impl Chain {
     pub(crate) fn new(head: Head) -> Self {
@@ -311,7 +311,6 @@ impl Chain {
             head,
             chunks: Vec::new(),
             proofs: BTreeSet::new(),
-            chain: Vec::new(),
         }
     }
     pub(crate) fn next(&self) -> Option<&Head> {
@@ -372,7 +371,6 @@ impl Chain {
             previous_end = proof.end;
         }
         self.chunks.push(messages);
-        self.chain.push(head);
         self.next = meta.previous;
         Ok(())
     }
@@ -384,89 +382,237 @@ impl Chain {
             head: self.head,
             messages: self.chunks.into_iter().rev().flatten().collect(),
             proofs: self.proofs,
-            chain: self.chain.into_iter().rev().collect(),
         })
     }
 }
+#[cfg(test)]
 pub(crate) struct Plan {
     pub(crate) root: Root,
     pub(crate) segment: Option<(String, Checkpoint, String)>,
-    proofs: BTreeSet<ProofKey>,
-    chain: Vec<Head>,
 }
-impl Plan {
+/// Explicit historical fixture writer only; production never creates v2.
+#[cfg(test)]
+pub(crate) fn plan(
+    owner: &str,
+    cp: Checkpoint,
+    _previous: Option<(Head, VerifiedPrefix)>,
+) -> Result<Plan, Error> {
+    if cp.version != 1 || !cp.state.context_progress.stored_context_sources.is_empty() {
+        return Err(invalid("logical write contains storage-only data"));
+    }
+    let seal = should_seal(&cp.state, &cp.state.messages)?;
+    if seal {
+        validate_projections(&cp.state, &BTreeSet::new())?;
+    }
+    plan_tail(owner, cp, seal)
+}
+/// A new write plans exactly one canonical v3 history root; legacy v2 is
+/// only read for verified migration. The backend appends and replaces the head
+/// inside its fenced checkpoint transaction before publishing a receipt.
+pub(crate) struct CatalogPlan {
+    pub(crate) root: Root,
+    pub(crate) chunks: Vec<Vec<Message>>,
+    proofs: BTreeSet<ProofKey>,
+    sealed_end: u64,
+}
+impl CatalogPlan {
+    pub(crate) fn chunk_proofs(
+        &self,
+        start: u64,
+        len: usize,
+    ) -> Result<Vec<StoredContextSource>, Error> {
+        let start = usize::try_from(start).map_err(|_| invalid("catalog start out of bounds"))?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| invalid("catalog end overflow"))?;
+        Ok(self
+            .proofs
+            .iter()
+            .filter(|(a, b, _)| *a >= start && *b <= end)
+            .map(|(a, b, digest)| StoredContextSource {
+                start: *a,
+                end: *b,
+                source_digest: digest.clone(),
+            })
+            .collect())
+    }
+    pub(crate) fn finish(&mut self, head: super::history_catalog::Head) -> Result<(), Error> {
+        head.validate()?;
+        if head.visible_end() == 0
+            || head.visible_end() != self.sealed_end
+            || self
+                .root
+                .history_catalog_head
+                .as_ref()
+                .is_none_or(|initial| initial.lineage != head.lineage)
+        {
+            return Err(invalid("catalog root differs from planned sealed range"));
+        }
+        self.root.history_catalog_head = Some(head);
+        Ok(())
+    }
     pub(crate) fn seal(
         &self,
         owner: &str,
         epoch: crate::state::CheckpointEpoch,
     ) -> Option<NativeHistorySeal> {
-        let head = self.root.history_head.clone()?;
+        let head = self.root.history_catalog_head.clone()?;
+        let end = usize::try_from(head.visible_end()).ok()?;
         Some(NativeHistorySeal {
             owner: owner.into(),
             composition: self.root.checkpoint.composition.clone(),
             revision: self.root.checkpoint.revision,
             epoch,
             head,
+            end,
             proofs: self.proofs.clone(),
-            chain: self.chain.clone(),
         })
     }
 }
-/// Keep existing verified prefix only if the caller's exact logical history
-/// matches. Public arbitrary Checkpointer writes are never assumed append-only.
-/// Only closed terminal turns may extend the sealed chain.
-pub(crate) fn plan(
+fn verified_active_proofs(state: &RunState, end: usize) -> BTreeSet<ProofKey> {
+    state
+        .context_progress
+        .active_projections
+        .iter()
+        .filter(|p| p.end <= end)
+        .map(|p| (p.start, p.end, p.source_digest.clone()))
+        .collect()
+}
+pub(crate) fn plan_catalog(
     owner: &str,
     mut cp: Checkpoint,
-    previous: Option<(Head, VerifiedPrefix)>,
-) -> Result<Plan, Error> {
+    previous: Option<(Option<super::history_catalog::Head>, Vec<Message>)>,
+) -> Result<CatalogPlan, Error> {
     if cp.version != 1 || !cp.state.context_progress.stored_context_sources.is_empty() {
         return Err(invalid("logical write contains storage-only data"));
     }
-    let verified = previous.and_then(|(head, prefix)| {
-        (prefix.head == head
-            && prefix.messages.len() == head.end
-            && cp.state.messages.get(..head.end) == Some(prefix.messages.as_slice()))
-        .then_some((head, prefix.proofs, prefix.chain))
-    });
-    let (prior, proofs, chain) = match verified {
-        Some((head, proofs, chain)) => (Some(head), proofs, chain),
-        None => (None, BTreeSet::new(), Vec::new()),
-    };
-    let start = prior.as_ref().map_or(0, |h| h.end);
+    let mut prior = None;
+    let mut preserved = 0;
+    if let Some((head, messages)) = previous
+        && cp.state.messages.get(..messages.len()) == Some(messages.as_slice())
+    {
+        preserved = messages.len();
+        prior = head;
+    }
     let tail = cp
         .state
         .messages
-        .get(start..)
+        .get(preserved..)
         .ok_or_else(|| invalid("history prefix out of bounds"))?;
-    let seal = should_seal(&cp.state, tail)?;
-    if prior.is_some() || seal {
-        validate_projections(&cp.state, &proofs)?;
+    let seal_end = if should_seal(&cp.state, tail)? {
+        cp.state.messages.len()
+    } else {
+        preserved
+    };
+    if seal_end == 0 {
+        return catalog_plan_tail(cp, None, 0, BTreeSet::new());
+    }
+    validate_projections(&cp.state, &BTreeSet::new())?;
+    let proofs = verified_active_proofs(&cp.state, seal_end);
+    let head = match prior {
+        Some(head) => head,
+        None => super::history_catalog::Head::empty(super::history_catalog::lineage_id(
+            owner,
+            cp.revision,
+            "checkpoint",
+        ))?,
+    };
+    let start =
+        usize::try_from(head.visible_end()).map_err(|_| invalid("catalog prefix out of bounds"))?;
+    if start > seal_end {
+        return Err(invalid("catalog prefix exceeds verified history"));
     }
     if start != 0 {
         cp.state.messages = cp.state.messages.split_off(start);
     }
-    plan_tail(owner, cp, prior, proofs, chain, seal)
+    catalog_plan_tail(cp, Some(head), seal_end - start, proofs)
+}
+
+fn catalog_plan_tail(
+    mut cp: Checkpoint,
+    head: Option<super::history_catalog::Head>,
+    seal_count: usize,
+    proofs: BTreeSet<ProofKey>,
+) -> Result<CatalogPlan, Error> {
+    if head.is_none() && seal_count != 0 {
+        return Err(invalid("catalog append without lineage"));
+    }
+    let sealed_end = head
+        .as_ref()
+        .map_or(0, |h| h.visible_end())
+        .checked_add(
+            u64::try_from(seal_count).map_err(|_| invalid("catalog seal count out of bounds"))?,
+        )
+        .ok_or_else(|| invalid("catalog seal end overflow"))?;
+    let mut chunks = Vec::new();
+    if seal_count != 0 {
+        if seal_count > cp.state.messages.len() {
+            return Err(invalid("catalog seal range exceeds tail"));
+        }
+        let tail = cp.state.messages.split_off(seal_count);
+        let prefix = std::mem::replace(&mut cp.state.messages, tail);
+        // Storage partition target, not a model or message size limit. An
+        // oversized atomic message stays whole and byte exact.
+        const CHUNK_TARGET: usize = 256 * 1024;
+        let mut chunk = Vec::new();
+        let mut size = 0usize;
+        for message in prefix {
+            let bytes = serialized_len(&message)?;
+            if !chunk.is_empty() && size.saturating_add(bytes) > CHUNK_TARGET {
+                chunks.push(std::mem::take(&mut chunk));
+                size = 0;
+            }
+            size = size.saturating_add(bytes);
+            chunk.push(message);
+        }
+        if !chunk.is_empty() {
+            chunks.push(chunk);
+        }
+    }
+    if head.is_some() {
+        cp.version = 3;
+    }
+    Ok(CatalogPlan {
+        root: Root {
+            checkpoint: cp,
+            history_head: None,
+            history_catalog_head: head,
+        },
+        chunks,
+        proofs,
+        sealed_end,
+    })
+}
+fn serialized_len(value: &(impl Serialize + ?Sized)) -> Result<usize, Error> {
+    #[derive(Default)]
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_add(bytes.len())
+                .ok_or_else(|| std::io::Error::other("history byte count overflow"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count::default();
+    serde_json::to_writer(&mut count, value)
+        .map_err(|_| invalid("history serialization failed"))?;
+    Ok(count.0)
 }
 fn should_seal(state: &RunState, tail: &[Message]) -> Result<bool, Error> {
     Ok(!tail.is_empty()
         && state.complete
         && !state.has_pending_work()
-        && serde_json::to_vec(tail)
-            .map_err(|_| invalid("history serialization failed"))?
-            .len()
-            >= MIN_SEAL_BYTES)
+        && serialized_len(tail)? >= MIN_SEAL_BYTES)
 }
-fn plan_tail(
-    owner: &str,
-    mut cp: Checkpoint,
-    prior: Option<Head>,
-    mut proofs: BTreeSet<ProofKey>,
-    mut chain: Vec<Head>,
-    seal: bool,
-) -> Result<Plan, Error> {
-    let start = prior.as_ref().map_or(0, |h| h.end);
-    if prior.is_none() && !seal {
+#[cfg(test)]
+fn plan_tail(owner: &str, mut cp: Checkpoint, seal: bool) -> Result<Plan, Error> {
+    let start = 0usize;
+    if !seal {
         return Ok(Plan {
             root: Root {
                 checkpoint: cp,
@@ -474,67 +620,57 @@ fn plan_tail(
                 history_catalog_head: None,
             },
             segment: None,
-            proofs,
-            chain,
         });
     }
-    let mut segment = None;
-    let head = if seal {
-        let sealed = std::mem::take(&mut cp.state.messages);
-        let end = start
-            .checked_add(sealed.len())
-            .ok_or_else(|| invalid("history length overflow"))?;
-        let mut certified: Vec<_> = cp
-            .state
-            .context_progress
-            .active_projections
-            .iter()
-            .filter(|p| p.start >= start && p.end <= end)
-            .map(|p| StoredContextSource {
-                start: p.start,
-                end: p.end,
-                source_digest: p.source_digest.clone(),
-            })
-            .collect();
-        certified.sort_by_key(|p| p.start);
-        if certified.windows(2).any(|w| {
-            w.first()
-                .zip(w.get(1))
-                .is_some_and(|(a, b)| a.end > b.start)
-        }) {
-            return Err(invalid("overlapping projection certification"));
-        }
-        proofs.extend(certified.iter().map(source_key));
-        let meta = Meta {
-            kind: "history-segment-v1".into(),
-            owner: owner_digest(owner),
-            start,
-            previous: prior,
-            proofs: certified,
-        };
-        let record = Checkpoint {
-            version: 1,
-            revision: 1,
-            composition: cp.composition.clone(),
-            state: RunState {
-                messages: sealed,
-                data: serde_json::to_value(meta)
-                    .map_err(|_| invalid("segment metadata serialization failed"))?,
-                ..Default::default()
-            },
-        };
-        let payload =
-            serde_json::to_string(&record).map_err(|_| invalid("segment serialization failed"))?;
-        let head = Head {
-            end,
-            digest: system::digest_bytes(payload.as_bytes()),
-        };
-        segment = Some((head.key(owner, &cp.composition), record, payload));
-        chain.push(head.clone());
-        head
-    } else {
-        prior.ok_or_else(|| invalid("missing reusable prefix"))?
+    let sealed = std::mem::take(&mut cp.state.messages);
+    let end = start
+        .checked_add(sealed.len())
+        .ok_or_else(|| invalid("history length overflow"))?;
+    let mut certified: Vec<_> = cp
+        .state
+        .context_progress
+        .active_projections
+        .iter()
+        .filter(|p| p.start >= start && p.end <= end)
+        .map(|p| StoredContextSource {
+            start: p.start,
+            end: p.end,
+            source_digest: p.source_digest.clone(),
+        })
+        .collect();
+    certified.sort_by_key(|p| p.start);
+    if certified.windows(2).any(|w| {
+        w.first()
+            .zip(w.get(1))
+            .is_some_and(|(a, b)| a.end > b.start)
+    }) {
+        return Err(invalid("overlapping projection certification"));
+    }
+    let meta = Meta {
+        kind: "history-segment-v1".into(),
+        owner: owner_digest(owner),
+        start,
+        previous: None,
+        proofs: certified,
     };
+    let record = Checkpoint {
+        version: 1,
+        revision: 1,
+        composition: cp.composition.clone(),
+        state: RunState {
+            messages: sealed,
+            data: serde_json::to_value(meta)
+                .map_err(|_| invalid("segment metadata serialization failed"))?,
+            ..Default::default()
+        },
+    };
+    let payload =
+        serde_json::to_string(&record).map_err(|_| invalid("segment serialization failed"))?;
+    let head = Head {
+        end,
+        digest: system::digest_bytes(payload.as_bytes()),
+    };
+    let segment = Some((head.key(owner, &cp.composition), record, payload));
     cp.version = 2;
     Ok(Plan {
         root: Root {
@@ -543,8 +679,6 @@ fn plan_tail(
             history_catalog_head: None,
         },
         segment,
-        proofs,
-        chain,
     })
 }
 
@@ -652,7 +786,7 @@ mod tests {
     }
     #[cfg(feature = "sqlite")]
     #[tokio::test]
-    async fn sqlite_segments_reuse_prefix_cas_reopen_and_fail_closed() {
+    async fn sqlite_catalog_reuses_prefix_cas_reopens_and_fails_closed() {
         use crate::durable::SqliteStore;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.sqlite");
@@ -668,10 +802,16 @@ mod tests {
             )
             .unwrap();
         let root = Root::parse(&payload).unwrap();
-        assert_eq!(root.checkpoint.version, 2);
+        assert_eq!(root.checkpoint.version, 3);
         assert!(root.checkpoint.state.messages.is_empty());
         assert!(payload.len() < 4096);
-        let count:u64=db.query_row("SELECT count(*) FROM agent_runtime_checkpoints WHERE key LIKE 'history-segment-v1:%'",[],|r|r.get(0)).unwrap();
+        let count: u64 = db
+            .query_row(
+                "SELECT count(*) FROM agent_runtime_history_nodes_v1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert_eq!(count, 2);
         drop(store);
         let store = SqliteStore::open(&path).unwrap();
@@ -715,30 +855,34 @@ mod tests {
             rusqlite::params![payload, key],
         )
         .unwrap();
-        // Exact bytes, including metadata, are the physical record identity.
-        let sk = root
-            .history_head
-            .as_ref()
-            .unwrap()
-            .key(key, &cp.composition);
-        let saved: String = db
-            .query_row(
-                "SELECT payload FROM agent_runtime_checkpoints WHERE key=?1",
-                [&sk],
-                |r| r.get(0),
+        // An administrator bypassing immutability must still face exact
+        // byte verification when the selected chunk is read.
+        let head = root.history_catalog_head.as_ref().unwrap();
+        let node_id = &head.prefix.as_ref().unwrap().node;
+        let (digest,saved):(String,String) = db.query_row(
+            "SELECT b.digest,b.payload FROM agent_runtime_history_nodes_v1 n JOIN agent_runtime_history_blobs_v1 b ON b.digest=n.blob_digest WHERE n.node_id=?1",
+            [node_id],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert!(
+            db.execute(
+                "UPDATE agent_runtime_history_blobs_v1 SET payload=payload WHERE digest=?1",
+                [&digest]
             )
+            .is_err()
+        );
+        db.execute_batch("DROP TRIGGER agent_runtime_history_blob_immutable_v1")
             .unwrap();
         db.execute(
-            "UPDATE agent_runtime_checkpoints SET payload=?1 WHERE key=?2",
-            rusqlite::params![format!("{saved} "), sk],
+            "UPDATE agent_runtime_history_blobs_v1 SET payload=?1 WHERE digest=?2",
+            rusqlite::params![format!("{saved} "), digest],
         )
         .unwrap();
         assert!(store.load(key).await.is_err());
         db.execute(
-            "UPDATE agent_runtime_checkpoints SET payload=?1 WHERE key=?2",
-            rusqlite::params![saved, sk],
+            "UPDATE agent_runtime_history_blobs_v1 SET payload=?1 WHERE digest=?2",
+            rusqlite::params![saved, digest],
         )
         .unwrap();
+        db.execute_batch("CREATE TRIGGER agent_runtime_history_blob_immutable_v1\nBEFORE UPDATE ON agent_runtime_history_blobs_v1\nBEGIN SELECT RAISE(ABORT,'immutable history blob'); END;").unwrap();
         // A general public replacement is not treated as append-only; rebuild
         // or fall back to a full checkpoint, retaining the modified history.
         let mut replaced = cp.clone();
@@ -752,18 +896,76 @@ mod tests {
             system::content_digest(&store.load(key).await.unwrap().unwrap()).unwrap(),
             system::content_digest(&replaced).unwrap()
         );
-        // Restore original sealed root for corruption fixture only.
+        let refs: u64 = db
+            .query_row(
+                "SELECT count(*) FROM agent_runtime_history_roots_v1 WHERE checkpoint_key=?1",
+                [key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            refs, 0,
+            "arbitrary replacement removed old relational authority atomically"
+        );
+        // The old chunks remain immutable evidence, not an active root.
+    }
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn sqlite_v2_fixture_migrates_verified_history_to_v3_without_changing_legacy_bytes() {
+        use crate::durable::SqliteStore;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite");
+        let key = "legacy-v2";
+        let store = SqliteStore::open(&path).unwrap();
+        let cp = first();
+        let fixture = plan(key, cp.clone(), None).unwrap();
+        let payload = serde_json::to_string(&fixture.root).unwrap();
+        let (segment_key, _, segment_payload) = fixture.segment.unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
         db.execute(
-            "UPDATE agent_runtime_checkpoints SET revision=3,payload=?1 WHERE key=?2",
-            rusqlite::params![payload, key],
+            "INSERT INTO agent_runtime_checkpoints(key,revision,payload) VALUES(?1,1,?2)",
+            rusqlite::params![key, payload],
         )
         .unwrap();
         db.execute(
-            "DELETE FROM agent_runtime_checkpoints WHERE key=?1",
-            [root.history_head.unwrap().key(key, &cp.composition)],
+            "INSERT INTO agent_runtime_checkpoints(key,revision,payload) VALUES(?1,1,?2)",
+            rusqlite::params![segment_key, segment_payload],
         )
         .unwrap();
-        assert!(store.load(key).await.is_err());
+        assert_eq!(
+            system::content_digest(&store.load(key).await.unwrap().unwrap()).unwrap(),
+            system::content_digest(&cp).unwrap()
+        );
+        let mut next = cp;
+        next.revision = 2;
+        next.composition = "new-release".into();
+        next.state.complete = false;
+        next.state.messages.push(Message::User {
+            content: "after migration".into(),
+        });
+        store.save(key, Some(1), next.clone()).await.unwrap();
+        let raw: String = db
+            .query_row(
+                "SELECT payload FROM agent_runtime_checkpoints WHERE key=?1",
+                [key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(Root::parse(&raw).unwrap().checkpoint.version, 3);
+        let old: String = db
+            .query_row(
+                "SELECT payload FROM agent_runtime_checkpoints WHERE key=?1",
+                [segment_key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old, segment_payload);
+        drop(store);
+        let reopened = SqliteStore::open(&path).unwrap();
+        assert_eq!(
+            system::content_digest(&reopened.load(key).await.unwrap().unwrap()).unwrap(),
+            system::content_digest(&next).unwrap()
+        );
     }
     #[cfg(feature = "network-storage")]
     async fn network_roundtrip(url: &str) {

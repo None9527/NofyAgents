@@ -117,6 +117,24 @@ impl NetworkRuntimeCore {
                     "populated unbound media handoff authority cannot become managed",
                 ));
             }
+            if row.try_get::<i64, _>("version").map_err(db_error)? >= 5 {
+                for stmt in [
+                    "SELECT digest FROM nofy_runtime_history_blobs_v1 LIMIT 1",
+                    "SELECT node_id FROM nofy_runtime_history_nodes_v1 LIMIT 1",
+                    "SELECT checkpoint_hash FROM nofy_runtime_history_roots_v1 LIMIT 1",
+                ] {
+                    if sqlx::query(stmt)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(db_error)?
+                        .is_some()
+                    {
+                        return Err(invalid(
+                            "populated unbound history authority cannot become managed",
+                        ));
+                    }
+                }
+            }
             // A standalone authority that has accepted any domain state is
             // not silently upgraded into a managed Host deployment.
             for stmt in [

@@ -728,67 +728,90 @@ impl NetworkRuntimeCore {
         cp: Checkpoint,
         epoch: Option<crate::state::CheckpointEpoch>,
     ) -> Result<Option<crate::context_policy::history_segments::NativeHistorySeal>, Error> {
-        use crate::context_policy::{history_segments, storage};
+        use crate::context_policy::history_segments::{self, Root};
         if key.starts_with("history-segment-v1:") {
             return Err(invalid("immutable history segment address is reserved"));
         }
-        let prior = if expected.is_some() {
-            if let Some((revision, payload)) = self.load_checkpoint_payload(tx, key, true).await? {
-                if Some(
-                    u64::try_from(revision)
-                        .map_err(|_| invalid("checkpoint revision metadata mismatch"))?,
-                ) != expected
-                {
-                    return Err(invalid("concurrent thread update"));
-                }
-                let root = history_segments::Root::parse(&payload)?;
-                if root.checkpoint.composition == cp.composition {
-                    if let Some(head) = root.history_head {
-                        let prefix = self
-                            .load_history_prefix(tx, key, &cp.composition, head.clone(), true)
-                            .await?;
-                        Some((head, prefix))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
+        let mut old_catalog = None;
+        let previous = if let Some(expected) = expected {
+            let (rev, payload) = self
+                .load_checkpoint_payload(tx, key, true)
+                .await?
+                .ok_or_else(|| invalid("concurrent thread update"))?;
+            let root = Root::parse(&payload)?;
+            if u64::try_from(rev).ok() != Some(expected) || root.checkpoint.revision != expected {
+                return Err(invalid("concurrent history root update"));
+            }
+            if let Some(head) = root.history_catalog_head {
+                let mut read = self
+                    .verify_history_root_with_lock(
+                        tx,
+                        key,
+                        expected,
+                        &root.checkpoint.composition,
+                        &head,
+                        true,
+                    )
+                    .await?;
+                let messages = read.range(0, head.visible_end()).await?.0;
+                old_catalog = Some(expected);
+                Some((Some(head), messages))
+            } else if let Some(head) = root.history_head {
+                self.history_require_no_root(tx, key).await?;
+                let prefix = self
+                    .load_history_prefix(tx, key, &root.checkpoint.composition, head, true)
+                    .await?;
+                Some((None, prefix.messages))
             } else {
-                return Err(invalid("concurrent thread update"));
+                self.history_require_no_root(tx, key).await?;
+                None
             }
         } else {
+            self.history_require_no_root(tx, key).await?;
             None
         };
-        let plan = history_segments::plan(key, cp, prior)?;
-        if plan.root.history_head.is_some() {
-            let receipt = epoch.and_then(|epoch| plan.seal(key, epoch));
-            self.write_history_plan(tx, key, expected, plan).await?;
-            return Ok(receipt);
-        }
-        let (encoded, archives) = storage::pack(key, plan.root.checkpoint)?;
-        for (archive_key, archive) in archives {
-            self.insert_immutable_checkpoint(tx, &archive_key, archive, None)
-                .await?;
-        }
-        self.save_checkpoint_raw(tx, key, expected, encoded).await?;
-        Ok(None)
+        let plan = history_segments::plan_catalog(key, cp, previous)?;
+        self.save_catalog_plan(tx, key, expected, old_catalog, plan, epoch)
+            .await
     }
 
-    async fn write_history_plan(
+    async fn save_catalog_plan(
         &self,
         tx: &mut NativeTransaction<'_>,
         key: &str,
         expected: Option<u64>,
-        plan: crate::context_policy::history_segments::Plan,
-    ) -> Result<(), Error> {
-        if let Some((key, segment, payload)) = plan.segment {
-            self.insert_immutable_checkpoint(tx, &key, segment, Some(payload))
+        old_catalog: Option<u64>,
+        mut plan: crate::context_policy::history_segments::CatalogPlan,
+        epoch: Option<crate::state::CheckpointEpoch>,
+    ) -> Result<Option<crate::context_policy::history_segments::NativeHistorySeal>, Error> {
+        use crate::context_policy::storage;
+        if let Some(mut head) = plan.root.history_catalog_head.clone() {
+            for chunk in std::mem::take(&mut plan.chunks) {
+                let proofs = plan.chunk_proofs(head.visible_end(), chunk.len())?;
+                head = self.history_append(tx, &head, &chunk, proofs).await?;
+            }
+            plan.finish(head.clone())?;
+            let receipt = epoch.and_then(|epoch| plan.seal(key, epoch));
+            let payload = encode(&plan.root)?;
+            let revision = plan.root.checkpoint.revision;
+            let composition = plan.root.checkpoint.composition.clone();
+            self.save_checkpoint_encoded(tx, key, expected, plan.root.checkpoint, payload)
                 .await?;
+            self.history_publish_root(tx, key, old_catalog, revision, &composition, &head)
+                .await?;
+            Ok(receipt)
+        } else {
+            let (encoded, archives) = storage::pack(key, plan.root.checkpoint)?;
+            for (archive_key, archive) in archives {
+                self.insert_immutable_checkpoint(tx, &archive_key, archive, None)
+                    .await?;
+            }
+            self.save_checkpoint_raw(tx, key, expected, encoded).await?;
+            if let Some(old) = old_catalog {
+                self.history_remove_root(tx, key, old).await?;
+            }
+            Ok(None)
         }
-        let payload = encode(&plan.root)?;
-        self.save_checkpoint_encoded(tx, key, expected, plan.root.checkpoint, payload)
-            .await
     }
 
     async fn save_checkpoint_delta(
@@ -798,58 +821,31 @@ impl NetworkRuntimeCore {
         expected: Option<u64>,
         epoch: crate::state::CheckpointEpoch,
         seal: crate::context_policy::history_segments::NativeHistorySeal,
-        plan: crate::context_policy::history_segments::Plan,
+        plan: crate::context_policy::history_segments::CatalogPlan,
     ) -> Result<Option<crate::context_policy::history_segments::NativeHistorySeal>, Error> {
         use crate::context_policy::history_segments::Root;
         if key.starts_with("history-segment-v1:") {
             return Err(invalid("immutable history segment address is reserved"));
         }
         seal.validate_binding(key, expected, &plan.root.checkpoint.composition, &epoch)?;
-        let (old, root) = self
+        let (old, payload) = self
             .load_checkpoint_payload(tx, key, true)
             .await?
             .ok_or_else(|| invalid("native history root missing"))?;
-        seal.validate_root(
-            &Root::parse(&root)?,
-            u64::try_from(old).map_err(|_| invalid("negative native history revision"))?,
-        )?;
-        // Positive membership under the same root lock and worker lease;
-        // never select old payload bytes. Bound query *batch size*, not the
-        // number of valid segments; avoids one network RTT per segment.
-        let keys: Vec<_> = seal.segment_keys().collect();
-        for batch in keys.chunks(256) {
-            let placeholders = (1..=batch.len())
-                .map(|i| match self.dialect {
-                    NetworkDialect::Postgres => format!("${i}"),
-                    NetworkDialect::MySql => "?".into(),
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                "SELECT original_key,revision FROM nofy_runtime_checkpoints_v1 WHERE key_hash IN ({placeholders}) FOR UPDATE"
-            );
-            // Only dialect-selected numeric placeholders are generated; every key is bound.
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
-            for key in batch {
-                query = query.bind(digest_key(key));
-            }
-            let rows = query.fetch_all(&mut **tx).await.map_err(db_error)?;
-            let mut expected: std::collections::BTreeSet<_> =
-                batch.iter().map(String::as_str).collect();
-            for row in rows {
-                let original: String = row.try_get("original_key").map_err(db_error)?;
-                let revision: i64 = row.try_get("revision").map_err(db_error)?;
-                if revision != 1 || !expected.remove(original.as_str()) {
-                    return Err(invalid("native history segment identity changed"));
-                }
-            }
-            if !expected.is_empty() {
-                return Err(invalid("native history segment missing"));
-            }
-        }
-        let receipt = plan.seal(key, epoch);
-        self.write_history_plan(tx, key, expected, plan).await?;
-        Ok(receipt)
+        let old = u64::try_from(old).map_err(|_| invalid("negative native history revision"))?;
+        let root = Root::parse(&payload)?;
+        seal.validate_root(&root, old)?;
+        self.verify_history_root_with_lock(
+            tx,
+            key,
+            old,
+            &root.checkpoint.composition,
+            seal.catalog_head(),
+            true,
+        )
+        .await?;
+        self.save_catalog_plan(tx, key, expected, Some(old), plan, Some(epoch))
+            .await
     }
 
     async fn insert_immutable_checkpoint(

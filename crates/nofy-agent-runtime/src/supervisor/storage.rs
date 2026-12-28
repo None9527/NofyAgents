@@ -224,14 +224,13 @@ pub(super) fn begin_run_in_tx(
                         )?;
                     checkpoint.composition = record.composition.clone();
                     checkpoint.revision = revision.saturating_add(1);
-                    let updated = serde_json::to_string(&checkpoint).map_err(db_error)?;
-                    tx.execute(
-                        "UPDATE agent_runtime_checkpoints
-                                 SET revision = ?1, payload = ?2
-                                 WHERE key = ?3",
-                        params![checkpoint.revision, updated, lease.key],
-                    )
-                    .map_err(db_error)?;
+                    crate::durable::save_full_checkpoint(
+                        tx,
+                        &lease.key,
+                        Some(revision),
+                        checkpoint,
+                        None,
+                    )?;
                 } else {
                     return Err(Error::Checkpoint(
                         "thread composition changed; start a new thread".into(),

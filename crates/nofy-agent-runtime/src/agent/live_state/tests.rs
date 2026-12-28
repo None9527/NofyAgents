@@ -56,7 +56,18 @@ async fn exercise(handle: &RuntimeHandle, key: &str) {
     let mut state = LiveState::from(closed_state(100_000));
     save(&mut state, &store, key, None, false).await;
     assert_eq!(state.seal.as_ref().unwrap().end(), 2);
-    let segment = state.seal.as_ref().unwrap().segment_keys().next().unwrap();
+    let segment = format!(
+        "history-segment-v1:{}",
+        state
+            .seal
+            .as_ref()
+            .unwrap()
+            .catalog_head()
+            .prefix
+            .as_ref()
+            .unwrap()
+            .node
+    );
     // Public full writes cannot target an immutable physical record.
     assert!(
         store
@@ -87,7 +98,6 @@ async fn exercise(handle: &RuntimeHandle, key: &str) {
     *state.complete_mut() = true;
     save(&mut state, &store, key, Some(2), true).await;
     assert_eq!(state.seal.as_ref().unwrap().end(), 4);
-    assert_eq!(state.seal.as_ref().unwrap().segment_keys().count(), 2);
     assert_logical(&state, &store, key, 3).await;
     // Content equality cannot transfer authorization to another root or
     // composition, including through the erased authority used by Host.
@@ -183,7 +193,16 @@ async fn sqlite_native_tail_refuses_missing_segment_and_stale_revision() {
     let store = handle.fenced_state(&lease).unwrap();
     let mut state = LiveState::from(closed_state(100_000));
     save(&mut state, &store, key, None, false).await;
-    let segment = state.seal.as_ref().unwrap().segment_keys().next().unwrap();
+    let segment = state
+        .seal
+        .as_ref()
+        .unwrap()
+        .catalog_head()
+        .prefix
+        .as_ref()
+        .unwrap()
+        .node
+        .clone();
     let delayed = state
         .prepare_write(
             key,
@@ -208,8 +227,18 @@ async fn sqlite_native_tail_refuses_missing_segment_and_stale_revision() {
     // Fault-injection in an isolated database: positive membership is
     // checked in the native transaction, not inferred from cached bytes.
     let db = rusqlite::Connection::open(&path).unwrap();
+    db.pragma_update(None, "foreign_keys", true).unwrap();
+    assert!(
+        db.execute(
+            "DELETE FROM agent_runtime_history_nodes_v1 WHERE node_id=?1",
+            [&segment]
+        )
+        .is_err()
+    );
+    // Simulate corruption by a raw database administrator outside Runtime.
+    db.pragma_update(None, "foreign_keys", false).unwrap();
     db.execute(
-        "DELETE FROM agent_runtime_checkpoints WHERE key=?1",
+        "DELETE FROM agent_runtime_history_nodes_v1 WHERE node_id=?1",
         [&segment],
     )
     .unwrap();
@@ -227,7 +256,7 @@ async fn sqlite_native_tail_refuses_missing_segment_and_stale_revision() {
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 #[ignore = "explicit native incremental history scaling profile"]
-async fn sqlite_native_history_p1_profile() {
+async fn sqlite_native_history_catalog_profile() {
     let mib: usize = std::env::var("NOFY_HISTORY_P1_MIB")
         .unwrap()
         .parse()
@@ -284,10 +313,7 @@ async fn sqlite_native_history_p1_profile() {
         .await;
     }
     assert_eq!(state.seal.as_ref().unwrap().end(), 4 * segments as usize);
-    assert_eq!(
-        state.seal.as_ref().unwrap().segment_keys().count(),
-        segments as usize
-    );
+
     state.append(Message::User {
         content: "t".repeat(1024),
     });
@@ -309,12 +335,12 @@ async fn sqlite_native_history_p1_profile() {
     assert_logical(&state, &reopened, key, segments + 10).await;
     let db = rusqlite::Connection::open(&path).unwrap();
     let (size, count, archived): (u64,u64,u64) = db.query_row(
-        "SELECT (SELECT length(CAST(payload AS BLOB)) FROM agent_runtime_checkpoints WHERE key=?1), (SELECT count(*) FROM agent_runtime_checkpoints WHERE key LIKE 'history-segment-v1:%'), (SELECT sum(length(CAST(payload AS BLOB))) FROM agent_runtime_checkpoints WHERE key LIKE 'history-segment-v1:%')",
+        "SELECT (SELECT length(CAST(payload AS BLOB)) FROM agent_runtime_checkpoints WHERE key=?1), (SELECT count(*) FROM agent_runtime_history_nodes_v1), (SELECT sum(byte_len) FROM agent_runtime_history_blobs_v1)",
         [key], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
-    assert_eq!(count, segments);
+    assert!(count >= segments);
     samples.sort_unstable();
     println!(
-        "history_p1 {}",
+        "history_catalog {}",
         serde_json::json!({"mib":mib,"segments":count,"root_bytes":size,"archived_bytes":archived,
         "p50_us":samples[4],"p95_us":samples[8],"samples_us":samples,"fixed_tail_bytes":1024,
         "native_delta_commits":segments+9,"total_commits":segments+10,"full_reopen_verified":true,"note":"hot commit includes live tail snapshot, metadata identity checks and native CAS; full evidence read outside timer"})

@@ -146,6 +146,7 @@ impl Head {
     }
     /// The caller must first authorize the original fork/root in the existing
     /// branch transaction. This checks interval shape, not user permissions.
+    #[cfg(test)]
     pub(crate) fn fork(
         &self,
         source: Option<&Node>,
