@@ -242,3 +242,173 @@ work, fixed small context or tool-round ceilings, or arbitrary
 permission relaxations. No GC production action just because a
 red-team review notes disk growth. Need-driven simplification and
 independent verification are the release criterion.
+
+### C9 P0 first native storage baseline (2026-12-28)
+
+The reproducible diagnostic is the ignored Rust integration fixture
+history_p0 and the run-history-p0.py wrapper. Use independent processes
+per 1/10/100 MiB, ten closed immutable segments, identical 1 KiB active
+tail, nine alternating public CAS save/full-load observations. Clone
+time, transaction time, full logical load, post-load exact transcript
+comparison, and reopen of the store handle are separated. Every load
+matches the full logical transcript; deliberate missing-segment mutation
+in the isolated test DB must refuse. Measure on tmpfs then ext4; GNU
+time RSS applies to the whole test process (including setup and
+verification, not nofyd); WAL file length is not physical disk writes.
+
+First WSL x86_64 debug build, SQLite on tmpfs:
+
+| Archive | Hot save p50 / p95 | Full load p50 / p95 | Clone p50 | Test process peak RSS | Stored root |
+|---:|---:|---:|---:|---:|---:|
+| 1 MiB | 33.027 / 34.161 ms | 32.426 / 35.431 ms | 0.357 ms | 17,432 KiB | 1,506 B |
+| 10 MiB | 300.141 / 302.655 ms | 297.133 / 301.207 ms | 3.893 ms | 50,468 KiB | 1,506 B |
+| 100 MiB | 2,984.738 / 2,994.353 ms | 2,942.570 / 2,953.652 ms | 32.427 ms | 371,564 KiB | 1,506 B |
+
+All three have exactly ten immutable segments. Their stored payload
+bytes were 1,057,223 / 10,494,413 / 104,866,253; the metadata update
+does not rewrite those segments. All samples and cold-handle checks
+preserved the exact logical messages; deliberate deletion was detected.
+Whole-process user CPU time 0.88 / 8.07 / 79.37 s, no filesystem-block
+I/O reported on tmpfs; the nearly linear save/load delay here is not
+physical disk latency, even before the ext4 comparison. Public
+full-checkpoint save necessarily validates arbitrary replacement;
+the profile quantifies the work which a *native append-only* path
+must avoid, not permission to weaken the public contract.
+
+Do not simply cache checked prefixes keyed by digest inside public
+Checkpointer.save: an arbitrary caller still owns and can mutate
+RunState.messages, and such a cache either scans/comparisons old bytes,
+retains duplicate history in memory, or weakens missing/tampered
+segment behavior. The native fast path requires an explicit append
+boundary not a heuristic "old length matches" classifier.
+
+### P1 design gate before implementation
+
+Separate these operations rather than make every public full
+Checkpoint a fast-path candidate:
+
+- Verified full restore exports the current public logical version 1
+  shape. A native running instance may additionally receive a private
+  immutable head/authority witness bound to owner, lease generation,
+  checkpoint revision, composition, range and exact current manifest.
+  It is never deserializable caller-supplied authority.
+- Native append/metadata commit accepts *only* an unchanged fenced
+  sealed head reference, a mutable new tail or metadata delta, and
+  current expected revision. The native core, not a plugin claiming
+  append-only, owns the immutable prefix. Any operation capable of
+  rewriting historic state goes through the validated full path or
+  explicitly invalidates/rebuilds the witness. Public RunState still
+  has its full compatibility view; do not pretend its mutable Vec
+  is immutable. Identify which native commit paths are genuinely
+  append-only and which hooks/context updates require the full path,
+  register them with narrowly typed inputs rather than infer from size.
+- Storage transition writes new immutable content and advances the
+  fenced manifest/checkpoint root atomically under the existing
+  authority. A metadata-only save reads manifest identity and
+  relevant integrity references, not all historical payload bytes.
+  An index must enforce positive segment existence and immutable
+  predecessor relationships transactionally. If implementing an
+  explicit catalog, use the same SQLite/Postgres/MySQL authority and
+  stable foreign/manifest references; do not create a secondary
+  database or stale refcount. Missing/rewritten/misowned dependencies
+  cannot produce an accepted witness. Original content is verified
+  on materialization; full import, export and cold validation preserve
+  all original checks. Any later GC needs these same durable
+  references and lease/branch pins.
+- A new release/provider routing transition must authorize historical
+  content separately from old execution composition. First prove
+  unchanged-composition hot saves, then introduce cross-composition
+  content reuse behind a versioned manifest and explicit migration.
+  Old receipts, approvals, pending model/tool effects and physical
+  dispatch authority do not transfer merely because bytes match.
+
+Benchmarks P0 and P1 must compare identical archived evidence, same
+new tail and metadata operation and separately report any remaining
+full logical rehydration and serialization. Include native control,
+restart, arbitrary replacement rejection, child isolation and
+tampered/missing/sibling manifest cases; no false "O(1)" claim merely
+because the root allocation is small. Keep P1 implementation out of
+the C8 candidate until that earlier stage is fully merged.
+
+### P0 ext4 control and event/Host attribution
+
+Repeating the same 1/10/100 MiB checkpoint fixture on the WSL ext4
+workspace volume (explicit TMPDIR under the existing build target)
+gave hot save p50 33.882 / 304.374 / 2,990.144 ms and full load p50
+32.274 / 297.343 / 2,946.277 ms. Root remained 1,506 bytes; all
+missing-segment controls passed. Whole isolated process peaks
+17,480 / 49,656 / 392,348 KiB respectively. WSL GNU time again did not
+report filesystem-block I/O, so this is a filesystem-location and
+matched compute comparison, not an exact block-write measurement.
+The close tmpfs/ext4 times support eliminating repeated prefix
+processing before tuning storage parameters.
+
+Separately the existing native SSE loopback profile was extended with
+optional host/client process snapshots and provider/event-clock phase
+timings. The matched fixed request contains 112,820 identical-size
+bytes, 10 messages, four identical filler turns and one stress turn;
+only the mocked reasoning frame count changes. Each stress turn
+completed with one physical request, exact ordered deltas/text,
+confirmed usage and ledger, no residual processes. No paid calls.
+
+| Reasoning frames | Run wall | Admission | Event-clock delta span | Post-terminal collection | nofyd RSS before / peak after collection |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 562 ms | 239.5 ms | 49 ms | 4.1 ms | 481.2 / 481.7 MiB |
+| 700 | 735 ms | 241.6 ms | 217 ms | 47.5 ms | 482.5 / 487.2 MiB |
+| 7000 | 2116 ms | 238.1 ms | 1594 ms | 461.2 ms | 480.2 / 488.8 MiB |
+
+Provider send was 0.102 / 2.181 / 18.699 ms; model-start to first stored
+delta was 19/21/19 ms. Host process user+system CPU increments were
+610/900/3260 ms, which may exceed wall time due to concurrent threads.
+Client process peaks 34.4/35.3/45.2 MiB. This is a direct per-process
+measurement rather than interpreting the old whole-command RSS as
+Host alone. Most Host RSS was already present before stress (including
+previous filler turns); the extra 7,000 frames add roughly 8.6 MiB of
+peak Host memory in this fixture. It does not prove which allocation
+creates the ~480 MiB baseline. The added event-span and observer
+collection times scale with frame count; event-clock timestamps are
+not end-user subscriber arrival timestamps. Next isolate actual
+event serialization/queue/transaction work and Host initialization/
+resident allocations. Do not label the whole 1.55 s increment as disk
+writes: provider, adapter, runtime scheduling/queue and persisted
+events are still separate possible contributors.
+
+### P0 independent byte-work attribution and digest backend control
+
+A component replay (same ten SQLite immutable row payloads, independently
+timed fetch, raw SHA-256 and JSON decode, not an exclusive partition of
+one live transaction) reproduced the dominant debug-build cost:
+
+| Archive | Read rows | Raw SHA-256 | JSON decode |
+|---:|---:|---:|---:|
+| 1 MiB | 1.096 ms | 26.734 ms | 3.735 ms |
+| 10 MiB | 6.923 ms | 270.152 ms | 31.205 ms |
+| 100 MiB | 65.000 ms | 2713.534 ms | 287.014 ms |
+
+Existing workspace dependency sha2 0.10.9 is explicitly configured
+with force-soft; the native 12600KF WSL reports sha_ni. A separate
+minimal offline program, exact same sha2 version, matched 1/10/100 MiB
+bytes, five iterations each, compared force-soft and library default
+runtime dispatch. Every digest matched an independent Python hashlib
+SHA-256. No model, network or database involved.
+
+| 100 MiB standalone digest | Median |
+|---|---:|
+| Debug force-soft | 3822.346 ms |
+| Debug default runtime dispatch | 1507.605 ms |
+| Release force-soft | 255.094 ms |
+| Release default runtime dispatch | 50.805 ms |
+
+The standalone loop does not have the same timing as SQLite's ten
+payload replay and is not a release-mode end-to-end checkpoint result.
+The upstream x86 backend chooses CPU SHA instructions at runtime and
+retains software fallback (not a machine-specific compiler flag).
+On other architectures default fallback behavior must be respected;
+do not assume accelerator support merely from hardware branding.
+This supports evaluating removal of force-soft with exact digest/
+old checkpoint recovery and three-platform CI, **separately** from
+the history representation change. A faster hash still hashes the
+whole history and cannot meet the constant-unchanged-prefix work
+objective. Production-profile full checkpoints must be measured
+before making any release performance claim. The persistent digest
+algorithm and bytes must remain SHA-256, not a different hash.

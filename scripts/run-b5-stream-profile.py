@@ -5,6 +5,7 @@ import argparse
 import collections
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import threading
 import sqlite3
@@ -18,6 +19,41 @@ from live_eval.security import SecretScrubber
 ROOT=Path(__file__).resolve().parents[1]
 
 
+def process_snapshot(pid):
+    """Optional Linux/WSL process counters; unavailable is not zero."""
+    if pid is None:
+        return None
+    root=Path("/proc")/str(pid)
+    try:
+        stat=(root/"stat").read_text()
+        fields=stat[stat.rfind(")")+2:].split()
+        ticks=os.sysconf("SC_CLK_TCK")
+        result={"cpu_user_ms":int(fields[11])*1000/ticks,
+                "cpu_system_ms":int(fields[12])*1000/ticks,
+                "process_start_ticks":int(fields[19])}
+        for line in (root/"status").read_text().splitlines():
+            key,_,value=line.partition(":")
+            if key in ("VmRSS","VmHWM"):
+                result[key]=int(value.split()[0])*1024
+        try:
+            for line in (root/"io").read_text().splitlines():
+                key,_,value=line.partition(":")
+                if key in ("rchar","wchar","syscr","syscw","read_bytes","write_bytes"):
+                    result[key]=int(value)
+        except OSError:
+            pass
+        return result
+    except (OSError,ValueError,IndexError,AttributeError):
+        return None
+
+
+def process_delta(before,after):
+    if not before or not after or before["process_start_ticks"]!=after["process_start_ticks"]:
+        return None
+    return {k:after[k]-before[k] for k in ("cpu_user_ms","cpu_system_ms","rchar","wchar","syscr","syscw","read_bytes","write_bytes")
+            if k in before and k in after}
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--nofyd-bin",type=Path,required=True)
@@ -27,6 +63,8 @@ def main():
     p.add_argument("--history-bytes",type=int,default=14000)
     p.add_argument("--timeout-ms",type=int,default=120000)
     p.add_argument("--checkpoint-profile",action="store_true",help="Report aggregate physical checkpoint rows and sizes, not content.")
+    p.add_argument("--process-profile",action="store_true",help="Optional process-resolved timings/RSS/IO snapshots on Linux/WSL.")
+    p.add_argument("--single-stress",action="store_true",help="Seed identical filler history then measure only one stress turn.")
     p.add_argument("--restart-after",type=int,default=None,help="Hard restart the isolated fixture after this completed turn.")
     a=p.parse_args()
     observations=[]
@@ -75,17 +113,25 @@ def main():
         doc=exact_response(c.release_check({"project_id":project}),"check")["bundle"]["document"]
         release,_=publish_doc(c,doc)
         session=None
-        prompts=["PROFILE_STRESS small"]
+        prompts=[] if a.single_stress else ["PROFILE_STRESS small"]
         prompts.extend(f"FILLER {i} "+("record:value;"*(a.history_bytes//13)) for i in range(a.history_turns))
         prompts.append("PROFILE_STRESS long")
         for i, prompt in enumerate(prompts):
             payload={"text":prompt,"session_id":session} if session else {"system":project,"release":release,"program":"main","text":prompt}
-            before=len(observations);start=time.monotonic()
+            before=len(observations)
+            host_pid=host.proc.pid if host.proc is not None else None
+            before_process={k:process_snapshot(pid) for k,pid in (("host",host_pid),("client",os.getpid()))} if a.process_profile else {}
+            start=time.monotonic()
             admission=exact_response(c.session_send(payload),"send")
+            admitted=time.monotonic()
             session=admission["session_id"];rid=admission["run_id"]
             result,timed_out=c.wait_run_settled(rid,timeout_sec=max(300,a.timeout_ms/1000*4),auto_approve=False)
-            elapsed=time.monotonic()-start
-            events=[e["event"] for e in c.collect_run_events(rid)]
+            settled=time.monotonic()
+            elapsed=settled-start
+            settled_process={k:process_snapshot(pid) for k,pid in (("host",host_pid),("client",os.getpid()))} if a.process_profile else {}
+            envelopes=c.collect_run_events(rid)
+            collected=time.monotonic()
+            events=[e["event"] for e in envelopes]
             usage=[e for e in events if e["type"]=="model_usage"]
             counts=collections.Counter(e["type"] for e in events)
             ledger=c.budget_ledger(rid)
@@ -93,6 +139,27 @@ def main():
             row={"turn":i,"stress":prompt.startswith("PROFILE_STRESS"),"status":result["status"],"timeout":timed_out,
                  "wall_s":round(elapsed,3),"physical":len(calls),"events":dict(counts),"usage":[[u["input_tokens"],u["output_tokens"]] for u in usage],
                  "provider":calls,"error":str(result.get("error"))[:300],"ledger_used": (ledger or {}).get("used")}
+            if a.process_profile:
+                collected_process={k:process_snapshot(pid) for k,pid in (("host",host_pid),("client",os.getpid()))}
+                row["timing_ms"]={"session_send":round((admitted-start)*1000,3),
+                    "wait_after_admission":round((settled-admitted)*1000,3),
+                    "collect_after_settle":round((collected-settled)*1000,3)}
+                timed_events=[(e["event"]["type"],e["timestamp_ms"]) for e in envelopes
+                              if isinstance(e.get("timestamp_ms"),int)]
+                starts=[ms for kind,ms in timed_events if kind=="model_started"]
+                deltas=[ms for kind,ms in timed_events if kind=="model_delta"]
+                completed=[ms for kind,ms in timed_events if kind=="model_completed"]
+                terminals=[ms for kind,ms in timed_events if kind=="terminated"]
+                row["event_clock_ms"]={
+                    "model_start_to_first_delta":deltas[0]-starts[0] if starts and deltas else None,
+                    "delta_span":deltas[-1]-deltas[0] if deltas else None,
+                    "last_delta_to_model_completed":completed[-1]-deltas[-1] if completed and deltas else None,
+                    "model_completed_to_terminal":terminals[-1]-completed[-1] if terminals and completed else None,
+                    "note":"event timestamps, not API subscriber arrival"}
+                row["process_profile"]={k:{"before":before_process[k],"settled":settled_process[k],
+                    "collected":collected_process[k],"run_delta":process_delta(before_process[k],settled_process[k]),
+                    "collector_delta":process_delta(settled_process[k],collected_process[k])}
+                    for k in before_process}
             if a.checkpoint_profile:
                 db=host.state_dir/"runtime.sqlite"
                 with sqlite3.connect(db.as_uri()+"?mode=ro",uri=True) as conn:
