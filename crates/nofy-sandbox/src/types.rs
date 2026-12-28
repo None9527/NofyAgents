@@ -11,6 +11,8 @@ use std::{
 
 pub const PROCESS_SANDBOX_FACTORY: &str = "resource.process_sandbox";
 pub const DIRECTORY_ENV_PREFIX: &str = "NOFY_DIRECTORY_";
+/// Guest mount root for declared directory grants; shared by binders and callers.
+pub const GUEST_DIRECTORIES_ROOT: &str = "/nofy/directories";
 pub const MAX_BOOTSTRAP_WIRE_BYTES: usize = 65536;
 
 #[derive(Debug, thiserror::Error)]

@@ -390,7 +390,7 @@ def main(argv=None):
     parser.add_argument("--state-dir", required=True, type=Path)
     parser.add_argument("--nofyd-bin", required=True, type=Path)
     parser.add_argument("--nofy-bin", required=True, type=Path)
-    parser.add_argument("--phase", choices=["pilot", "longitudinal", "diagnose-memory", "longitudinal-v2", "rsi-longitudinal", "rsi-compact", "rsi-projected", "rsi-structure", "rsi-snapshot", "snapshot-cold", "rsi-code", "regression", "context-regression", "context-regression-v2", "l7-organized-neutral", "l7-organized-wrong", "l7-fragmented-neutral", "l7-fragmented-wrong", "l7-fragmented-wrong-v2", "l7-fragmented-wrong-v3", "l7-fragmented-wrong-v4", "l7-fragmented-wrong-v5", "l8-task-experience", "l9-cross-task-experience", "l10-evidence-context", "l11-capability-evolution", "l11-capability-evolution-v2", "l11-capability-evolution-v3", "autonomy", "autonomy-clarified", "autonomy-hard", "resource-advisory", "real-corpus", "real-longitudinal", "real-long-horizon", "real-continuity", "real-steer"], required=True)
+    parser.add_argument("--phase", choices=["pilot", "longitudinal", "diagnose-memory", "longitudinal-v2", "rsi-longitudinal", "rsi-compact", "rsi-projected", "rsi-structure", "rsi-snapshot", "snapshot-cold", "rsi-code", "regression", "context-regression", "context-regression-v2", "l7-organized-neutral", "l7-organized-wrong", "l7-fragmented-neutral", "l7-fragmented-wrong", "l7-fragmented-wrong-v2", "l7-fragmented-wrong-v3", "l7-fragmented-wrong-v4", "l7-fragmented-wrong-v5", "l8-task-experience", "l9-cross-task-experience", "l10-evidence-context", "l11-capability-evolution", "l11-capability-evolution-v2", "l11-capability-evolution-v3", "autonomy", "autonomy-clarified", "autonomy-hard", "resource-advisory", "real-corpus", "real-longitudinal", "real-long-horizon", "real-continuity", "real-steer", "project-convergence"], required=True)
     parser.add_argument("--request-limit",type=int,default=REQUEST_LIMIT,help="Explicit operator campaign ceiling")
     parser.add_argument("--recovery-author-state",type=Path,help="Private prior author Host state for the exact v3 continuation")
     parser.add_argument("--observe-context",action="store_true",help="Record only actual provider request context marker digest/length")
@@ -446,6 +446,11 @@ def main(argv=None):
             if not args.public_dir or args.observer_seconds<=0 or args.eval_max_output_tokens<=0:
                 raise ValueError("real-steer requires frozen public sources and positive observation policy")
             return run_real_steer(args,gateway,root=ROOT,key_env=LOCAL_KEY_ENV,phase_dir=phase_dir,write_once=write_once,finish_task_result=finish_task_result)
+        if args.phase == "project-convergence":
+            from live_eval.project_convergence_runner import run_project_convergence
+            if not args.public_dir or args.observer_seconds<=0 or args.eval_max_output_tokens<=0:
+                raise ValueError("project-convergence requires frozen public sources")
+            return run_project_convergence(args,gateway,root=ROOT,key_env=LOCAL_KEY_ENV,phase_dir=phase_dir,write_once=write_once,task_result=task_result)
         if args.phase == "real-corpus":
             if not all((args.reference_root,args.codec_profile,args.segmented_profile)):
                 raise ValueError("real-corpus requires explicit frozen source and measurement paths")

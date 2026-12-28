@@ -29,9 +29,9 @@ pub use isolation::landlock_abi;
 pub use protocol::locate_daemon_binary;
 pub use types::{
     Bootstrap, CgroupConfig, CgroupLimits, DIRECTORY_ENV_PREFIX, DirectoryAccess, DirectoryGrant,
-    ExecOutput, FilesystemMode, Invocation, LocalMount, NamespaceLimits, PROCESS_SANDBOX_FACTORY,
-    ProcessSandboxConfig, ResolvedBackend, Result, RingBuffer, RuntimeSpec, SandboxBackend,
-    SandboxError, SandboxProcesses, SandboxSpec, SessionSetup, SessionSnapshot, SessionSummary,
-    SingleProcessProfile, StreamView, WriteAck, redact_secrets, validate_cgroup_root_syntax,
-    validate_local_mounts, validate_public_local_path,
+    ExecOutput, FilesystemMode, GUEST_DIRECTORIES_ROOT, Invocation, LocalMount, NamespaceLimits,
+    PROCESS_SANDBOX_FACTORY, ProcessSandboxConfig, ResolvedBackend, Result, RingBuffer,
+    RuntimeSpec, SandboxBackend, SandboxError, SandboxProcesses, SandboxSpec, SessionSetup,
+    SessionSnapshot, SessionSummary, SingleProcessProfile, StreamView, WriteAck, redact_secrets,
+    validate_cgroup_root_syntax, validate_local_mounts, validate_public_local_path,
 };

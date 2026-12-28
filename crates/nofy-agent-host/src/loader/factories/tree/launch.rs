@@ -68,7 +68,7 @@ impl GuestLaunch {
                 for alias in directories.keys() {
                     environment.insert(
                         format!("{ENV_PREFIX}{alias}"),
-                        format!("/nofy/directories/{alias}"),
+                        format!("{}/{alias}", nofy_sandbox::GUEST_DIRECTORIES_ROOT),
                     );
                 }
                 let mut arguments = local.prefix_args.clone();
@@ -112,7 +112,7 @@ impl GuestLaunch {
         for alias in directories.keys() {
             environment.insert(
                 format!("{ENV_PREFIX}{alias}"),
-                format!("/nofy/directories/{alias}"),
+                format!("{}/{alias}", nofy_sandbox::GUEST_DIRECTORIES_ROOT),
             );
         }
         let guest = |path: &str| format!("/{path}");

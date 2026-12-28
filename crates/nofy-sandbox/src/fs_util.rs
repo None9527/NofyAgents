@@ -15,6 +15,34 @@ pub(crate) fn unavailable(error: impl std::fmt::Display) -> SandboxError {
     SandboxError::Unavailable(format!("sandbox storage: {error}"))
 }
 
+pub fn preserve_standard_runtime_aliases(
+    mut authorized: Vec<PathBuf>,
+    private_root: &Path,
+) -> Vec<PathBuf> {
+    // The namespace mount destination is the declared lexical path, unlike
+    // single-process host path permissions. On merged-/usr Linux, an ELF
+    // interpreter still names /lib64/ld-linux-*.so even though the host
+    // /lib64 resolves into /usr. A canonical-only mount set would omit
+    // that guest alias and exec returns ENOENT for an existing binary.
+    // Preserve only these standard aliases whose canonical target is already
+    // included in the verified runtime dependency authority.
+    let canonical_authority = authorized.clone();
+    let fs_root = PathBuf::from(std::path::MAIN_SEPARATOR_STR);
+    for segment in ["usr", "lib", "lib64", "bin"] {
+        let alias = fs_root.join(segment);
+        if let Ok(canonical) = std::fs::canonicalize(&alias)
+            && canonical_authority
+                .iter()
+                .any(|root| nofy_fs::path::starts_with(&canonical, root))
+            && !nofy_fs::path::starts_with(&canonical, private_root)
+            && !nofy_fs::path::starts_with(private_root, &canonical)
+        {
+            authorized.push(alias);
+        }
+    }
+    authorized
+}
+
 pub fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -251,4 +279,36 @@ pub fn check_protected_runtime_history(private_root: &Path, path: &Path) -> Resu
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod runtime_alias_tests {
+    use super::*;
+
+    #[test]
+    fn namespace_runtime_keeps_authorized_loader_aliases_without_expanding_roots() {
+        let private = tempfile::tempdir().unwrap();
+        assert!(preserve_standard_runtime_aliases(Vec::new(), private.path()).is_empty());
+        let root = PathBuf::from(std::path::MAIN_SEPARATOR_STR);
+        // Every platform tests no new authority. When the standard runtime
+        // roots exist, also test their real lexical mount aliases.
+        if let Ok(allowed) = std::fs::canonicalize(root.join("usr")) {
+            let paths = preserve_standard_runtime_aliases(vec![allowed.clone()], private.path());
+            for segment in ["lib", "lib64", "bin"] {
+                let alias = root.join(segment);
+                if let Ok(target) = std::fs::canonicalize(&alias)
+                    && nofy_fs::path::starts_with(&target, &allowed)
+                {
+                    assert!(
+                        paths.contains(&alias),
+                        "missing lexical runtime alias {alias:?}"
+                    );
+                }
+            }
+            assert_eq!(
+                preserve_standard_runtime_aliases(vec![allowed.clone()], &allowed),
+                vec![allowed]
+            );
+        }
+    }
 }

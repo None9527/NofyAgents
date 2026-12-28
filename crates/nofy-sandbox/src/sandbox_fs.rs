@@ -4,7 +4,7 @@ mod linux {
     use crate::fs_util;
     use crate::isolation;
     use crate::seccomp::{self, SeccompMode};
-    use crate::types::{DirectoryAccess, Result, RuntimeSpec, SandboxSpec};
+    use crate::types::{DirectoryAccess, GUEST_DIRECTORIES_ROOT, Result, RuntimeSpec, SandboxSpec};
     use std::{
         collections::BTreeSet,
         ffi::CString,
@@ -97,7 +97,10 @@ mod linux {
                 bind(&source, &spec.root.join(name), true, false)?;
             }
         }
-        std::fs::create_dir_all(spec.root.join("nofy/directories"))?;
+        std::fs::create_dir_all(
+            spec.root
+                .join(GUEST_DIRECTORIES_ROOT.trim_start_matches('/')),
+        )?;
         bind(&artifact, &spec.root.join("nofy/artifact"), true, true)?;
         let scratch = spec.root.join("nofy/scratch");
         std::fs::create_dir(&scratch)?;
@@ -129,7 +132,7 @@ mod linux {
         for (alias, grant, fd) in &directories {
             use std::os::fd::AsFd;
             let source = File::from(fd.as_fd().try_clone_to_owned()?);
-            let guest = Path::new("/nofy/directories").join(alias);
+            let guest = Path::new(GUEST_DIRECTORIES_ROOT).join(alias);
             let read_only = matches!(grant.access, DirectoryAccess::ReadOnly);
             let noexec = !matches!(grant.access, DirectoryAccess::ReadWriteExecute);
             let target = spec.root.join(guest.strip_prefix("/")?);
@@ -223,7 +226,7 @@ mod linux {
         for (alias, grant) in &spec.directories {
             if !matches!(grant.access, DirectoryAccess::ReadOnly) {
                 rules = rules.add_rule(PathBeneath::new(
-                    PathFd::new(Path::new("/nofy/directories").join(alias))?,
+                    PathFd::new(Path::new(GUEST_DIRECTORIES_ROOT).join(alias))?,
                     write,
                 ))?;
             }

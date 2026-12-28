@@ -2090,6 +2090,52 @@ print(json.dumps({'score': 1.0, 'checks': [{'name': 'ro_no_net', 'ok': True}], '
     assert!(len_pass <= DIAGNOSIS_MAX_BYTES);
     assert_eq!(d_pass.verdict, EvalVerdict::Passed, "{d_pass:?}");
 
+    // (B2) Explicit tree verifier: nested Python must start from the
+    // actual mounted guest workspace, with the ELF loader's lexical aliases
+    // preserved even on merged-/usr Debian/Ubuntu/WSL.
+    let tree_script = r#"
+import json, os, subprocess, sys
+ws = os.environ["NOFY_EVAL_WORKSPACE"]
+assert os.getcwd() == ws, (os.getcwd(), ws)
+assert open("answer.txt").read().strip() == "42"
+child = subprocess.check_output([sys.executable, "-B", "-c",
+    "from pathlib import Path; print(Path('answer.txt').read_text().strip())"], text=True)
+assert child.strip() == "42", child
+try:
+    open("answer.txt", "w").write("changed")
+    raise AssertionError("tree verifier workspace writable")
+except OSError:
+    pass
+print(json.dumps({"checks": [{"name": "namespace_tree_nested_readonly", "ok": True}]}))
+"#;
+    let (st_tree, _) = h
+        .submit_eval(json!({
+            "eval_id": "eval-tree-verifier",
+            "system": "vf-sys",
+            "program": "main",
+            "candidate_release": base_rel,
+            "use_baseline_cache": false,
+            "cases": [{
+                "id": "tree-pass",
+                "input": "solve-42",
+                "workspace": {
+                    "files": { "answer.txt": "42\n" },
+                    "readonly_paths": ["answer.txt"]
+                },
+                "verifier": {
+                    "program": "python3",
+                    "args": ["-B", "-I", "-c", tree_script],
+                    "processes": "tree",
+                    "timeout_ms": 15000
+                }
+            }]
+        }))
+        .await;
+    assert_eq!(st_tree, reqwest::StatusCode::ACCEPTED);
+    let (d_tree, len_tree) = h.wait_eval("eval-tree-verifier").await;
+    assert!(len_tree <= DIAGNOSIS_MAX_BYTES);
+    assert_eq!(d_tree.verdict, EvalVerdict::Passed, "{d_tree:?}");
+
     // (C) Real sandbox failures: JSON failed_tests + non-JSON stderr_tail <= 2 KiB.
     let json_fail_script = "\
 import json, sys

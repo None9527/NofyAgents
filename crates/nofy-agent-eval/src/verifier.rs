@@ -535,6 +535,8 @@ async fn execute_namespace_tree(
         collect_host_runtime_paths(program, &spec.runtime_paths, state_dir)?;
     let mut combined_paths = runtime_roots;
     combined_paths.extend(extra_local.into_iter().map(|m| m.path));
+    let combined_paths =
+        nofy_sandbox::fs_util::preserve_standard_runtime_aliases(combined_paths, state_dir);
     let local_mounts = deduplicate_non_overlapping_mounts(combined_paths);
     if local_mounts.is_empty() {
         return Err(EvalError::Invalid(
@@ -546,7 +548,7 @@ async fn execute_namespace_tree(
 
     let mut directories = Vec::new();
     let guest_root = PathBuf::from(std::path::MAIN_SEPARATOR_STR).join("nofy");
-    let guest_workspace = guest_root.join("dir").join("WORKSPACE");
+    let guest_workspace = Path::new(nofy_sandbox::GUEST_DIRECTORIES_ROOT).join("WORKSPACE");
     let guest_scratch = guest_root.join("scratch");
     if let Some(ws) = workspace {
         directories.push((
