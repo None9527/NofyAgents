@@ -947,6 +947,8 @@ impl NetworkRuntimeCore {
                 now,
             )
             .await?;
+        self.guard_reclaimed_outcome(&mut tx, record.outcome.as_ref())
+            .await?;
         let stmt = if previous.is_some() {
             self.query(
                 "UPDATE nofy_runtime_runs_v1 SET payload=$1 WHERE run_hash=$2 AND thread_hash=$3",
@@ -1081,6 +1083,8 @@ impl NetworkRuntimeCore {
         } else if record.submission.is_some() {
             return Err(invalid("job receipt disappeared"));
         }
+        self.guard_reclaimed_outcome(tx, record.outcome.as_ref())
+            .await?;
         let stmt = self.query(
             "UPDATE nofy_runtime_runs_v1 SET payload=$1 WHERE run_hash=$2 AND thread_hash=$3",
             "UPDATE nofy_runtime_runs_v1 SET payload=? WHERE run_hash=? AND thread_hash=?",

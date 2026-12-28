@@ -59,6 +59,9 @@ pub struct MediaInventoryEntry {
     /// Index observations only. False is not an authoritative absence proof.
     pub indexed_unreleased_read: bool,
     pub indexed_peer_offer: bool,
+    /// Exact logical deletion acknowledgement, not a second blob length.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reclamation_confirmed: Option<bool>,
 }
 
 /// The inventory alone can retain or nominate a closed abandoned object
@@ -72,11 +75,20 @@ pub enum MediaRetentionObservation {
     RetainReadOrPeer,
     RetainUnverifiedBytes,
     NeedsRootAudit,
+    ReclamationPending,
+    Reclaimed,
 }
 
 impl MediaInventoryEntry {
     pub fn retention_observation(&self) -> MediaRetentionObservation {
         use MediaRetentionObservation as Observation;
+        if let Some(confirmed) = self.reclamation_confirmed {
+            return if confirmed {
+                Observation::Reclaimed
+            } else {
+                Observation::ReclamationPending
+            };
+        }
         match self.source_state {
             MediaInventorySourceState::Reachable => return Observation::RetainPublished,
             MediaInventorySourceState::Verified => return Observation::RetainPublishable,
@@ -142,6 +154,7 @@ impl MediaInventoryEntry {
             verified_bytes,
             indexed_unreleased_read,
             indexed_peer_offer,
+            reclamation_confirmed: stage.reclamation().map(|record| record.confirmed()),
         })
     }
 }
@@ -210,6 +223,17 @@ pub struct CheckpointMediaEvidence {
 #[cfg(any(feature = "sqlite", feature = "network-storage"))]
 impl CheckpointMediaEvidence {
     pub(crate) fn observe(cp: &crate::Checkpoint) -> Result<Self, Error> {
+        if cp.version != 1 || !cp.state.context_progress.stored_context_sources.is_empty() {
+            return Err(conflict(
+                "checkpoint evidence requires restored logical history",
+            ));
+        }
+        Self::observe_state(cp.revision, &cp.state)
+    }
+
+    // Used also for a native write plan's changed tail/metadata. No claim
+    // that this partial view is the entire committed logical transcript.
+    pub(crate) fn observe_state(revision: u64, state: &crate::RunState) -> Result<Self, Error> {
         use crate::{
             Message, ModelRequest,
             mailbox::{MailDelivery, MailInput},
@@ -217,12 +241,6 @@ impl CheckpointMediaEvidence {
         use CheckpointMediaPosition as Position;
         use std::collections::{BTreeMap, BTreeSet};
 
-        let state = &cp.state;
-        if cp.version != 1 || !state.context_progress.stored_context_sources.is_empty() {
-            return Err(conflict(
-                "checkpoint evidence requires restored logical history",
-            ));
-        }
         let mut refs: BTreeMap<String, CheckpointMediaObservation> = BTreeMap::new();
         let mut parents = BTreeSet::new();
         let mut opaque = !state.data.is_null()
@@ -253,10 +271,10 @@ impl CheckpointMediaEvidence {
         {
             let mut messages = |messages: &[Message], position| -> Result<(), Error> {
                 for message in messages {
-                    // Opaque provider values, tool payloads and assistant call
-                    // arguments are not a general schema for native roots.
-                    opaque |= matches!(message, Message::Opaque { .. } | Message::Tool { .. })
-                        || matches!(message, Message::Assistant { tool_calls, .. } if !tool_calls.is_empty());
+                    // Provider-native opaque items need a coverage contract.
+                    // Ordinary closed tool exchanges use the existing typed
+                    // model-output media block contract instead.
+                    opaque |= matches!(message, Message::Opaque { .. });
                     for reference in super::message_media_references(message)? {
                         add(reference, position)?;
                     }
@@ -271,7 +289,7 @@ impl CheckpointMediaEvidence {
                 messages(&pending.request.messages, Position::PendingModel)?;
             }
             if let Some(prepared) = &state.hook_progress.prepared_model {
-                let request: ModelRequest = serde_json::from_value(prepared.request.clone())
+                let request: ModelRequest = ModelRequest::deserialize(&prepared.request)
                     .map_err(|_| conflict("invalid prepared model request in checkpoint"))?;
                 messages(&request.messages, Position::PreparedModel)?;
             }
@@ -311,7 +329,7 @@ impl CheckpointMediaEvidence {
             delivery(&command.delivery, Position::UserToolDelivery)?;
         }
         Ok(Self {
-            revision: cp.revision,
+            revision,
             references: refs.into_values().collect(),
             derived_parent_ids: parents,
             opaque_positions: opaque,
@@ -392,8 +410,7 @@ impl MediaHistoryAudit {
         let mut pinned = false;
         let mut opaque = false;
         for message in messages {
-            opaque |= matches!(message, Message::Opaque { .. } | Message::Tool { .. })
-                || matches!(message, Message::Assistant { tool_calls, .. } if !tool_calls.is_empty());
+            opaque |= matches!(message, Message::Opaque { .. });
             for reference in super::message_media_references(message)? {
                 pinned |= reference.id() == self.reference_id
                     || reference

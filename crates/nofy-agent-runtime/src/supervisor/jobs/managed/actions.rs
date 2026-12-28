@@ -205,6 +205,7 @@ pub(in crate::supervisor) fn enqueue(
             ));
         }
     }
+    crate::durable::media_stage::guard_reclaimed_action(tx, action)?;
     tx.execute(
         "INSERT INTO agent_runtime_commands(scope, command_id, run_id, kind, digest, payload)
          VALUES('', ?1, ?2, ?3, ?4, ?5)",
@@ -244,6 +245,7 @@ pub(in crate::supervisor) fn settle_in_tx(
     outcome: Result<RunOutcome, String>,
 ) -> Result<ManagedActionRecord, Error> {
     let result = ActionResult::from_execution(outcome);
+    crate::durable::media_stage::guard_reclaimed_outcome(tx, result.outcome.as_ref())?;
     let changed = tx
         .execute(
             SETTLE_ACTION_SQL,

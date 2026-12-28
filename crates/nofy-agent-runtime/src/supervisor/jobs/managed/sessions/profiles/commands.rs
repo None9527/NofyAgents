@@ -44,6 +44,7 @@ pub(in crate::supervisor::jobs::managed::sessions) fn save_operation(
     tx: &rusqlite::Transaction<'_>,
     o: &Operation,
 ) -> Result<(), Error> {
+    crate::durable::media_stage::guard_reclaimed_session(tx, o)?;
     tx.execute(
         "INSERT INTO agent_runtime_session_ops(command_id, session_id, digest, payload)
          VALUES(?1, ?2, ?3, ?4)

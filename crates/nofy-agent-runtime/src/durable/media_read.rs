@@ -31,7 +31,7 @@ pub(super) fn probe(db: &Connection) -> Result<(), Error> {
     .map_err(db_error)?;
     Ok(())
 }
-fn load(tx: &Transaction<'_>, id: &str) -> Result<Option<MediaReadRecord>, Error> {
+pub(super) fn load(tx: &Transaction<'_>, id: &str) -> Result<Option<MediaReadRecord>, Error> {
     let row: Option<(String, i64, String, String)> = tx
         .query_row(
             "SELECT incarnation,released,digest,payload

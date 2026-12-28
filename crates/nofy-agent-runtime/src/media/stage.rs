@@ -309,6 +309,9 @@ impl MediaStageTicket {
     pub fn reference_id(&self) -> &str {
         &self.reference_id
     }
+    pub fn view(&self) -> Option<&MediaViewProvenance> {
+        self.view.as_deref()
+    }
     pub fn origin(&self) -> &MediaSourceOrigin {
         &self.origin
     }
@@ -526,6 +529,82 @@ enum MediaWriterLifecycle {
     Closed { receipt: MediaWriterClosure },
 }
 
+/// Read-only proposal from one consistent native cut. It is deliberately
+/// not accepted by the physical deletion or metadata confirmation port.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaReclamationProposal {
+    pub ticket: MediaStageTicket,
+    pub blob: MediaBlob,
+    pub authority_version: u32,
+    pub expected_stage_digest: String,
+    pub reason: MediaReclamationReason,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaReclamationReason {
+    ClosedNeverPublishedWithNoNativePin,
+}
+
+/// Exact immutable identity of one native reclamation decision. Access to
+/// its bytes is not a read grant; a serialized record alone is not a permit.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaReclamationPermit {
+    ticket: MediaStageTicket,
+    blob: MediaBlob,
+    intent_digest: String,
+}
+
+impl MediaReclamationPermit {
+    pub fn ticket(&self) -> &MediaStageTicket {
+        &self.ticket
+    }
+    pub fn blob(&self) -> &MediaBlob {
+        &self.blob
+    }
+    pub fn intent_digest(&self) -> &str {
+        &self.intent_digest
+    }
+
+    fn new(ticket: &MediaStageTicket, blob: &MediaBlob) -> Result<Self, Error> {
+        ticket.validate()?;
+        blob.validate()?;
+        if blob.incarnation() != ticket.incarnation() {
+            return Err(conflict("reclamation incarnation mismatch"));
+        }
+        Ok(Self {
+            ticket: ticket.clone(),
+            blob: blob.clone(),
+            intent_digest: crate::system::content_digest(&("media-reclamation-v1", ticket, blob))?,
+        })
+    }
+
+    fn validate_for(&self, ticket: &MediaStageTicket, blob: &MediaBlob) -> Result<(), Error> {
+        if self != &Self::new(ticket, blob)? {
+            return Err(conflict("reclamation permit identity changed"));
+        }
+        Ok(())
+    }
+}
+
+/// Tombstone is durable before the physical operation; confirmed only
+/// after exact adapter completion. Missing completion is never success.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaReclamationRecord {
+    permit: MediaReclamationPermit,
+    confirmed: bool,
+}
+impl MediaReclamationRecord {
+    pub fn permit(&self) -> &MediaReclamationPermit {
+        &self.permit
+    }
+    pub fn confirmed(&self) -> bool {
+        self.confirmed
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MediaStage {
@@ -537,6 +616,8 @@ pub struct MediaStage {
     tool_acceptance: Option<ToolMediaAcceptance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     writer_lifecycle: Option<MediaWriterLifecycle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reclamation: Option<MediaReclamationRecord>,
 }
 
 impl MediaStage {
@@ -558,6 +639,78 @@ impl MediaStage {
     #[cfg(any(feature = "sqlite", feature = "network-storage"))]
     pub(super) fn writer_admitted(&self) -> bool {
         self.writer_lifecycle.is_some()
+    }
+
+    pub fn reclamation(&self) -> Option<&MediaReclamationRecord> {
+        self.reclamation.as_ref()
+    }
+
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    fn closed_abandoned_blob(&self) -> Result<&MediaBlob, Error> {
+        match &self.state {
+            MediaStageState::Abandoned {
+                verified: Some(blob),
+            } if self.writer_closed()
+                && self.mailbox_acceptance.is_none()
+                && self.tool_acceptance.is_none() =>
+            {
+                Ok(blob)
+            }
+            _ => Err(conflict(
+                "reclamation requires closed never-published verified bytes",
+            )),
+        }
+    }
+
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    pub(crate) fn reclamation_proposal(
+        &self,
+        authority_version: u32,
+    ) -> Result<MediaReclamationProposal, Error> {
+        self.validate_for(&self.ticket)?;
+        if self.reclamation.is_some() {
+            return Err(conflict("media incarnation already has reclamation record"));
+        }
+        Ok(MediaReclamationProposal {
+            ticket: self.ticket.clone(),
+            blob: self.closed_abandoned_blob()?.clone(),
+            authority_version,
+            expected_stage_digest: crate::system::content_digest(self)?,
+            reason: MediaReclamationReason::ClosedNeverPublishedWithNoNativePin,
+        })
+    }
+
+    /// Native authority invokes only inside the fenced positive root cut.
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    pub(crate) fn prepare_reclamation(mut self) -> Result<Self, Error> {
+        self.validate_for(&self.ticket)?;
+        let permit = MediaReclamationPermit::new(&self.ticket, self.closed_abandoned_blob()?)?;
+        if self.reclamation.is_none() {
+            self.reclamation = Some(MediaReclamationRecord {
+                permit,
+                confirmed: false,
+            });
+        }
+        self.validate_for(&self.ticket)?;
+        Ok(self)
+    }
+
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    pub(crate) fn confirm_reclamation(
+        mut self,
+        permit: &MediaReclamationPermit,
+    ) -> Result<Self, Error> {
+        self.validate_for(&self.ticket)?;
+        let record = self
+            .reclamation
+            .as_mut()
+            .ok_or_else(|| conflict("reclamation was not admitted"))?;
+        if record.permit() != permit {
+            return Err(conflict("reclamation acknowledgement identity changed"));
+        }
+        record.confirmed = true;
+        self.validate_for(&self.ticket)?;
+        Ok(self)
     }
 
     /// A trusted producer can construct the descriptor from a confirmed
@@ -734,6 +887,21 @@ impl MediaStage {
             };
             receipt.validate_for(ticket, blob)?;
         }
+        if let Some(record) = &self.reclamation {
+            let MediaStageState::Abandoned {
+                verified: Some(blob),
+            } = &self.state
+            else {
+                return Err(conflict("reclamation record attached to live source"));
+            };
+            if !self.writer_closed()
+                || self.mailbox_acceptance.is_some()
+                || self.tool_acceptance.is_some()
+            {
+                return Err(conflict("reclamation without physical closure"));
+            }
+            record.permit.validate_for(ticket, blob)?;
+        }
         Ok(())
     }
 }
@@ -836,11 +1004,17 @@ impl MediaStageCommand {
                     mailbox_acceptance: None,
                     tool_acceptance: None,
                     writer_lifecycle: fresh.then_some(MediaWriterLifecycle::Admitted),
+                    reclamation: None,
                 }),
                 _ => Err(conflict("original reservation missing")),
             };
         };
         current.validate_for(ticket)?;
+        if current.reclamation.is_some() && !matches!(&self, Self::Reserve | Self::Abandon) {
+            return Err(conflict(
+                "media incarnation has a nonrevivable reclamation tombstone",
+            ));
+        }
         match (self, &current.state) {
             (Self::Reserve, _) => {}
             (Self::ReserveFresh, _) => {
@@ -934,6 +1108,34 @@ pub async fn stage_original_bytes(
     verified.reference()
 }
 
+/// Explicit trusted operator operation, never invoked by normal model
+/// execution. Resolve the exact store and require its native deletion
+/// capability before admitting a durable tombstone. Lost acknowledgements
+/// retry only the same non-reused incarnation.
+pub async fn reclaim_abandoned_media(
+    catalog: &dyn MediaStageCatalog,
+    stores: &dyn super::MediaStoreResolver,
+    ticket: &MediaStageTicket,
+) -> Result<MediaReclamationRecord, Error> {
+    let backend = stores.resolve(ticket.store())?;
+    if !backend.supports_reclamation() {
+        return Err(conflict(
+            "media store has no explicit reclamation capability",
+        ));
+    }
+    let record = catalog.prepare_media_reclamation(ticket).await?;
+    if record.permit().ticket() != ticket {
+        return Err(conflict("native reclamation target changed"));
+    }
+    if record.confirmed() {
+        return Ok(record);
+    }
+    backend
+        .delete_incarnation(record.permit().ticket().incarnation())
+        .await?;
+    catalog.confirm_media_reclamation(record.permit()).await
+}
+
 /// Optional durable staging capability of a RuntimeAuthority. No model tool
 /// receives this port. Later source admission can atomically make a verified
 /// object reachable, and GC must additionally protect physical writer liveness.
@@ -953,6 +1155,34 @@ pub trait MediaStageCatalog: Send + Sync {
         command: MediaStageCommand,
     ) -> Result<MediaStage, Error>;
     async fn media_stage(&self, ticket: &MediaStageTicket) -> Result<Option<MediaStage>, Error>;
+    /// Read-only full native cut for dry-run diagnostics. A new admission
+    /// must independently recheck all roots and the exact incarnation.
+    async fn inspect_media_reclamation(
+        &self,
+        _ticket: &MediaStageTicket,
+    ) -> Result<MediaReclamationProposal, Error> {
+        Err(conflict(
+            "native media reclamation inspection is unavailable",
+        ))
+    }
+    /// Explicit trusted maintenance operation. Native implementations
+    /// establish a fresh root cut and persist the nonrevivable tombstone
+    /// before returning its record. No model or background loop calls this.
+    async fn prepare_media_reclamation(
+        &self,
+        _ticket: &MediaStageTicket,
+    ) -> Result<MediaReclamationRecord, Error> {
+        Err(conflict("native media reclamation is unavailable"))
+    }
+
+    /// Called only after positive exact-incarnation physical completion.
+    async fn confirm_media_reclamation(
+        &self,
+        _permit: &MediaReclamationPermit,
+    ) -> Result<MediaReclamationRecord, Error> {
+        Err(conflict("native media reclamation is unavailable"))
+    }
+
     /// One read-only native logical-root inspection. Absence from this
     /// diagnostic is never a reclamation permit.
     async fn checkpoint_media_evidence(
@@ -982,4 +1212,6 @@ pub trait MediaStageCatalog: Send + Sync {
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, any(feature = "sqlite", feature = "network-storage")))]
-pub(crate) use tests::{catalog_contract, checkpoint_evidence_contract, publication_contract};
+pub(crate) use tests::{
+    catalog_contract, checkpoint_evidence_contract, publication_contract, reclamation_contract,
+};

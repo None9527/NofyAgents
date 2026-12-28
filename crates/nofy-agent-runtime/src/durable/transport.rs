@@ -53,20 +53,23 @@ fn inventory(tx: &Connection) -> Result<RuntimeSnapshot, Error> {
         .map_err(db_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(db_error)?;
-    if !matches!(versions.as_slice(), [1] | [2] | [3] | [4] | [5]) {
+    if !matches!(versions.as_slice(), [1] | [2] | [3] | [4] | [5] | [6]) {
         return Err(failure("unsupported runtime snapshot schema"));
     }
-    if matches!(versions.as_slice(), [2] | [3] | [4] | [5]) {
+    if matches!(versions.as_slice(), [2] | [3] | [4] | [5] | [6]) {
         super::media_stage::probe(tx)?;
     }
-    if matches!(versions.as_slice(), [3] | [4] | [5]) {
+    if matches!(versions.as_slice(), [3] | [4] | [5] | [6]) {
         super::media_read::probe(tx)?;
     }
-    if matches!(versions.as_slice(), [4] | [5]) {
+    if matches!(versions.as_slice(), [4] | [5] | [6]) {
         super::media_handoff::probe(tx)?;
     }
-    if versions == [5] {
+    if matches!(versions.as_slice(), [5] | [6]) {
         super::history_catalog::probe(tx)?;
+        if versions == [6] {
+            super::media_stage::probe_reclamation_guards(tx)?;
+        }
     } else {
         super::history_catalog::require_unmarked_absent(tx)?;
     }

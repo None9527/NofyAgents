@@ -7,7 +7,7 @@ use crate::media::{
 use async_trait::async_trait;
 
 impl NetworkRuntimeCore {
-    async fn read_media_hold(
+    pub(super) async fn read_media_hold(
         &self,
         tx: &mut NativeTransaction<'_>,
         id: &str,

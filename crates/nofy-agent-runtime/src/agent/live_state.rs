@@ -201,3 +201,6 @@ impl LiveState {
 
 #[cfg(all(test, any(feature = "sqlite", feature = "network-storage")))]
 mod tests;
+
+#[cfg(all(test, any(feature = "sqlite", feature = "network-storage")))]
+pub(crate) use tests::assert_retired_media_delta;

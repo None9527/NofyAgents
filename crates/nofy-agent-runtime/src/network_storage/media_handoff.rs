@@ -10,7 +10,7 @@ use crate::{
 };
 
 impl NetworkRuntimeCore {
-    async fn load_media_handoff(
+    pub(super) async fn load_media_handoff(
         &self,
         tx: &mut NativeTransaction<'_>,
         id: &str,

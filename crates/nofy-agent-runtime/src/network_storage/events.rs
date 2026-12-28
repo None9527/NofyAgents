@@ -110,6 +110,7 @@ impl NetworkRuntimeCore {
                 .checked_add(1)
                 .ok_or_else(|| invalid("root event cursor exhausted"))?;
             envelope.cursor = cursor as u64;
+            self.guard_reclaimed_event(tx, &envelope.event).await?;
             let stmt = self.query(
                 concat!(
                     "INSERT INTO nofy_runtime_events_v1(root_hash,event_seq,k",

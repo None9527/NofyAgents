@@ -208,6 +208,11 @@ impl MediaReadRecord {
     pub fn incarnation(&self) -> &str {
         self.incarnation.as_str()
     }
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    pub(crate) fn retained_reference(&self) -> &MediaReference {
+        &self.request.reference
+    }
+
     pub fn released(&self) -> bool {
         self.released
     }

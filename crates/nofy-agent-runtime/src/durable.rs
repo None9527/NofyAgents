@@ -106,7 +106,7 @@ pub(crate) fn save_full_checkpoint(
     epoch: Option<crate::state::CheckpointEpoch>,
 ) -> Result<Option<crate::context_policy::history_segments::NativeHistorySeal>, Error> {
     use crate::context_policy::history_segments::{self, Root};
-    history_catalog::require_marked(tx)?;
+    let storage_version = history_catalog::require_marked(tx)?;
     if key.starts_with("history-segment-v1:") {
         return Err(db_error("immutable history segment address is reserved"));
     }
@@ -140,7 +140,7 @@ pub(crate) fn save_full_checkpoint(
         None
     };
     let plan = history_segments::plan_catalog(key, checkpoint, previous)?;
-    save_catalog_plan(tx, key, expected, old_catalog, plan, epoch)
+    save_catalog_plan(tx, key, expected, old_catalog, plan, epoch, storage_version)
 }
 
 fn save_catalog_plan(
@@ -150,8 +150,12 @@ fn save_catalog_plan(
     old_catalog: Option<u64>,
     mut plan: crate::context_policy::history_segments::CatalogPlan,
     epoch: Option<crate::state::CheckpointEpoch>,
+    storage_version: u32,
 ) -> Result<Option<crate::context_policy::history_segments::NativeHistorySeal>, Error> {
     use crate::context_policy::storage;
+    if storage_version == 6 {
+        media_stage::guard_reclaimed_history(tx, &plan)?;
+    }
     let next = expected
         .unwrap_or(0)
         .checked_add(1)
@@ -316,6 +320,15 @@ fn bind_lease_authority(db: &Connection, authority: &str) -> Result<(), Error> {
             | rusqlite::functions::FunctionFlags::SQLITE_DIRECTONLY,
         move |_| Ok(authority.clone()),
     )
+    .map_err(db_error)?;
+    db.create_scalar_function(
+        "nofy_media_reclamation_protocol_v6",
+        0,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8
+            | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC
+            | rusqlite::functions::FunctionFlags::SQLITE_INNOCUOUS,
+        |_| Ok(6_i64),
+    )
     .map_err(db_error)
 }
 fn ensure_lease_authority(tx: &Transaction<'_>, lease: &Lease) -> Result<(), Error> {
@@ -443,7 +456,7 @@ impl SqliteStore {
                 .map_err(db_error)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_error)?;
-            if !matches!(versions.as_slice(), [1] | [2] | [3] | [4] | [5])
+            if !matches!(versions.as_slice(), [1] | [2] | [3] | [4] | [5] | [6])
                 || !matches!(placement::fence::state(&connection)?, Some((identity, true, None)) if identity == owner.authority())
             {
                 return Err(db_error(
@@ -451,17 +464,20 @@ impl SqliteStore {
                 ));
             }
             placement::fence::owned_objects(&connection)?;
-            if matches!(versions.as_slice(), [2] | [3] | [4] | [5]) {
+            if matches!(versions.as_slice(), [2] | [3] | [4] | [5] | [6]) {
                 media_stage::probe(&connection)?;
             }
-            if matches!(versions.as_slice(), [3] | [4] | [5]) {
+            if matches!(versions.as_slice(), [3] | [4] | [5] | [6]) {
                 media_read::probe(&connection)?;
             }
-            if matches!(versions.as_slice(), [4] | [5]) {
+            if matches!(versions.as_slice(), [4] | [5] | [6]) {
                 media_handoff::probe(&connection)?;
             }
-            if versions == [5] {
+            if matches!(versions.as_slice(), [5] | [6]) {
                 history_catalog::probe(&connection)?;
+                if versions == [6] {
+                    media_stage::probe_reclamation_guards(&connection)?;
+                }
             } else {
                 history_catalog::require_unmarked_absent(&connection)?;
             }
@@ -721,7 +737,7 @@ impl SqliteStore {
                     )
                     .map_err(db_error)?;
                 }
-                [4] | [5] => {
+                [4] | [5] | [6] => {
                     media_stage::probe(&tx)?;
                     media_read::probe(&tx)?;
                     media_handoff::probe(&tx)?;
@@ -732,8 +748,11 @@ impl SqliteStore {
                     ));
                 }
             }
-            if versions == [5] {
+            if matches!(versions.as_slice(), [5] | [6]) {
                 history_catalog::probe(&tx)?;
+                if versions == [6] {
+                    media_stage::probe_reclamation_guards(&tx)?;
+                }
             } else {
                 history_catalog::install_empty(&tx)?;
                 let changed = tx
@@ -769,20 +788,23 @@ impl SqliteStore {
                 .map_err(db_error)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_error)?;
-            if !matches!(versions.as_slice(), [1] | [2] | [3] | [4] | [5]) {
+            if !matches!(versions.as_slice(), [1] | [2] | [3] | [4] | [5] | [6]) {
                 return Err(db_error("unsupported placed runtime database schema"));
             }
-            if matches!(versions.as_slice(), [2] | [3] | [4] | [5]) {
+            if matches!(versions.as_slice(), [2] | [3] | [4] | [5] | [6]) {
                 media_stage::probe(&connection)?;
             }
-            if matches!(versions.as_slice(), [3] | [4] | [5]) {
+            if matches!(versions.as_slice(), [3] | [4] | [5] | [6]) {
                 media_read::probe(&connection)?;
             }
-            if matches!(versions.as_slice(), [4] | [5]) {
+            if matches!(versions.as_slice(), [4] | [5] | [6]) {
                 media_handoff::probe(&connection)?;
             }
-            if versions == [5] {
+            if matches!(versions.as_slice(), [5] | [6]) {
                 history_catalog::probe(&connection)?;
+                if versions == [6] {
+                    media_stage::probe_reclamation_guards(&connection)?;
+                }
             } else {
                 history_catalog::require_unmarked_absent(&connection)?;
             }
@@ -1244,7 +1266,7 @@ impl SqliteStore {
                     let (old, root) = row.ok_or_else(|| db_error("native history root missing"))?;
                     let root = Root::parse(&root)?;
                     seal.validate_root(&root, old)?;
-                    history_catalog::require_marked(tx)?;
+                    let storage_version = history_catalog::require_marked(tx)?;
                     // The current immutable head and its positive FK edges
                     // replace the old per-segment membership scan.
                     history_catalog::verify_root(
@@ -1254,7 +1276,15 @@ impl SqliteStore {
                         &root.checkpoint.composition,
                         seal.catalog_head(),
                     )?;
-                    save_catalog_plan(tx, &key, expected, Some(old), *plan, Some(epoch))
+                    save_catalog_plan(
+                        tx,
+                        &key,
+                        expected,
+                        Some(old),
+                        *plan,
+                        Some(epoch),
+                        storage_version,
+                    )
                 }
             }
         })

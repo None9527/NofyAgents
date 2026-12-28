@@ -78,7 +78,7 @@ impl NetworkRuntimeCore {
                     return Err(invalid("history catalog schema migration lost"));
                 }
             }
-            5 => self.probe_history_catalog().await?,
+            5 | 6 => self.probe_history_catalog().await?,
             _ => return Err(invalid("unrecognized history catalog schema")),
         }
         tx.commit().await.map_err(db_error)

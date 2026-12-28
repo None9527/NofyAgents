@@ -602,6 +602,7 @@ impl RecoveryLifecycle for SqliteStore {
                 thread_id,
                 composition,
             };
+            crate::durable::media_stage::guard_reclaimed_reconciliation(tx, &saved)?;
             tx.execute(
                 concat!(
                     "INSERT INTO agent_runtime_reconciliations(key,root_id,ch",

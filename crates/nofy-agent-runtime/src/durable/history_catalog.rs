@@ -95,18 +95,18 @@ pub(crate) fn require_unmarked_absent(db: &Connection) -> Result<(), Error> {
     }
     Ok(())
 }
-pub(crate) fn require_marked(db: &Connection) -> Result<(), Error> {
-    let marked: bool = db
+pub(crate) fn require_marked(db: &Connection) -> Result<u32, Error> {
+    let (count, version): (u64, Option<u32>) = db
         .query_row(
-            "SELECT count(*) = 1 AND min(version) = 5 FROM agent_runtime_schema",
+            "SELECT count(*),min(version) FROM agent_runtime_schema",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(db_error)?;
-    if !marked {
-        return Err(invalid("history catalog authority is not marked"));
+    match (count, version) {
+        (1, Some(version @ (5 | 6))) => Ok(version),
+        _ => Err(invalid("history catalog authority is not marked")),
     }
-    Ok(())
 }
 
 pub(crate) fn probe(db: &Connection) -> Result<(), Error> {

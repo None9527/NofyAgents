@@ -55,7 +55,7 @@ then confirms exact retention evidence and refusal of mismatched descriptors.
 This deliberately exercises the late-reference path independent of
 the normal job publication flow.
 
-## M2 decision gate (not implemented)
+## M2 decision gate and implementation
 
 Build a read-only classification and independently prove coverage of all
 native admission points. No need for a second always-mutating refcount
@@ -95,3 +95,78 @@ published, publishable, unknown writers, and read/peer observations keep
 their retain disposition. Dedicated PostgreSQL/MySQL databases isolate
 the cold-history fixture from unrelated network contract state. This
 matches the SQLite fixture and explicitly tests a physical v3 root.
+
+
+### M2/M3: native cut, physical receipt, recovery
+
+- A fresh explicit maintenance request checks the exact ticket and confirmed
+  writer closure; it must be a never-published Abandoned incarnation with a
+  known blob descriptor. SQLite takes the original IMMEDIATE write
+  transaction; PostgreSQL/MySQL obtain exclusive authority-row ownership
+  before observing roots. A stale inventory observation never grants a permit.
+- A separate read-only dry run exposes ticket/authority, known blob length,
+  expected stage digest, schema version and positive reason. It uses the
+  same native inspection and has no capability to authorize deletion. The
+  actual permit always reevaluates a fresh fenced cut.
+- The cut positively checks native checkpoint roots, archives and chunks,
+  job submissions, mailbox inputs, native peer/read records, prepared session
+  requests and branches, derived producers, execution outcomes, event tool
+  results, and reconciliation/management receipts. Unknown decoding, opaque
+  checkpoint state, pending unresolved commands, and corrupt identities
+  refuse the cut. This is a conservative *first* collection scope, not a
+  claim of global liveness or collection completeness for arbitrary plugins.
+- The first permit writes schema marker 6 and durable admission fencing
+  atomically. Updated writers check new typed reference admissions against
+  permanent per-incarnation tombstones. SQLite adds verified writer-protocol
+  triggers to prevent still-open old connections from bypassing the checks;
+  network adapters use the authority marker under their normal shared lock.
+  No per-append full-history sweep. Ordinary untouched v5 databases keep v5.
+- The exact immutable permit binds source identity, physical incarnation,
+  descriptor and intent. Only a backend explicitly supporting idempotent
+  reclamation can perform the delete; native confirmation follows a positive
+  acknowledgement. Crash/cancel after delete but before ACK replays the same
+  permit, never a new incarnation or a digest-matched object. The tombstone
+  persists after confirmation. A POSIX unlink can retain allocation while a
+  foreign raw OS handle is open; the receipt certifies the backend operation,
+  not storage-volume free space or host virtual-disk compaction.
+- Managed placements, imported/exported archives, published media, history
+  eviction, arbitrary opaque references and automatic collection policies
+  remain out of scope. No new agent tool, user-facing setting, global TTL,
+  fixed media size, or automatic production deletion.
+
+Local native fault-injection (WSL, SQLite): verified/publishable and
+unknown-writer cases rejected; late raw v1/v3 and native incremental history
+pins rejected; competing pin/cut has exactly one winner; same-content new
+incarnation survived replay after deliberately lost physical ACK. Isolated
+16 MiB physical source returned all 16,384 KiB of guest tmpfs allocation
+while an independently read protected 4 KiB control remained intact.
+The open-handle negative control retained 4 MiB after unlink (free space
+unchanged), then restored those blocks on handle close.
+Actual network native contracts remain release gates, not inferred from
+SQLite. Full platform CI is not claimed until the exact candidate passes.
+
+### Local release gate (WSL, 2026-12-29)
+
+- Runtime + Host, all features: 860 passed, 0 failed, 82 ignored (61
+  test suites, including the compile doctest); six targeted media cases
+  separately passed. The ignored native network contracts are not counted
+  as successes. Strict all-targets/all-features Clippy and formatting passed.
+- Native history release profile: actual 1/100 MiB of sealed content, 10/1000
+  physical history nodes, fixed 1 KiB hot tail, nine timed commits per run,
+  three independent runs per combination. The v6 case first creates an
+  isolated native permit to enable actual permanent writer guards; both
+  cases verify a full logical reopen outside the timed hot path.
+
+| Native schema | Archived nominal bytes | Root bytes | Median run p50 | Median run p95 |
+| --- | ---: | ---: | ---: | ---: |
+| v5 | 1 MiB | 1579 | 120 us | 235 us |
+| v5 | 100 MiB | 1583 | 143 us | 393 us |
+| v6 | 1 MiB | 1579 | 159 us | 221 us |
+| v6 | 100 MiB | 1583 | 120 us | 233 us |
+
+All 12 profiles passed full reopen and receipt checks. Individual p95 samples
+varied (119–635 us); do not infer a speedup from this short noisy test. The
+v6 median-of-run-p95 ratio 100/1 MiB is 1.05x and the root size is unchanged
+relative to v5 at equal history size. No observed full-history cost in the
+ordinary delta hot path. The explicit maintenance sweep remains cold and
+intentionally conservative. Network/platform acceptance follows in CI.

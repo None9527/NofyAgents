@@ -338,7 +338,7 @@ impl NetworkRuntimeCore {
     fn decode_identity(&self, row: &sqlx::any::AnyRow) -> Result<String, Error> {
         let version: i64 = row.try_get("version").map_err(db_error)?;
         let id: String = row.try_get("identity").map_err(db_error)?;
-        if !matches!(version, 1..=5) || uuid::Uuid::parse_str(&id).is_err() {
+        if !matches!(version, 1..=6) || uuid::Uuid::parse_str(&id).is_err() {
             return Err(invalid("unsupported or invalid authority identity"));
         }
         Ok(format!(
@@ -354,22 +354,29 @@ impl NetworkRuntimeCore {
     /// Metadata is shared-locked for the lifetime of a native transaction.
     /// All lease/checkpoint commands use this path, including dedicated reads.
     pub(crate) async fn begin(&self) -> Result<NativeTransaction<'_>, Error> {
+        self.begin_authority(false).await
+    }
+
+    async fn begin_authority(&self, exclusive: bool) -> Result<NativeTransaction<'_>, Error> {
         let mut tx = self.pool.begin().await.map_err(db_error)?;
-        // Never substitute local process time or trust a stale pool identity.
-        let row = sqlx::query(
-            "SELECT version,identity FROM nofy_runtime_authority_v1 WHERE slot=1 FOR SHARE",
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db_error)?;
-        if self.decode_identity(&row)? != self.identity
-            || row.try_get::<i64, _>("version").map_err(db_error)? != 5
-        {
+        // The maintenance cut locks the authority exclusively before any
+        // domain reads. It never upgrades a shared transaction's lock.
+        let stmt = if exclusive {
+            "SELECT version,identity FROM nofy_runtime_authority_v1 WHERE slot=1 FOR UPDATE"
+        } else {
+            "SELECT version,identity FROM nofy_runtime_authority_v1 WHERE slot=1 FOR SHARE"
+        };
+        let row = sqlx::query(stmt)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let version: i64 = row.try_get("version").map_err(db_error)?;
+        if self.decode_identity(&row)? != self.identity || !matches!(version, 5 | 6) {
             return Err(invalid("authority identity/schema changed"));
         }
         self.check_binding(&mut tx).await?;
         self.check_scheduler(&mut tx, true).await?;
-        Ok(NativeTransaction::new(self, tx))
+        Ok(NativeTransaction::new(self, tx, version))
     }
 
     pub(crate) async fn now(&self, tx: &mut NativeTransaction<'_>) -> Result<i64, Error> {
@@ -788,6 +795,7 @@ impl NetworkRuntimeCore {
         epoch: Option<crate::state::CheckpointEpoch>,
     ) -> Result<Option<crate::context_policy::history_segments::NativeHistorySeal>, Error> {
         use crate::context_policy::storage;
+        self.guard_reclaimed_history(tx, &plan).await?;
         if let Some(mut head) = plan.root.history_catalog_head.clone() {
             for chunk in std::mem::take(&mut plan.chunks) {
                 let proofs = plan.chunk_proofs(head.visible_end(), chunk.len())?;

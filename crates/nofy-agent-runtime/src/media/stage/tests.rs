@@ -250,6 +250,16 @@ pub(crate) async fn checkpoint_evidence_contract(
     let pins = catalog.audit_media_history(reference.id()).await.unwrap();
     assert!(pins.matching_checkpoints.contains(&key));
     assert!(!pins.matching_chunks.is_empty());
+    assert!(catalog.prepare_media_reclamation(&ticket).await.is_err());
+    assert!(
+        catalog
+            .media_stage(&ticket)
+            .await
+            .unwrap()
+            .unwrap()
+            .reclamation()
+            .is_none()
+    );
 
     cp.revision = 2;
     cp.state.complete = false;
@@ -323,6 +333,354 @@ pub(crate) async fn checkpoint_evidence_contract(
     assert_eq!(recovered.revision, 4);
     assert_eq!(recovered.references[0].reference, reference);
     key
+}
+
+/// Native shared isolated backend contract with actual local byte deletion.
+/// Both SQL backends and SQLite run precisely the same logical/physical test.
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) async fn reclamation_contract<C, F, Fut>(catalog: C, authority: String, reopen: F)
+where
+    C: MediaStageCatalog + crate::Checkpointer + crate::runtime_contract::RuntimeAuthority,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = C>,
+{
+    use crate::media::{
+        LocalMediaBlobStore, MediaBlobStore, MediaRetentionObservation, MediaStoreResolver,
+    };
+    use crate::{Checkpoint, InputPart, Message, RunState};
+    use futures::TryStreamExt;
+    use std::sync::Arc;
+
+    struct Resolver(Arc<LocalMediaBlobStore>);
+    impl MediaStoreResolver for Resolver {
+        fn resolve(&self, identity: &str) -> Result<Arc<dyn MediaBlobStore>, Error> {
+            assert_eq!(identity, "reclamation-fixture");
+            Ok(self.0.clone())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(LocalMediaBlobStore::open(&dir.path().join("media")).unwrap());
+    let resolver = Resolver(storage.clone());
+    let make_ticket = || {
+        MediaStageTicket::fresh(
+            authority.clone(),
+            "reclamation-fixture".into(),
+            JobMediaOrigin {
+                run_id: "reclamation-fixture".into(),
+                thread_id: "reclamation-fixture".into(),
+                attachment_index: 0,
+            },
+            "image/png".into(),
+        )
+        .unwrap()
+    };
+    let payload = b"independently verified physical media bytes".to_vec();
+    let create = |bytes: Vec<u8>| {
+        Box::pin(futures::stream::iter([Ok(bytes)])) as crate::media::MediaByteStream
+    };
+    let old = make_ticket();
+    let reference = stage_original_bytes(
+        &catalog,
+        storage.as_ref(),
+        &old,
+        create(payload.clone()),
+        None,
+    )
+    .await
+    .unwrap();
+    // Verified but publishable, and admitted-but-unclosed, are not garbage.
+    assert!(catalog.inspect_media_reclamation(&old).await.is_err());
+    assert!(catalog.prepare_media_reclamation(&old).await.is_err());
+    let unknown = make_ticket();
+    catalog
+        .mutate_media_stage(&unknown, MediaStageCommand::ReserveFresh)
+        .await
+        .unwrap();
+    catalog
+        .mutate_media_stage(&unknown, MediaStageCommand::Abandon)
+        .await
+        .unwrap();
+    assert!(catalog.inspect_media_reclamation(&unknown).await.is_err());
+    assert!(catalog.prepare_media_reclamation(&unknown).await.is_err());
+
+    catalog
+        .mutate_media_stage(&old, MediaStageCommand::Abandon)
+        .await
+        .unwrap();
+    // Verify the same typed source semantics used by native event and
+    // reconciliation cuts; arbitrary business JSON is not a media receipt.
+    {
+        use crate::events::{EventEnvelope, EventScope, RunEvent};
+        use crate::media::reclamation::{Candidate, event_references, tool_evidence_references};
+        use crate::runtime_contract::{ChildReconciliation, SavedToolEvidence, tool_evidence_key};
+        let result = serde_json::json!({"tool_id":"fixture","value":null,"model_output":[{"type":"media","reference":reference}]});
+        let call = crate::ToolCall {
+            id: "call".into(),
+            name: "fixture".into(),
+            arguments: serde_json::json!({}),
+        };
+        let event = RunEvent::ToolCompleted {
+            call_id: call.id.clone(),
+            result: result.clone(),
+            is_error: false,
+        };
+        assert!(event_references(&event).unwrap().contains(reference.id()));
+        let candidate = Candidate::new(reference.id(), &authority);
+        let envelope = EventEnvelope {
+            version: 1,
+            cursor: 1,
+            timestamp_ms: 1,
+            scope: EventScope {
+                root_run_id: "root".into(),
+                run_id: "child".into(),
+                thread_id: "thread".into(),
+                parent_run_id: Some("root".into()),
+                node_id: None,
+                agent: "fixture".into(),
+            },
+            event,
+        };
+        assert!(candidate.event(&envelope).is_err());
+        let saved = SavedToolEvidence {
+            model_sequence: 1,
+            receipt: ChildReconciliation {
+                child_run_id: "child".into(),
+                model_sequence: 1,
+                call,
+                result,
+                is_error: false,
+            },
+            thread_id: "thread".into(),
+            composition: "fixture".into(),
+        };
+        assert!(
+            tool_evidence_references(&saved)
+                .unwrap()
+                .contains(reference.id())
+        );
+        let key = tool_evidence_key("root", "child", 1, "call");
+        let json = serde_json::to_string(&saved).unwrap();
+        let digest = crate::system::content_digest(&saved).unwrap();
+        assert!(
+            candidate
+                .reconciliation(&key, "root", "child", "call", Some(&digest), &json)
+                .is_err()
+        );
+        let unrelated = Candidate::new("unrelated", &authority);
+        assert!(unrelated.event(&envelope).is_ok());
+        assert!(
+            unrelated
+                .reconciliation(&key, "root", "child", "call", Some(&digest), &json)
+                .is_ok()
+        );
+        assert!(
+            unrelated
+                .reconciliation(&key, "root", "wrong", "call", Some(&digest), &json)
+                .is_err()
+        );
+    }
+    let old_stage = catalog.media_stage(&old).await.unwrap().unwrap();
+    let proposal = catalog.inspect_media_reclamation(&old).await.unwrap();
+    assert_eq!(proposal.ticket, old);
+    assert_eq!(proposal.blob.byte_len(), payload.len() as u64);
+    assert_eq!(
+        proposal.expected_stage_digest,
+        crate::system::content_digest(&old_stage).unwrap()
+    );
+    assert_eq!(
+        proposal.reason,
+        MediaReclamationReason::ClosedNeverPublishedWithNoNativePin
+    );
+    assert_eq!(catalog.media_stage(&old).await.unwrap().unwrap(), old_stage);
+    assert!(matches!(proposal.authority_version, 5 | 6));
+    let pending = catalog.prepare_media_reclamation(&old).await.unwrap();
+    assert_eq!(proposal.blob, *pending.permit().blob());
+    assert!(catalog.inspect_media_reclamation(&old).await.is_err());
+    assert!(!pending.confirmed());
+    assert_eq!(pending.permit().blob().byte_len(), payload.len() as u64);
+    assert_eq!(
+        catalog.prepare_media_reclamation(&old).await.unwrap(),
+        pending
+    );
+    assert_eq!(
+        inventory_entry(&catalog, &old)
+            .await
+            .retention_observation(),
+        MediaRetentionObservation::ReclamationPending
+    );
+    assert!(
+        catalog
+            .mutate_media_stage(&old, MediaStageCommand::ReserveFresh)
+            .await
+            .is_err()
+    );
+    assert!(
+        catalog
+            .mutate_media_stage(
+                &old,
+                MediaStageCommand::Verify(pending.permit().blob().clone())
+            )
+            .await
+            .is_err()
+    );
+
+    let cp = |reference: MediaReference, large: bool| Checkpoint {
+        version: 1,
+        revision: 1,
+        composition: "reclamation-fixture".into(),
+        state: RunState {
+            complete: true,
+            messages: vec![
+                Message::UserParts {
+                    content: vec![InputPart::Media { reference }],
+                },
+                Message::Assistant {
+                    content: "x".repeat(if large { 100_000 } else { 1 }),
+                    tool_calls: vec![],
+                },
+            ],
+            ..Default::default()
+        },
+    };
+    // Post-cut raw SDK writes cannot revive a pin, including a newly sealed
+    // history chunk. Same physical bytes are not an identity substitute.
+    for large in [false, true] {
+        let key = format!("retired-pin-{large}-{}", old.incarnation().as_str());
+        assert!(
+            catalog
+                .save(&key, None, cp(reference.clone(), large))
+                .await
+                .is_err()
+        );
+        assert!(catalog.load(&key).await.unwrap().is_none());
+    }
+    let handle = crate::runtime_contract::RuntimeHandle::erase(catalog.clone());
+    crate::agent::assert_retired_media_delta(&handle, reference.clone()).await;
+    drop(handle);
+    let before = storage
+        .read_range(pending.permit().blob(), 0..payload.len() as u64)
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .concat();
+    assert_eq!(before, payload);
+    // Simulate physical deletion succeeded but metadata ACK was lost.
+    storage.delete_incarnation(old.incarnation()).await.unwrap();
+    assert!(
+        storage
+            .read_range(pending.permit().blob(), 0..payload.len() as u64)
+            .await
+            .is_err()
+    );
+    assert!(
+        !catalog
+            .media_stage(&old)
+            .await
+            .unwrap()
+            .unwrap()
+            .reclamation()
+            .unwrap()
+            .confirmed()
+    );
+
+    // A fresh incarnation of equal content must survive the delayed retry.
+    let fresh = make_ticket();
+    let fresh_reference = stage_original_bytes(
+        &catalog,
+        storage.as_ref(),
+        &fresh,
+        create(payload.clone()),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fresh_reference.sha256(), reference.sha256());
+    assert_ne!(fresh.incarnation(), old.incarnation());
+    let fresh_stage = catalog.media_stage(&fresh).await.unwrap().unwrap();
+    let MediaStageState::Verified { blob: fresh_blob } = fresh_stage.state() else {
+        panic!("fresh verified original");
+    };
+    let fresh_blob = fresh_blob.clone();
+
+    // Native authority reopened on new connection, no copied receipt.
+    drop(catalog);
+    let catalog = reopen().await;
+    let restored = catalog.media_stage(&old).await.unwrap().unwrap();
+    assert_eq!(restored.reclamation(), Some(&pending));
+    let confirmed = reclaim_abandoned_media(&catalog, &resolver, &old)
+        .await
+        .unwrap();
+    assert!(confirmed.confirmed());
+    assert_eq!(confirmed.permit(), pending.permit());
+    assert_eq!(
+        reclaim_abandoned_media(&catalog, &resolver, &old)
+            .await
+            .unwrap(),
+        confirmed
+    );
+    let actual = storage
+        .read_range(&fresh_blob, 0..payload.len() as u64)
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .concat();
+    assert_eq!(actual, payload);
+    assert_eq!(
+        inventory_entry(&catalog, &old)
+            .await
+            .retention_observation(),
+        MediaRetentionObservation::Reclaimed
+    );
+
+    // Competing late raw history pin and cut: exactly one wins. The cut
+    // re-evaluates a fresh transaction, not an earlier inventory result.
+    let racing = make_ticket();
+    let racing_ref =
+        stage_original_bytes(&catalog, storage.as_ref(), &racing, create(payload), None)
+            .await
+            .unwrap();
+    catalog
+        .mutate_media_stage(&racing, MediaStageCommand::Abandon)
+        .await
+        .unwrap();
+    let key = format!("concurrent-pin-{}", racing.incarnation().as_str());
+    let observed = catalog.audit_media_history(racing_ref.id()).await.unwrap();
+    assert!(observed.matching_checkpoints.is_empty());
+    let _stale_proposal = catalog.inspect_media_reclamation(&racing).await.unwrap();
+    let (permit, pin) = tokio::join!(
+        catalog.prepare_media_reclamation(&racing),
+        catalog.save(&key, None, cp(racing_ref, true))
+    );
+    assert_ne!(
+        permit.is_ok(),
+        pin.is_ok(),
+        "one atomic cut or late pin must win"
+    );
+    if pin.is_ok() {
+        assert!(catalog.inspect_media_reclamation(&racing).await.is_err());
+        assert!(catalog.prepare_media_reclamation(&racing).await.is_err());
+        assert!(
+            catalog
+                .media_stage(&racing)
+                .await
+                .unwrap()
+                .unwrap()
+                .reclamation()
+                .is_none()
+        );
+    } else {
+        assert!(
+            reclaim_abandoned_media(&catalog, &resolver, &racing)
+                .await
+                .unwrap()
+                .confirmed()
+        );
+        assert!(catalog.load(&key).await.unwrap().is_none());
+    }
 }
 
 #[cfg(all(test, any(feature = "sqlite", feature = "network-storage")))]

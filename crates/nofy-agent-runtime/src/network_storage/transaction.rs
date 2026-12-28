@@ -24,6 +24,7 @@ pub(super) struct Savepoint {
 
 pub(crate) struct NativeTransaction<'a> {
     core: &'a NetworkRuntimeCore,
+    authority_version: i64,
     inner: Transaction<'a, Any>,
     changes: Vec<Change>,
     proofs: BTreeMap<String, Lease>,
@@ -33,9 +34,14 @@ pub(crate) struct NativeTransaction<'a> {
 }
 
 impl<'a> NativeTransaction<'a> {
-    pub(super) fn new(core: &'a NetworkRuntimeCore, inner: Transaction<'a, Any>) -> Self {
+    pub(super) fn new(
+        core: &'a NetworkRuntimeCore,
+        inner: Transaction<'a, Any>,
+        authority_version: i64,
+    ) -> Self {
         Self {
             core,
+            authority_version,
             inner,
             changes: vec![],
             proofs: BTreeMap::new(),
@@ -44,6 +50,13 @@ impl<'a> NativeTransaction<'a> {
             identities: vec![],
         }
     }
+    pub(super) fn reclamation_marked(&self) -> bool {
+        self.authority_version == 6
+    }
+    pub(super) fn mark_reclamation(&mut self) {
+        self.authority_version = 6;
+    }
+
     pub(super) fn record_proof(&mut self, proof: &Lease) {
         self.proofs.insert(proof.key().into(), proof.clone());
     }

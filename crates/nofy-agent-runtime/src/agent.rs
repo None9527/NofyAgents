@@ -14,6 +14,8 @@ mod identity_tests;
 mod input_host;
 mod invocation;
 mod live_state;
+#[cfg(all(test, any(feature = "sqlite", feature = "network-storage")))]
+pub(crate) use live_state::assert_retired_media_delta;
 mod loop_host;
 mod model_host;
 mod recipe_host;

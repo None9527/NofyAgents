@@ -36,7 +36,7 @@ use crate::{
     },
 };
 
-fn load(tx: &Transaction<'_>, id: &str) -> Result<Option<PeerMediaRecord>, Error> {
+pub(super) fn load(tx: &Transaction<'_>, id: &str) -> Result<Option<PeerMediaRecord>, Error> {
     let row = tx.query_row(
         "SELECT mail_seq,recipient_hash,reference_id,digest,payload FROM agent_runtime_media_handoffs WHERE offer_id=?1",
         [id], |r| Ok((r.get::<_,u64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))

@@ -255,6 +255,10 @@ impl MediaBlobStore for LocalMediaBlobStore {
         )))
     }
 
+    fn supports_reclamation(&self) -> bool {
+        true
+    }
+
     async fn delete_incarnation(&self, incarnation: &MediaIncarnation) -> Result<(), Error> {
         let path = self.incarnation_path(incarnation)?;
         let directory = self.directory.clone();

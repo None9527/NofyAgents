@@ -8,6 +8,8 @@ mod inventory;
 mod local;
 mod model_input;
 mod read;
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) mod reclamation;
 mod stage;
 mod tool;
 #[cfg(any(feature = "sqlite", feature = "network-storage"))]
@@ -237,5 +239,10 @@ pub trait MediaBlobStore: Send + Sync {
         blob: &MediaBlob,
         range: Range<u64>,
     ) -> Result<MediaByteStream, Error>;
+    /// Explicit capability for exact-incarnation, idempotent physical
+    /// reclamation. Heterogeneous stores retain data until they prove this.
+    fn supports_reclamation(&self) -> bool {
+        false
+    }
     async fn delete_incarnation(&self, incarnation: &MediaIncarnation) -> Result<(), Error>;
 }

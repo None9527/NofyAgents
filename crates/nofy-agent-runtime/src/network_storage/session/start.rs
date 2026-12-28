@@ -93,6 +93,7 @@ impl NetworkRuntimeCore {
     ) -> Result<(), Error> {
         let r = &op.receipt;
         verify_operation(op, &r.command_id)?;
+        self.guard_reclaimed_session(tx, op).await?;
         if tx.managed() && op.prepared.is_some() {
             tx.stage_declaration("session_operation", &r.command_id, &encode(op)?)?;
         }
@@ -134,6 +135,7 @@ impl NetworkRuntimeCore {
     ) -> Result<(), Error> {
         let r = &op.receipt;
         verify_operation(op, &r.command_id)?;
+        self.guard_reclaimed_session(tx, op).await?;
         if tx.managed() {
             let old = self
                 .read_session_operation(tx, &r.command_id, false)

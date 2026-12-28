@@ -394,6 +394,304 @@ impl NetworkRuntimeCore {
     }
 }
 
+impl NetworkRuntimeCore {
+    async fn history_audit_in_tx(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        reference_id: &str,
+    ) -> Result<crate::media::MediaHistoryAudit, Error> {
+        let mut audit = crate::media::MediaHistoryAudit::new(reference_id)?;
+        // Only identity columns are collected. Payloads are materialized
+        // one at a time, and a concurrent disappearance is an error.
+        let keys: Vec<String> = sqlx::query_scalar(
+            "SELECT original_key FROM nofy_runtime_checkpoints_v1 ORDER BY key_hash",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_error)?;
+        for key in keys {
+            let cp = self
+                .load_checkpoint(tx, &key, false)
+                .await?
+                .ok_or_else(|| invalid("history audit checkpoint disappeared"))?;
+            audit.checkpoint(&key, &cp)?;
+        }
+        let digests: Vec<String> =
+            sqlx::query_scalar("SELECT digest FROM nofy_runtime_history_blobs_v1 ORDER BY digest")
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(db_error)?;
+        for digest in digests {
+            let blob = self.history_blob(tx, &digest).await?;
+            audit.chunk(&digest, &blob.decode()?)?;
+        }
+        Ok(audit)
+    }
+
+    async fn check_reclamation_cut(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        ticket: &MediaStageTicket,
+    ) -> Result<(), Error> {
+        use crate::media::reclamation::Candidate;
+        use futures::TryStreamExt;
+        let candidate = Candidate::new(ticket.reference_id(), ticket.authority());
+        let hold_ids: Vec<String> =
+            sqlx::query_scalar("SELECT hold_id FROM nofy_runtime_media_reads_v1 ORDER BY hold_id")
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(db_error)?;
+        for id in hold_ids {
+            let hold = self
+                .read_media_hold(tx, &id)
+                .await?
+                .ok_or_else(|| invalid("media hold disappeared"))?;
+            if hold.authority() != ticket.authority()
+                || (!hold.released()
+                    && (hold.incarnation() == ticket.incarnation().as_str()
+                        || hold.retained_reference().id() == ticket.reference_id()))
+            {
+                return Err(invalid(
+                    "media reclamation has read hold or unknown authority",
+                ));
+            }
+        }
+        let offer_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT offer_id FROM nofy_runtime_media_handoffs_v1 ORDER BY offer_id",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_error)?;
+        for id in offer_ids {
+            let offer = self
+                .load_media_handoff(tx, &id, true)
+                .await?
+                .ok_or_else(|| invalid("media handoff disappeared"))?;
+            if offer.reference_id == ticket.reference_id()
+                || &offer.source_incarnation == ticket.incarnation()
+            {
+                return Err(invalid("media reclamation has retained peer offer"));
+            }
+        }
+        candidate.history(&self.history_audit_in_tx(tx, ticket.reference_id()).await?)?;
+        {
+            let mut rows = sqlx::query(
+                "SELECT run_id,digest,payload FROM nofy_runtime_jobs_v1 ORDER BY run_hash",
+            )
+            .fetch(&mut **tx);
+            while let Some(row) = rows.try_next().await.map_err(db_error)? {
+                candidate.job(
+                    &row.try_get::<String, _>("run_id").map_err(db_error)?,
+                    &row.try_get::<String, _>("digest").map_err(db_error)?,
+                    &row.try_get::<String, _>("payload").map_err(db_error)?,
+                )?;
+            }
+        }
+        {
+            let mut rows =
+                sqlx::query("SELECT digest,payload FROM nofy_runtime_mailbox_v1 ORDER BY mail_seq")
+                    .fetch(&mut **tx);
+            while let Some(row) = rows.try_next().await.map_err(db_error)? {
+                candidate.mailbox(
+                    &row.try_get::<String, _>("digest").map_err(db_error)?,
+                    &row.try_get::<String, _>("payload").map_err(db_error)?,
+                )?;
+            }
+        }
+        {
+            let mut rows = sqlx::query("SELECT command_id,digest,payload FROM nofy_runtime_session_ops_v1 ORDER BY command_hash").fetch(&mut **tx);
+            while let Some(row) = rows.try_next().await.map_err(db_error)? {
+                candidate.session(
+                    &row.try_get::<String, _>("command_id").map_err(db_error)?,
+                    &row.try_get::<String, _>("digest").map_err(db_error)?,
+                    &row.try_get::<String, _>("payload").map_err(db_error)?,
+                )?;
+            }
+        }
+        {
+            let mut rows = sqlx::query("SELECT incarnation,reference_id,digest,payload FROM nofy_runtime_media_objects_v1 ORDER BY incarnation").fetch(&mut **tx);
+            while let Some(row) = rows.try_next().await.map_err(db_error)? {
+                candidate.stage(
+                    &row.try_get::<String, _>("incarnation").map_err(db_error)?,
+                    &row.try_get::<String, _>("reference_id").map_err(db_error)?,
+                    &row.try_get::<String, _>("digest").map_err(db_error)?,
+                    &row.try_get::<String, _>("payload").map_err(db_error)?,
+                )?;
+            }
+        }
+        {
+            let mut rows =
+                sqlx::query("SELECT run_id,payload FROM nofy_runtime_runs_v1 ORDER BY run_hash")
+                    .fetch(&mut **tx);
+            while let Some(row) = rows.try_next().await.map_err(db_error)? {
+                candidate.run(
+                    &row.try_get::<String, _>("run_id").map_err(db_error)?,
+                    &row.try_get::<String, _>("payload").map_err(db_error)?,
+                )?;
+            }
+        }
+        {
+            let stmt = self.query("SELECT command_id,digest,payload,result FROM nofy_runtime_commands_v1 WHERE scope_key=$1 AND kind!='cancel' ORDER BY command_hash", "SELECT command_id,digest,payload,result FROM nofy_runtime_commands_v1 WHERE scope_key=? AND kind!='cancel' ORDER BY command_hash");
+            let mut rows = sqlx::query(stmt).bind("").fetch(&mut **tx);
+            while let Some(row) = rows.try_next().await.map_err(db_error)? {
+                let result: Option<String> = row.try_get("result").map_err(db_error)?;
+                candidate.action(
+                    &row.try_get::<String, _>("command_id").map_err(db_error)?,
+                    &row.try_get::<String, _>("digest").map_err(db_error)?,
+                    &row.try_get::<String, _>("payload").map_err(db_error)?,
+                    result.as_deref(),
+                )?;
+            }
+        }
+        {
+            let mut rows = sqlx::query("SELECT original_key,key_hash,root_id,root_hash,child_id,child_hash,call_id,digest,payload FROM nofy_runtime_reconciliations_v1 ORDER BY key_hash").fetch(&mut **tx);
+            while let Some(row) = rows.try_next().await.map_err(db_error)? {
+                let key: String = row.try_get("original_key").map_err(db_error)?;
+                let root: String = row.try_get("root_id").map_err(db_error)?;
+                let child: String = row.try_get("child_id").map_err(db_error)?;
+                for (value, column) in [
+                    (&key, "key_hash"),
+                    (&root, "root_hash"),
+                    (&child, "child_hash"),
+                ] {
+                    if digest_key(value) != row.try_get::<String, _>(column).map_err(db_error)? {
+                        return Err(invalid("tool evidence identity changed"));
+                    }
+                }
+                candidate.reconciliation(
+                    &key,
+                    &root,
+                    &child,
+                    &row.try_get::<String, _>("call_id").map_err(db_error)?,
+                    Some(&row.try_get::<String, _>("digest").map_err(db_error)?),
+                    &row.try_get::<String, _>("payload").map_err(db_error)?,
+                )?;
+            }
+        }
+        {
+            let mut rows = sqlx::query("SELECT root_hash,event_seq,payload FROM nofy_runtime_events_v1 ORDER BY root_hash,event_seq").fetch(&mut **tx);
+            while let Some(row) = rows.try_next().await.map_err(db_error)? {
+                let cursor: i64 = row.try_get("event_seq").map_err(db_error)?;
+                let root_hash: String = row.try_get("root_hash").map_err(db_error)?;
+                let envelope: crate::events::EventEnvelope =
+                    decode(&row.try_get::<String, _>("payload").map_err(db_error)?)?;
+                if i64::try_from(envelope.cursor).ok() != Some(cursor)
+                    || digest_key(&envelope.scope.root_run_id) != root_hash
+                {
+                    return Err(invalid("event evidence identity changed"));
+                }
+                candidate.event(&envelope)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn guard_retired_ids(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        ids: impl IntoIterator<Item = String>,
+    ) -> Result<(), Error> {
+        for id in ids {
+            let row = sqlx::query(self.query(
+                "SELECT incarnation,digest,payload FROM nofy_runtime_media_objects_v1 WHERE reference_id=$1",
+                "SELECT incarnation,digest,payload FROM nofy_runtime_media_objects_v1 WHERE reference_id=?",
+            )).bind(&id).fetch_optional(&mut **tx).await.map_err(db_error)?;
+            if let Some(row) = row {
+                let stage: MediaStage =
+                    decode(&row.try_get::<String, _>("payload").map_err(db_error)?)?;
+                stage.validate_for(stage.ticket())?;
+                if stage.ticket().incarnation().as_str()
+                    != row.try_get::<String, _>("incarnation").map_err(db_error)?
+                    || stage.ticket().reference_id() != id
+                    || crate::system::content_digest(&stage)?
+                        != row.try_get::<String, _>("digest").map_err(db_error)?
+                {
+                    return Err(invalid("media history guard catalog identity changed"));
+                }
+                if stage.reclamation().is_some() {
+                    return Err(invalid(
+                        "native storage cannot reference a retired media incarnation",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn guard_reclaimed_outcome(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        outcome: Option<&crate::RunOutcome>,
+    ) -> Result<(), Error> {
+        if let Some(outcome) = outcome
+            && tx.reclamation_marked()
+        {
+            self.guard_retired_ids(tx, crate::media::reclamation::outcome_references(outcome)?)
+                .await?;
+        }
+        Ok(())
+    }
+    pub(super) async fn guard_reclaimed_event(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        event: &crate::events::RunEvent,
+    ) -> Result<(), Error> {
+        if tx.reclamation_marked() && matches!(event, crate::events::RunEvent::ToolCompleted { .. })
+        {
+            self.guard_retired_ids(tx, crate::media::reclamation::event_references(event)?)
+                .await?;
+        }
+        Ok(())
+    }
+    pub(super) async fn guard_reclaimed_reconciliation(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        saved: &crate::runtime_contract::SavedToolEvidence,
+    ) -> Result<(), Error> {
+        if tx.reclamation_marked() {
+            self.guard_retired_ids(
+                tx,
+                crate::media::reclamation::tool_evidence_references(saved)?,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+    pub(super) async fn guard_reclaimed_action(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        action: &crate::runtime_contract::ManagedAction,
+    ) -> Result<(), Error> {
+        if tx.reclamation_marked() {
+            self.guard_retired_ids(tx, crate::media::reclamation::action_references(action)?)
+                .await?;
+        }
+        Ok(())
+    }
+    pub(super) async fn guard_reclaimed_history(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        plan: &crate::context_policy::history_segments::CatalogPlan,
+    ) -> Result<(), Error> {
+        if !tx.reclamation_marked() {
+            return Ok(());
+        }
+        self.guard_retired_ids(tx, crate::media::reclamation::write_plan_references(plan)?)
+            .await
+    }
+    pub(super) async fn guard_reclaimed_session(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        op: &crate::runtime_contract::SessionOperation,
+    ) -> Result<(), Error> {
+        if !tx.reclamation_marked() {
+            return Ok(());
+        }
+        self.guard_retired_ids(tx, crate::media::reclamation::session_references(op)?)
+            .await
+    }
+}
+
 #[async_trait]
 impl MediaStageCatalog for NetworkRuntimeCore {
     async fn offer_peer_media(
@@ -416,6 +714,12 @@ impl MediaStageCatalog for NetworkRuntimeCore {
     ) -> Result<MediaStage, Error> {
         self.verify_media_ticket(ticket)?;
         let mut tx = self.begin().await?;
+        if let Some(view) = ticket.view()
+            && tx.reclamation_marked()
+        {
+            self.guard_retired_ids(&mut tx, [view.parent_id.clone()])
+                .await?;
+        }
         let prior = self.media_stage_in_tx(&mut tx, ticket, true).await?;
         let fresh = matches!(&command, MediaStageCommand::ReserveFresh);
         let stage = command.apply(ticket, prior.clone())?;
@@ -465,6 +769,96 @@ impl MediaStageCatalog for NetworkRuntimeCore {
         Ok(committed)
     }
 
+    async fn inspect_media_reclamation(
+        &self,
+        ticket: &MediaStageTicket,
+    ) -> Result<crate::media::MediaReclamationProposal, Error> {
+        self.verify_media_ticket(ticket)?;
+        if self.managed.is_some() || self.scheduler.is_some() {
+            return Err(invalid("managed authority reclamation is not enabled"));
+        }
+        // Exclusive authority snapshot, but no application mutation.
+        let mut tx = self.begin_authority(true).await?;
+        let prior = self
+            .media_stage_in_tx(&mut tx, ticket, false)
+            .await?
+            .ok_or_else(|| invalid("media reclamation target missing"))?;
+        let proposal = prior.reclamation_proposal(if tx.reclamation_marked() { 6 } else { 5 })?;
+        self.check_reclamation_cut(&mut tx, ticket).await?;
+        tx.commit().await?;
+        Ok(proposal)
+    }
+
+    async fn prepare_media_reclamation(
+        &self,
+        ticket: &MediaStageTicket,
+    ) -> Result<crate::media::MediaReclamationRecord, Error> {
+        self.verify_media_ticket(ticket)?;
+        if self.managed.is_some() || self.scheduler.is_some() {
+            return Err(invalid("managed authority reclamation is not enabled"));
+        }
+        let mut tx = self.begin_authority(true).await?;
+        let prior = self
+            .media_stage_in_tx(&mut tx, ticket, true)
+            .await?
+            .ok_or_else(|| invalid("media reclamation target missing"))?;
+        if let Some(record) = prior.reclamation() {
+            if !tx.reclamation_marked() {
+                return Err(invalid("unmarked reclamation record"));
+            }
+            let record = record.clone();
+            tx.commit().await?;
+            return Ok(record);
+        }
+        let next = prior.clone().prepare_reclamation()?;
+        self.check_reclamation_cut(&mut tx, ticket).await?;
+        sqlx::query("UPDATE nofy_runtime_authority_v1 SET version=6 WHERE slot=1 AND version=5")
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        tx.mark_reclamation();
+        self.update_media_stage(&mut tx, &prior, &next).await?;
+        let record = next
+            .reclamation()
+            .ok_or_else(|| invalid("native prepare missing record"))?
+            .clone();
+        tx.commit().await?;
+        Ok(record)
+    }
+
+    async fn confirm_media_reclamation(
+        &self,
+        permit: &crate::media::MediaReclamationPermit,
+    ) -> Result<crate::media::MediaReclamationRecord, Error> {
+        self.verify_media_ticket(permit.ticket())?;
+        if self.managed.is_some() || self.scheduler.is_some() {
+            return Err(invalid("managed authority reclamation is not enabled"));
+        }
+        let mut tx = self.begin().await?;
+        let version: i64 =
+            sqlx::query_scalar("SELECT version FROM nofy_runtime_authority_v1 WHERE slot=1")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_error)?;
+        if version != 6 {
+            return Err(invalid("media reclamation marker missing"));
+        }
+        let prior = self
+            .media_stage_in_tx(&mut tx, permit.ticket(), true)
+            .await?
+            .ok_or_else(|| invalid("media reclamation target missing"))?;
+        let next = prior.clone().confirm_reclamation(permit)?;
+        if prior != next {
+            self.update_media_stage(&mut tx, &prior, &next).await?;
+        }
+        let record = next
+            .reclamation()
+            .ok_or_else(|| invalid("native confirm missing record"))?
+            .clone();
+        tx.commit().await?;
+        Ok(record)
+    }
+
     async fn checkpoint_media_evidence(
         &self,
         key: &str,
@@ -485,32 +879,8 @@ impl MediaStageCatalog for NetworkRuntimeCore {
         &self,
         reference_id: &str,
     ) -> Result<crate::media::MediaHistoryAudit, Error> {
-        let mut audit = crate::media::MediaHistoryAudit::new(reference_id)?;
         let mut tx = self.begin().await?;
-        // Only identity columns are collected. Payloads are materialized
-        // one at a time, and a concurrent disappearance is an error.
-        let keys: Vec<String> = sqlx::query_scalar(
-            "SELECT original_key FROM nofy_runtime_checkpoints_v1 ORDER BY key_hash",
-        )
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(db_error)?;
-        for key in keys {
-            let cp = self
-                .load_checkpoint(&mut tx, &key, false)
-                .await?
-                .ok_or_else(|| invalid("history audit checkpoint disappeared"))?;
-            audit.checkpoint(&key, &cp)?;
-        }
-        let digests: Vec<String> =
-            sqlx::query_scalar("SELECT digest FROM nofy_runtime_history_blobs_v1 ORDER BY digest")
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(db_error)?;
-        for digest in digests {
-            let blob = self.history_blob(&mut tx, &digest).await?;
-            audit.chunk(&digest, &blob.decode()?)?;
-        }
+        let audit = self.history_audit_in_tx(&mut tx, reference_id).await?;
         tx.commit().await?;
         Ok(audit)
     }
@@ -624,6 +994,22 @@ mod tests {
             .unwrap();
         assert!(audit.matching_checkpoints.contains(&cold_key));
         assert!(!audit.matching_chunks.is_empty());
+        drop(reopened);
+        let store = NetworkRuntimeCore::connect(url).await.unwrap();
+        let authority = store.authority_identity().to_owned();
+        crate::media::reclamation_contract(store, authority, || async {
+            NetworkRuntimeCore::connect(url).await.unwrap()
+        })
+        .await;
+        let reopened = NetworkRuntimeCore::connect(url).await.unwrap();
+        let mut tx = reopened.begin().await.unwrap();
+        let version: i64 =
+            sqlx::query_scalar("SELECT version FROM nofy_runtime_authority_v1 WHERE slot=1")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(version, 6);
+        tx.commit().await.unwrap();
     }
 
     #[tokio::test]

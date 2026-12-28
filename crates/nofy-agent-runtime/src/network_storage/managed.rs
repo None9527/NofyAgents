@@ -351,6 +351,7 @@ impl NetworkRuntimeCore {
                 return Err(invalid("management command capacity exceeded"));
             }
         }
+        self.guard_reclaimed_action(tx, &action).await?;
         let stmt = self.query(
             concat!(
                 "INSERT INTO nofy_runtime_commands_v1(scope_hash,scope_ke",
@@ -572,6 +573,8 @@ impl NetworkRuntimeCore {
         if current.finished {
             return Err(invalid("management command already settled"));
         }
+        self.guard_reclaimed_outcome(tx, result.outcome.as_ref())
+            .await?;
         let identity = ActionReceiptIdentity {
             root_run_id: current.action.run_id.clone(),
             command_id: current.action.command_id.clone(),

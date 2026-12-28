@@ -47,6 +47,49 @@ async fn assert_logical(s: &LiveState, store: &dyn Checkpointer, key: &str, revi
         serde_json::to_value(&**s).unwrap()
     );
 }
+pub(crate) async fn assert_retired_media_delta(
+    handle: &RuntimeHandle,
+    reference: crate::media::MediaReference,
+) {
+    let key = format!("retired-native-delta-{}", reference.id());
+    let lease = handle
+        .acquire_lease(
+            key.clone(),
+            "reclamation-delta-fixture".into(),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    let store = handle.fenced_state(&lease).unwrap();
+    let mut state = LiveState::from(closed_state(100_000));
+    save(&mut state, &store, &key, None, false).await;
+    assert_eq!(state.seal.as_ref().unwrap().end(), 2);
+    let previous = store.load(&key).await.unwrap().unwrap();
+    state.append(Message::UserParts {
+        content: vec![crate::InputPart::Media { reference }],
+    });
+    *state.complete_mut() = false;
+    let write = state
+        .prepare_write(
+            &key,
+            Some(1),
+            2,
+            "native-history-test",
+            store.fencing_epoch(),
+        )
+        .unwrap();
+    assert!(write.is_incremental());
+    assert!(store.save_native(&key, Some(1), write).await.is_err());
+    let observed = store.load(&key).await.unwrap().unwrap();
+    assert_eq!(observed.revision, previous.revision);
+    assert_eq!(
+        serde_json::to_value(observed.state).unwrap(),
+        serde_json::to_value(previous.state).unwrap()
+    );
+    drop(store);
+    handle.release_lease(&lease).await.unwrap();
+}
+
 async fn exercise(handle: &RuntimeHandle, key: &str) {
     let lease = handle
         .acquire_lease(key.into(), "history-test".into(), Duration::from_secs(60))
@@ -270,7 +313,42 @@ async fn sqlite_native_history_catalog_profile() {
     assert!(segment_bytes >= 64 * 1024);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("profile.sqlite");
-    let handle = RuntimeHandle::erase(crate::durable::SqliteStore::open(&path).unwrap());
+    let backend = crate::durable::SqliteStore::open(&path).unwrap();
+    let reclamation_guard = std::env::var("NOFY_HISTORY_P1_RECLAMATION").as_deref() == Ok("1");
+    if reclamation_guard {
+        use crate::media::{
+            JobMediaOrigin, LocalMediaBlobStore, MediaStageCatalog, MediaStageCommand,
+            MediaStageTicket, stage_original_bytes,
+        };
+        let media = LocalMediaBlobStore::open(&dir.path().join("media")).unwrap();
+        let ticket = MediaStageTicket::fresh(
+            backend.logical_identity().into(),
+            "history-profile-fixture".into(),
+            JobMediaOrigin {
+                run_id: "history-profile".into(),
+                thread_id: "history-profile".into(),
+                attachment_index: 0,
+            },
+            "image/png".into(),
+        )
+        .unwrap();
+        stage_original_bytes(
+            &backend,
+            &media,
+            &ticket,
+            Box::pin(futures::stream::iter([Ok(vec![4, 5, 6])])),
+            None,
+        )
+        .await
+        .unwrap();
+        backend
+            .mutate_media_stage(&ticket, MediaStageCommand::Abandon)
+            .await
+            .unwrap();
+        let record = backend.prepare_media_reclamation(&ticket).await.unwrap();
+        assert!(!record.confirmed());
+    }
+    let handle = RuntimeHandle::erase(backend);
     let key = "history-p1";
     let lease = handle
         .acquire_lease(key.into(), "profile".into(), Duration::from_secs(600))
@@ -338,12 +416,16 @@ async fn sqlite_native_history_catalog_profile() {
         "SELECT (SELECT length(CAST(payload AS BLOB)) FROM agent_runtime_checkpoints WHERE key=?1), (SELECT count(*) FROM agent_runtime_history_nodes_v1), (SELECT sum(byte_len) FROM agent_runtime_history_blobs_v1)",
         [key], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
     assert!(count >= segments);
+    let authority_version: u32 = db
+        .query_row("SELECT version FROM agent_runtime_schema", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(authority_version, if reclamation_guard { 6 } else { 5 });
     samples.sort_unstable();
     println!(
         "history_catalog {}",
         serde_json::json!({"mib":mib,"segments":count,"root_bytes":size,"archived_bytes":archived,
         "p50_us":samples[4],"p95_us":samples[8],"samples_us":samples,"fixed_tail_bytes":1024,
-        "native_delta_commits":segments+9,"total_commits":segments+10,"full_reopen_verified":true,"note":"hot commit includes live tail snapshot, metadata identity checks and native CAS; full evidence read outside timer"})
+        "native_delta_commits":segments+9,"total_commits":segments+10,"full_reopen_verified":true,"authority_version":authority_version,"note":"hot commit includes live tail snapshot, metadata identity checks and native CAS; full evidence read outside timer"})
     );
 }
 

@@ -22,6 +22,7 @@ pub(in crate::supervisor) fn append_event(
         .ok_or_else(|| Error::Checkpoint("event cursor exhausted".into()))?;
     let cursor = u64::try_from(next_id).map_err(db_error)?;
     envelope.cursor = cursor;
+    crate::durable::media_stage::guard_reclaimed_event(tx, &envelope.event)?;
     let payload = serde_json::to_string(&envelope).map_err(db_error)?;
     let mut statement = tx
         .prepare_cached("INSERT INTO agent_runtime_events(id, root_id, payload) VALUES(?1, ?2, ?3)")
@@ -53,6 +54,7 @@ pub(in crate::supervisor) fn append_events_batch(
             .ok_or_else(|| Error::Checkpoint("event cursor exhausted".into()))?;
         let cursor = u64::try_from(next_id).map_err(db_error)?;
         envelope.cursor = cursor;
+        crate::durable::media_stage::guard_reclaimed_event(tx, &envelope.event)?;
         let payload = serde_json::to_string(&envelope).map_err(db_error)?;
         statement
             .execute(params![next_id, root_id, payload])
@@ -77,6 +79,7 @@ pub(in crate::supervisor) fn append_unique_event(
         .ok_or_else(|| Error::Checkpoint("event cursor exhausted".into()))?;
     let cursor = u64::try_from(next_id).map_err(db_error)?;
     envelope.cursor = cursor;
+    crate::durable::media_stage::guard_reclaimed_event(tx, &envelope.event)?;
     let payload = serde_json::to_string(&envelope).map_err(db_error)?;
     tx.execute(
         "INSERT INTO agent_runtime_events(id, root_id, event_key, digest, payload)
@@ -240,6 +243,7 @@ pub(super) fn begin_run_in_tx(
         }
     }
     let ledger_root = jobs::bind_session(tx, lease, &record, clock.now_ms())?;
+    crate::durable::media_stage::guard_reclaimed_outcome(tx, record.outcome.as_ref())?;
     let payload = serde_json::to_string(&record).map_err(db_error)?;
     tx.execute(
         "INSERT INTO agent_runtime_runs(id, thread_key, payload)
@@ -413,6 +417,7 @@ impl SqliteStore {
         self.transaction(move |tx| {
             let now = clock.now_ms();
             check_lease(tx, &lease, now)?;
+            crate::durable::media_stage::guard_reclaimed_outcome(tx, record.outcome.as_ref())?;
             let payload = serde_json::to_string(&record).map_err(db_error)?;
             let changed = tx
                 .execute(

@@ -401,6 +401,7 @@ impl NetworkRuntimeCore {
                 thread_id: thread,
                 composition,
             };
+            self.guard_reclaimed_reconciliation(&mut tx, &saved).await?;
             let stmt = self.query(
                 concat!(
                     "INSERT INTO nofy_runtime_reconciliations_v1(key_hash,ori",
