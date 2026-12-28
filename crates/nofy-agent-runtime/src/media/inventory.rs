@@ -87,7 +87,7 @@ impl MediaInventoryEntry {
             Observation::RetainUnknownWriter
         } else if self.indexed_unreleased_read || self.indexed_peer_offer {
             Observation::RetainReadOrPeer
-        } else if !self.verified_bytes.is_some_and(|n| n > 0) {
+        } else if self.verified_bytes.is_none_or(|n| n == 0) {
             Observation::RetainUnverifiedBytes
         } else {
             Observation::NeedsRootAudit
