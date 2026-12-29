@@ -284,7 +284,7 @@ def control_manifest_from_cases(cases):
     return [{"case":c["id"],"repo":c["repo"],"before":c["before"],"after_reference":c["after"],
         "parent":{p:digest(s) for p,s in c["parent"].items()},
         "fixed":{p:digest(s) for p,s in c["fixed"].items()},
-        "oracle":digest(c["oracle"]),"mutable":c["mutable"]} for c in cases]
+        "oracle":digest(c["oracle"]),"mutable":c["mutable"],**({"verifier_processes":c["verifier_processes"]} if "verifier_processes" in c else {})} for c in cases]
 
 
 def ops_control_manifest(logs):
@@ -316,7 +316,7 @@ def preflight(args, *, control_cases=None):
         for c in cases:
             for kind in ('parent','fixed'):
                 files=c[kind];eid=c['id']+'-'+kind
-                case={'id':eid,'tags':['offline-real-oracle'],'input':'Return VERIFIED. No changes.','workspace':{'files':files,'readonly_paths':sorted(files)},'assertions':{'expected_status':'completed'},'verifier':{'program':'python3','args':['-B','-I','-c','import sys;exec(compile("".join(sys.argv[1:]),"independent_verifier","exec"))']+[c['oracle'][j:j+1024] for j in range(0,len(c['oracle']),1024)],'timeout_ms':25000,'processes':'single'},'timeout_ms':120000}
+                case={'id':eid,'tags':['offline-real-oracle'],'input':'Return VERIFIED. No changes.','workspace':{'files':files,'readonly_paths':sorted(files)},'assertions':{'expected_status':'completed'},'verifier':{'program':'python3','args':['-B','-I','-c','import sys;exec(compile("".join(sys.argv[1:]),"independent_verifier","exec"))']+[c['oracle'][j:j+1024] for j in range(0,len(c['oracle']),1024)],'timeout_ms':25000,'processes':c.get('verifier_processes','single')},'timeout_ms':120000}
                 payload={'protocol':'nofy.eval/v1','eval_id':eid,'system':dep['system'],'program':'main','candidate_release':dep['release'],'cases':[case],'use_baseline_cache':False,'change_policy':{'allowed_modules':[],'forbid_floor_changes':[],'forbid_new_resources':False},'approval_policy':'auto_approve_effects','thresholds':{'min_pass_rate':1.0}}
                 client.expect_ok(client.eval_run(payload),eid)
                 rep,timeout=client.eval_poll_until_terminal(eid,timeout_sec=120)

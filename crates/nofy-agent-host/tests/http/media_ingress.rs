@@ -1876,3 +1876,6 @@ async fn real_qwen_normal_dialog_media_not_limited_by_compact_or_control_budget(
     navigation::lossless_normal_wire(true, true).await;
     navigation::lossless_normal_wire(true, false).await;
 }
+
+#[path = "media_ingress/c11_chart.rs"]
+mod c11_chart;

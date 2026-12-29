@@ -56,6 +56,8 @@ pub fn registry_with_generation_routes(
             grants,
         )?;
     let mut registry = ModuleRegistry::default();
+    #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+    c11_factory_snapshot("before_factory_construction");
     let http = nofy_agent_executors::declarative::HttpResourceFactory::new(
         credentials.identity(),
         Arc::new(HttpCredentials(credentials.clone())),
@@ -117,8 +119,17 @@ pub fn registry_with_generation_routes(
         Arc::new(RepeatStageFactory),
         Arc::new(TodoStageFactory),
     ];
+    #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+    c11_factory_snapshot("factories_constructed");
     for factory in factories {
+        #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+        let diagnostic_id =
+            std::env::var_os("NOFY_C11_FACTORY_PROFILE").map(|_| factory.descriptor().factory);
         registry.register_factory(factory)?;
+        #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+        if let Some(id) = diagnostic_id {
+            c11_factory_snapshot(&id);
+        }
     }
     Ok(registry)
 }
@@ -154,4 +165,78 @@ impl nofy_agent_executors::resources::CredentialProvider for HttpCredentials {
                 )
             })
     }
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+fn c11_factory_snapshot(label: &str) {
+    if std::env::var_os("NOFY_C11_FACTORY_PROFILE").is_none() {
+        return;
+    }
+    // SAFETY: glibc's allocator counters are thread-safe diagnostics.
+    let heap = unsafe { libc::mallinfo2() };
+    println!(
+        "c11_factory {}",
+        serde_json::json!({"stage":label,"allocated":heap.uordblks,"mapped":heap.hblkhd})
+    );
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+#[test]
+#[ignore = "explicit native factory startup allocation attribution"]
+fn c11_native_factory_registration_profile() {
+    assert!(std::env::var_os("NOFY_C11_FACTORY_PROFILE").is_some());
+    let credentials = Arc::new(
+        nofy_agent_runtime::credentials::EnvironmentCredentials::new(
+            "c11-factory",
+            "NOFY_C11_FACTORY_FIXTURE_",
+        )
+        .unwrap(),
+    );
+    let registry = registry(credentials).unwrap();
+    c11_factory_snapshot("registry_ready");
+    assert!(!registry.descriptors().is_empty());
+    drop(registry);
+    c11_factory_snapshot("registry_dropped");
+
+    // Diagnostic only: replace cache keys through ordinary registration.
+    // This does not alter the configured cache size or production policy.
+    struct Probe(usize);
+    impl ModuleFactory for Probe {
+        fn descriptor(&self) -> nofy_agent_runtime::registry::ModuleDescriptor {
+            nofy_agent_runtime::registry::ModuleDescriptor {
+                factory: format!("c11.probe.{}", self.0),
+                revision: "1".into(),
+                kind: nofy_agent_runtime::registry::ModuleKind::Prompt,
+                config_schema: serde_json::json!({
+                    "type":"object","properties":{"n":{"type":"integer","minimum":self.0}},
+                    "required":["n"],"additionalProperties":false
+                }),
+                input_schema: None,
+                output_schema: None,
+                required_capabilities: Default::default(),
+                dependencies: Default::default(),
+            }
+        }
+        fn build(
+            &self,
+            _: &serde_json::Value,
+            _: &std::collections::BTreeMap<String, nofy_agent_runtime::registry::ModuleInstance>,
+        ) -> std::result::Result<
+            nofy_agent_runtime::registry::ModuleInstance,
+            nofy_agent_runtime::Error,
+        > {
+            Err(nofy_agent_runtime::Error::Composition(
+                "diagnostic never builds a module".into(),
+            ))
+        }
+    }
+    let mut lightweight = ModuleRegistry::default();
+    for i in 0..40 {
+        lightweight.register_factory(Arc::new(Probe(i))).unwrap();
+        if matches!(i + 1, 8 | 16 | 32 | 40) {
+            c11_factory_snapshot(&format!("lightweight_registrations_{}", i + 1));
+        }
+    }
+    drop(lightweight);
+    c11_factory_snapshot("after_cache_rotation");
 }

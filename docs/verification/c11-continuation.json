@@ -1,0 +1,852 @@
+{
+  "protocol": "nofy.c11.continuation/v1",
+  "route_switch": {
+    "independent_artifacts_passed": 3,
+    "independent_artifacts_total": 3,
+    "physical_requests_settled": 16,
+    "cloud": {
+      "requests": 11,
+      "input_tokens": 232971,
+      "output_tokens": 6782
+    },
+    "local": {
+      "requests": 5,
+      "input_tokens": 118753,
+      "output_tokens": 3115
+    },
+    "hard_restarts_ms": [
+      334,
+      385
+    ],
+    "steer_events": 1,
+    "superseded_artifact_absent": true,
+    "human_gates": 0,
+    "tool_errors": 0,
+    "wall_ms": 58535
+  },
+  "chart": {
+    "source_commit": "3f457218fc716093fe53f6df8a5d5e6379d66346",
+    "original_sha256": "78c9ef3ffc8d93ae87941852425aa6d75f3ac74488728460b978a4fb96f5e4dc",
+    "original_bytes": 555317,
+    "artifacts_passed": 2,
+    "artifacts_total": 2,
+    "provider_tokens": 5152,
+    "provider_ms": [
+      566,
+      705
+    ],
+    "turn_ms": [
+      646,
+      840
+    ],
+    "checkpoint_base64": false,
+    "original_ref_retained": true,
+    "graceful_reopen": true,
+    "path": "native SDK leaf"
+  },
+  "software": {
+    "repo": "AFlow",
+    "parent": "5085e385d4c754022415f3d890b6f7ee4f8527e7",
+    "reference": "1877460379024daeb5964848887f9ad1d84ef0c0",
+    "original_verdict": "rejected",
+    "original_verifier_issue": "class extraction omitted candidate threading import",
+    "physical_requests_settled": 41,
+    "input_tokens": 2815823,
+    "output_tokens": 109080,
+    "wall_ms": 719661,
+    "tools": 57,
+    "tool_errors": 12,
+    "automatic_authorization_pauses": 45,
+    "human_gates": 0,
+    "paid_reruns": 0,
+    "offline_diagnostic_expected_outcomes": 4,
+    "offline_diagnostic_total": 4,
+    "candidate_identity": "successful-write-receipt reconstruction; final filesystem not archived",
+    "candidate_sha256": {
+      "scripts/operator.py": "a2d23326bf8a773bbf3f25d21b54778f8ab615e1c30ed270ad351a3ae7e95e35",
+      "metagpt_core/utils/sanitize.py": "1c8063f6b45dc01d1464e791221578dc6cde45daf059c36caa73a11103944041"
+    }
+  },
+  "startup_factory_profiles": [
+    [
+      {
+        "allocated": 46208,
+        "mapped": 0,
+        "stage": "before_factory_construction"
+      },
+      {
+        "allocated": 78160,
+        "mapped": 0,
+        "stage": "factories_constructed"
+      },
+      {
+        "allocated": 12061776,
+        "mapped": 0,
+        "stage": "prompt.static"
+      },
+      {
+        "allocated": 16273152,
+        "mapped": 0,
+        "stage": "tool.compose"
+      },
+      {
+        "allocated": 62857488,
+        "mapped": 0,
+        "stage": "session_policy.rules"
+      },
+      {
+        "allocated": 70364544,
+        "mapped": 0,
+        "stage": "context.rules"
+      },
+      {
+        "allocated": 70365792,
+        "mapped": 0,
+        "stage": "context.resource_status"
+      },
+      {
+        "allocated": 70373840,
+        "mapped": 0,
+        "stage": "tool.context_evidence"
+      },
+      {
+        "allocated": 70376000,
+        "mapped": 0,
+        "stage": "tool.media_image_region"
+      },
+      {
+        "allocated": 70376064,
+        "mapped": 0,
+        "stage": "binding.task_evidence"
+      },
+      {
+        "allocated": 70376352,
+        "mapped": 0,
+        "stage": "tool.task_experience"
+      },
+      {
+        "allocated": 86914144,
+        "mapped": 0,
+        "stage": "context.skills"
+      },
+      {
+        "allocated": 86925504,
+        "mapped": 0,
+        "stage": "tool.dynamic_assembly"
+      },
+      {
+        "allocated": 106339248,
+        "mapped": 0,
+        "stage": "tool.skills"
+      },
+      {
+        "allocated": 106342240,
+        "mapped": 0,
+        "stage": "binding.cwd"
+      },
+      {
+        "allocated": 106342304,
+        "mapped": 0,
+        "stage": "binding.model_journal"
+      },
+      {
+        "allocated": 122453792,
+        "mapped": 0,
+        "stage": "resource.model_connection"
+      },
+      {
+        "allocated": 122623328,
+        "mapped": 0,
+        "stage": "resource.model_connection_v2"
+      },
+      {
+        "allocated": 122626784,
+        "mapped": 0,
+        "stage": "model.programmed"
+      },
+      {
+        "allocated": 122637136,
+        "mapped": 0,
+        "stage": "model.image_fallback"
+      },
+      {
+        "allocated": 122644496,
+        "mapped": 0,
+        "stage": "model.context_fallback"
+      },
+      {
+        "allocated": 122691280,
+        "mapped": 0,
+        "stage": "model.fallback"
+      },
+      {
+        "allocated": 122762256,
+        "mapped": 0,
+        "stage": "model.router"
+      },
+      {
+        "allocated": 122785200,
+        "mapped": 0,
+        "stage": "resource.http"
+      },
+      {
+        "allocated": 142141568,
+        "mapped": 0,
+        "stage": "tool.http_connected"
+      },
+      {
+        "allocated": 142167488,
+        "mapped": 0,
+        "stage": "tool_source.http"
+      },
+      {
+        "allocated": 142188096,
+        "mapped": 0,
+        "stage": "resource.mcp_http"
+      },
+      {
+        "allocated": 142242496,
+        "mapped": 0,
+        "stage": "tool_source.mcp"
+      },
+      {
+        "allocated": 142247856,
+        "mapped": 0,
+        "stage": "hook.executor"
+      },
+      {
+        "allocated": 142256176,
+        "mapped": 0,
+        "stage": "resource.workflow"
+      },
+      {
+        "allocated": 142261136,
+        "mapped": 0,
+        "stage": "tool.workflow_connected"
+      },
+      {
+        "allocated": 142261504,
+        "mapped": 0,
+        "stage": "hook.workflow_connected"
+      },
+      {
+        "allocated": 142287568,
+        "mapped": 0,
+        "stage": "hook.subscription"
+      },
+      {
+        "allocated": 142305088,
+        "mapped": 0,
+        "stage": "event.producer"
+      },
+      {
+        "allocated": 142318672,
+        "mapped": 0,
+        "stage": "hook.owned_subscription"
+      },
+      {
+        "allocated": 142320016,
+        "mapped": 0,
+        "stage": "policy.tool_scope"
+      },
+      {
+        "allocated": 151395104,
+        "mapped": 0,
+        "stage": "policy.tool_rules"
+      },
+      {
+        "allocated": 151394736,
+        "mapped": 0,
+        "stage": "tool.agent_messages"
+      },
+      {
+        "allocated": 151386288,
+        "mapped": 0,
+        "stage": "policy.on_tools"
+      },
+      {
+        "allocated": 151331712,
+        "mapped": 0,
+        "stage": "runtime.recipe"
+      },
+      {
+        "allocated": 162958352,
+        "mapped": 0,
+        "stage": "stage.literal"
+      },
+      {
+        "allocated": 162959136,
+        "mapped": 0,
+        "stage": "stage.length"
+      },
+      {
+        "allocated": 162965408,
+        "mapped": 0,
+        "stage": "stage.repeat"
+      },
+      {
+        "allocated": 162959584,
+        "mapped": 0,
+        "stage": "stage.todo"
+      },
+      {
+        "allocated": 162959584,
+        "mapped": 0,
+        "stage": "registry_ready"
+      },
+      {
+        "allocated": 162498768,
+        "mapped": 0,
+        "stage": "registry_dropped"
+      },
+      {
+        "allocated": 162225904,
+        "mapped": 0,
+        "stage": "lightweight_registrations_8"
+      },
+      {
+        "allocated": 162045840,
+        "mapped": 0,
+        "stage": "lightweight_registrations_16"
+      },
+      {
+        "allocated": 162035360,
+        "mapped": 0,
+        "stage": "lightweight_registrations_32"
+      },
+      {
+        "allocated": 162058368,
+        "mapped": 0,
+        "stage": "lightweight_registrations_40"
+      },
+      {
+        "allocated": 161954032,
+        "mapped": 0,
+        "stage": "after_cache_rotation"
+      }
+    ],
+    [
+      {
+        "allocated": 46208,
+        "mapped": 0,
+        "stage": "before_factory_construction"
+      },
+      {
+        "allocated": 78160,
+        "mapped": 0,
+        "stage": "factories_constructed"
+      },
+      {
+        "allocated": 12061776,
+        "mapped": 0,
+        "stage": "prompt.static"
+      },
+      {
+        "allocated": 16273152,
+        "mapped": 0,
+        "stage": "tool.compose"
+      },
+      {
+        "allocated": 62857488,
+        "mapped": 0,
+        "stage": "session_policy.rules"
+      },
+      {
+        "allocated": 70364544,
+        "mapped": 0,
+        "stage": "context.rules"
+      },
+      {
+        "allocated": 70365792,
+        "mapped": 0,
+        "stage": "context.resource_status"
+      },
+      {
+        "allocated": 70373840,
+        "mapped": 0,
+        "stage": "tool.context_evidence"
+      },
+      {
+        "allocated": 70376000,
+        "mapped": 0,
+        "stage": "tool.media_image_region"
+      },
+      {
+        "allocated": 70376064,
+        "mapped": 0,
+        "stage": "binding.task_evidence"
+      },
+      {
+        "allocated": 70376352,
+        "mapped": 0,
+        "stage": "tool.task_experience"
+      },
+      {
+        "allocated": 86914144,
+        "mapped": 0,
+        "stage": "context.skills"
+      },
+      {
+        "allocated": 86925504,
+        "mapped": 0,
+        "stage": "tool.dynamic_assembly"
+      },
+      {
+        "allocated": 106339248,
+        "mapped": 0,
+        "stage": "tool.skills"
+      },
+      {
+        "allocated": 106342240,
+        "mapped": 0,
+        "stage": "binding.cwd"
+      },
+      {
+        "allocated": 106342304,
+        "mapped": 0,
+        "stage": "binding.model_journal"
+      },
+      {
+        "allocated": 122453792,
+        "mapped": 0,
+        "stage": "resource.model_connection"
+      },
+      {
+        "allocated": 122623328,
+        "mapped": 0,
+        "stage": "resource.model_connection_v2"
+      },
+      {
+        "allocated": 122626784,
+        "mapped": 0,
+        "stage": "model.programmed"
+      },
+      {
+        "allocated": 122637136,
+        "mapped": 0,
+        "stage": "model.image_fallback"
+      },
+      {
+        "allocated": 122644496,
+        "mapped": 0,
+        "stage": "model.context_fallback"
+      },
+      {
+        "allocated": 122691280,
+        "mapped": 0,
+        "stage": "model.fallback"
+      },
+      {
+        "allocated": 122762256,
+        "mapped": 0,
+        "stage": "model.router"
+      },
+      {
+        "allocated": 122785200,
+        "mapped": 0,
+        "stage": "resource.http"
+      },
+      {
+        "allocated": 142141568,
+        "mapped": 0,
+        "stage": "tool.http_connected"
+      },
+      {
+        "allocated": 142167488,
+        "mapped": 0,
+        "stage": "tool_source.http"
+      },
+      {
+        "allocated": 142188096,
+        "mapped": 0,
+        "stage": "resource.mcp_http"
+      },
+      {
+        "allocated": 142242496,
+        "mapped": 0,
+        "stage": "tool_source.mcp"
+      },
+      {
+        "allocated": 142247856,
+        "mapped": 0,
+        "stage": "hook.executor"
+      },
+      {
+        "allocated": 142256176,
+        "mapped": 0,
+        "stage": "resource.workflow"
+      },
+      {
+        "allocated": 142261136,
+        "mapped": 0,
+        "stage": "tool.workflow_connected"
+      },
+      {
+        "allocated": 142261504,
+        "mapped": 0,
+        "stage": "hook.workflow_connected"
+      },
+      {
+        "allocated": 142287568,
+        "mapped": 0,
+        "stage": "hook.subscription"
+      },
+      {
+        "allocated": 142305088,
+        "mapped": 0,
+        "stage": "event.producer"
+      },
+      {
+        "allocated": 142318672,
+        "mapped": 0,
+        "stage": "hook.owned_subscription"
+      },
+      {
+        "allocated": 142320016,
+        "mapped": 0,
+        "stage": "policy.tool_scope"
+      },
+      {
+        "allocated": 151395104,
+        "mapped": 0,
+        "stage": "policy.tool_rules"
+      },
+      {
+        "allocated": 151394736,
+        "mapped": 0,
+        "stage": "tool.agent_messages"
+      },
+      {
+        "allocated": 151386288,
+        "mapped": 0,
+        "stage": "policy.on_tools"
+      },
+      {
+        "allocated": 151331712,
+        "mapped": 0,
+        "stage": "runtime.recipe"
+      },
+      {
+        "allocated": 162958352,
+        "mapped": 0,
+        "stage": "stage.literal"
+      },
+      {
+        "allocated": 162959136,
+        "mapped": 0,
+        "stage": "stage.length"
+      },
+      {
+        "allocated": 162965408,
+        "mapped": 0,
+        "stage": "stage.repeat"
+      },
+      {
+        "allocated": 162959584,
+        "mapped": 0,
+        "stage": "stage.todo"
+      },
+      {
+        "allocated": 162959584,
+        "mapped": 0,
+        "stage": "registry_ready"
+      },
+      {
+        "allocated": 162498768,
+        "mapped": 0,
+        "stage": "registry_dropped"
+      },
+      {
+        "allocated": 162225904,
+        "mapped": 0,
+        "stage": "lightweight_registrations_8"
+      },
+      {
+        "allocated": 162045840,
+        "mapped": 0,
+        "stage": "lightweight_registrations_16"
+      },
+      {
+        "allocated": 162035360,
+        "mapped": 0,
+        "stage": "lightweight_registrations_32"
+      },
+      {
+        "allocated": 162058368,
+        "mapped": 0,
+        "stage": "lightweight_registrations_40"
+      },
+      {
+        "allocated": 161954032,
+        "mapped": 0,
+        "stage": "after_cache_rotation"
+      }
+    ],
+    [
+      {
+        "allocated": 46208,
+        "mapped": 0,
+        "stage": "before_factory_construction"
+      },
+      {
+        "allocated": 78160,
+        "mapped": 0,
+        "stage": "factories_constructed"
+      },
+      {
+        "allocated": 12061776,
+        "mapped": 0,
+        "stage": "prompt.static"
+      },
+      {
+        "allocated": 16273152,
+        "mapped": 0,
+        "stage": "tool.compose"
+      },
+      {
+        "allocated": 62857488,
+        "mapped": 0,
+        "stage": "session_policy.rules"
+      },
+      {
+        "allocated": 70364544,
+        "mapped": 0,
+        "stage": "context.rules"
+      },
+      {
+        "allocated": 70365792,
+        "mapped": 0,
+        "stage": "context.resource_status"
+      },
+      {
+        "allocated": 70373840,
+        "mapped": 0,
+        "stage": "tool.context_evidence"
+      },
+      {
+        "allocated": 70376000,
+        "mapped": 0,
+        "stage": "tool.media_image_region"
+      },
+      {
+        "allocated": 70376064,
+        "mapped": 0,
+        "stage": "binding.task_evidence"
+      },
+      {
+        "allocated": 70376352,
+        "mapped": 0,
+        "stage": "tool.task_experience"
+      },
+      {
+        "allocated": 86914144,
+        "mapped": 0,
+        "stage": "context.skills"
+      },
+      {
+        "allocated": 86925504,
+        "mapped": 0,
+        "stage": "tool.dynamic_assembly"
+      },
+      {
+        "allocated": 106339248,
+        "mapped": 0,
+        "stage": "tool.skills"
+      },
+      {
+        "allocated": 106342240,
+        "mapped": 0,
+        "stage": "binding.cwd"
+      },
+      {
+        "allocated": 106342304,
+        "mapped": 0,
+        "stage": "binding.model_journal"
+      },
+      {
+        "allocated": 122453792,
+        "mapped": 0,
+        "stage": "resource.model_connection"
+      },
+      {
+        "allocated": 122623328,
+        "mapped": 0,
+        "stage": "resource.model_connection_v2"
+      },
+      {
+        "allocated": 122626784,
+        "mapped": 0,
+        "stage": "model.programmed"
+      },
+      {
+        "allocated": 122637136,
+        "mapped": 0,
+        "stage": "model.image_fallback"
+      },
+      {
+        "allocated": 122644496,
+        "mapped": 0,
+        "stage": "model.context_fallback"
+      },
+      {
+        "allocated": 122691280,
+        "mapped": 0,
+        "stage": "model.fallback"
+      },
+      {
+        "allocated": 122762256,
+        "mapped": 0,
+        "stage": "model.router"
+      },
+      {
+        "allocated": 122785200,
+        "mapped": 0,
+        "stage": "resource.http"
+      },
+      {
+        "allocated": 142141568,
+        "mapped": 0,
+        "stage": "tool.http_connected"
+      },
+      {
+        "allocated": 142167488,
+        "mapped": 0,
+        "stage": "tool_source.http"
+      },
+      {
+        "allocated": 142188096,
+        "mapped": 0,
+        "stage": "resource.mcp_http"
+      },
+      {
+        "allocated": 142242496,
+        "mapped": 0,
+        "stage": "tool_source.mcp"
+      },
+      {
+        "allocated": 142247856,
+        "mapped": 0,
+        "stage": "hook.executor"
+      },
+      {
+        "allocated": 142256176,
+        "mapped": 0,
+        "stage": "resource.workflow"
+      },
+      {
+        "allocated": 142261136,
+        "mapped": 0,
+        "stage": "tool.workflow_connected"
+      },
+      {
+        "allocated": 142261504,
+        "mapped": 0,
+        "stage": "hook.workflow_connected"
+      },
+      {
+        "allocated": 142287568,
+        "mapped": 0,
+        "stage": "hook.subscription"
+      },
+      {
+        "allocated": 142305088,
+        "mapped": 0,
+        "stage": "event.producer"
+      },
+      {
+        "allocated": 142318672,
+        "mapped": 0,
+        "stage": "hook.owned_subscription"
+      },
+      {
+        "allocated": 142320016,
+        "mapped": 0,
+        "stage": "policy.tool_scope"
+      },
+      {
+        "allocated": 151395104,
+        "mapped": 0,
+        "stage": "policy.tool_rules"
+      },
+      {
+        "allocated": 151394736,
+        "mapped": 0,
+        "stage": "tool.agent_messages"
+      },
+      {
+        "allocated": 151386288,
+        "mapped": 0,
+        "stage": "policy.on_tools"
+      },
+      {
+        "allocated": 151331712,
+        "mapped": 0,
+        "stage": "runtime.recipe"
+      },
+      {
+        "allocated": 162958352,
+        "mapped": 0,
+        "stage": "stage.literal"
+      },
+      {
+        "allocated": 162959136,
+        "mapped": 0,
+        "stage": "stage.length"
+      },
+      {
+        "allocated": 162965408,
+        "mapped": 0,
+        "stage": "stage.repeat"
+      },
+      {
+        "allocated": 162959584,
+        "mapped": 0,
+        "stage": "stage.todo"
+      },
+      {
+        "allocated": 162959584,
+        "mapped": 0,
+        "stage": "registry_ready"
+      },
+      {
+        "allocated": 162498768,
+        "mapped": 0,
+        "stage": "registry_dropped"
+      },
+      {
+        "allocated": 162225904,
+        "mapped": 0,
+        "stage": "lightweight_registrations_8"
+      },
+      {
+        "allocated": 162045840,
+        "mapped": 0,
+        "stage": "lightweight_registrations_16"
+      },
+      {
+        "allocated": 162035360,
+        "mapped": 0,
+        "stage": "lightweight_registrations_32"
+      },
+      {
+        "allocated": 162058400,
+        "mapped": 0,
+        "stage": "lightweight_registrations_40"
+      },
+      {
+        "allocated": 161954064,
+        "mapped": 0,
+        "stage": "after_cache_rotation"
+      }
+    ]
+  ],
+  "retained_samples": {
+    "allocator": "jemalloc",
+    "sample_counts_executable_frames": 1196,
+    "validator_for_nofy_schema": 1187,
+    "build_validator": 1189,
+    "compiler_compile": 1193,
+    "native_registry_registration": 1173,
+    "upstream_issue": "https://github.com/Stranger6667/jsonschema/issues/1125"
+  }
+}

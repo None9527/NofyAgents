@@ -193,3 +193,107 @@ including any shared per-process initialization, before selecting a fix.
 Current stage is measurement/real workload expansion only. Software
 repair and multimodal chains, in-flight steer, and model crossover
 remain outstanding. No production optimization has been claimed.
+
+## C11.1 continuation: real route switch and software calibration
+
+The same pinned real CI snapshot was reused for **different evidence
+comparison contracts**, not claimed as a fresh unseen corpus. A
+three-goal official Main Agent chain explicitly pinned paid cloud
+release A, local Qwen4-35B-A3B release B, then A again; two actual
+SIGKILL Host restarts before B and the final A took 334 / 385 ms.
+During B the independently observed gateway ledger recorded an admitted
+physical request; only then was a correction sent to compare the
+candidate baseline rather than main. Its HTTP receipt succeeded and
+one steer event was observed in the run. The superseded output was
+absent, all three independent artifacts matched exactly, source and
+prior artifacts remained byte-identical and the session ID was stable.
+
+16/16 physical requests settled and all matched native confirmed usage:
+11 cloud (232,971 input / 6,782 output), five local (118,753 input /
+3,115 output). No human gate, tool error or accounting mismatch; total
+task wall 58.535 s (overlapped with an independent real software run
+and the start of test compilation, not a controlled latency benchmark).
+This is real provider crossover and live goal correction, not merely a
+synthetic stream. There is no evidence here for an automatic switching
+policy or an RSI improvement.
+
+The new AFlow software task was frozen on historical parent
+5085e385d4c754022415f3d890b6f7ee4f8527e7 and reference
+1877460379024daeb5964848887f9ad1d84ef0c0. It requires repairing the
+Programmer pool protocol (reuse, timeout response, broken pool recovery)
+and adding the original project sanitizer module with AST dependency
+reachability behavior. First native tree preflight rejected both
+parent and reference: allowed process-tree execution correctly denied
+Python asyncio socketpair under network-denied sandbox. No model was
+called and no isolation exception was introduced. That negative result
+is retained. A revised deterministic executor-protocol double executes
+the actual candidate's class methods without network/socketpair, and
+executes actual sanitizer behavior. Native isolated parent rejected
+specifically with POOL_NOT_REUSED; reference passed. This calibrates
+the scoped historical software behavior, **not** OS process
+termination or unrestricted asyncio. Paid repair was admitted once
+after this calibration, with no hidden source/reference/verifier
+placed in the candidate workspace.
+
+### Independent acceptance and software postmortem
+
+The software run settled all 41 paid physical requests (2,815,823 input
+and 109,080 output tokens), 719.661 seconds wall time, 57 tools and
+12 tool errors. Forty-five automatic authorization pauses did not
+require a human. The original independent verdict remains rejected:
+the verifier extracted the candidate class without its newly added
+standard-library threading import. Rather than replay the paid run,
+the exact successful write receipts were reconstructed and their
+before/after SHA-256 and lengths verified. The revised whole-module
+oracle was independently calibrated on the original defective parent,
+upstream fix and reconstructed candidate, with 4/4 expected outcomes.
+This establishes scoped offline behavioral correctness for the
+receipt-reconstructed source, not an assertion about a final archived
+filesystem snapshot or actual child-process termination. The original
+failed verdict and all negative preflights remain intact. There were
+11 distinct tool-failure argument sets and no exact failed-argument
+repeat. The run exposed expensive trial-and-error around native
+environment capabilities and local verification, not evidence for a
+fixed model-call or context cap.
+
+### Real original-image continuity
+
+The native SDK leaf route received an actual 555,317-byte AFlow
+performance chart (source commit 3f457218fc716093fe53f6df8a5d5e6379d66346,
+SHA-256 78c9ef3ffc8d93ae87941852425aa6d75f3ac74488728460b978a4fb96f5e4dc)
+in each of two local Qwen4 calls, separated by graceful Host rebuild
+and store reopen. Exact independent semantic artifacts passed 2/2;
+the original reference remained present and the checkpoint contained
+no Base64. The relay observed the entire original exactly once per
+request, HTTP 200, 5,152 provider-reported tokens total, provider
+566/705 ms and whole-turn 646/840 ms. This is the native SDK path,
+not a claim about automatic Main Agent image selection or physical
+ledger reconciliation.
+
+### Startup allocated-memory attribution
+
+Three independent native-factory diagnostics attributed approximately
+155 MiB of allocator-reported live allocations to factory registration;
+constructing the factories before registration was negligible. The
+largest individual increments included session policy (~44 MiB),
+HTTP-connected tools (~18 MiB), skills tools (~18 MiB), context skills
+(~16 MiB) and model connection (~15 MiB). Dropping the registry and
+registering 40 distinct lightweight schemas to rotate the existing
+32-entry validator cache retained nearly all allocations
+(162,498,768 -> 161,954,032 measured bytes after rotation, ~0.52 MiB).
+This rules out cache entries alone as the dominant allocation source.
+
+An isolated Linux release test with jemalloc sampled retained
+allocations and symbolized executable stack frames. Of 1,196 sampled
+allocation counts with executable frames, 1,187 include
+jsonschema::validator_for/Nofy schema compilation, 1,189 include
+build_validator, 1,193 include recursive compiler::compile and 1,173
+include native registry registration. This is strong attribution to
+the dependency's recursive metaschema construction path, not a
+byte-exact allocation census or proof that every allocation is leaked.
+A similar upstream recursive validator leak is documented by the
+maintainer in [issue #1125](https://github.com/Stranger6667/jsonschema/issues/1125)
+and [0.46.3 release](https://github.com/Stranger6667/jsonschema/releases/tag/rust-v0.46.3).
+Compare candidate versions and their actual validation semantics before
+changing the workspace dependency. Do not lower context budgets,
+turn limits or cache capacity to mask retained allocator objects.
