@@ -76,6 +76,8 @@ pub enum MediaRetentionObservation {
     RetainUnverifiedBytes,
     NeedsRootAudit,
     ReclamationPending,
+    /// Historical successful adapter acknowledgement, not current
+    /// filesystem absence or released disk allocation after storage recovery.
     Reclaimed,
 }
 

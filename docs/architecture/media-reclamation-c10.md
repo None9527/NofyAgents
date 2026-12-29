@@ -170,3 +170,29 @@ v6 median-of-run-p95 ratio 100/1 MiB is 1.05x and the root size is unchanged
 relative to v5 at equal history size. No observed full-history cost in the
 ordinary delta hot path. The explicit maintenance sweep remains cold and
 intentionally conservative. Network/platform acceptance follows in CI.
+
+
+### Post-confirmation storage recovery boundary
+
+Unix local deletion synchronizes the containing directory before returning
+success; Windows currently has no equivalent namespace flush for
+`remove_file` (the existing `sync_directory` is a no-op on Windows, as
+write-through rename is handled separately). Confirmation is historical
+adapter success; inventory's Reclaimed state is not fresh physical absence
+or proof of power-loss durability. Explicit trusted re-reconciliation now
+always reasserts delete against the exact non-reused original incarnation,
+even after confirmed ACK, propagating adapter sharing or permission failures
+rather than returning historical success as current absence. No automatic
+production sweep is enabled. A disposable fixture restores the old
+namespace entry after confirmation, re-reconciles the exact tombstone and
+checks that the equal-content new incarnation remains readable. The native
+Windows fixture also holds a non-delete-sharing handle and checks that the
+retry fails until that handle closes. This fault injection models a
+surviving metadata acknowledgement with a rolled-back namespace; it is not
+an actual power interruption or proof of Windows storage durability.
+
+Local revalidation on WSL: media lifecycle targeted 6/6, strict
+all-targets/all-features Clippy passed, Runtime + Host all-features
+860 passed / 0 failed / 82 ignored over 61 suites. The synthetic
+post-confirmation namespace restoration was exercised on SQLite here;
+PostgreSQL/MySQL and the native Windows sharing test remain CI gates.

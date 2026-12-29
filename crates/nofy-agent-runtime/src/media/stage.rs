@@ -1127,12 +1127,17 @@ pub async fn reclaim_abandoned_media(
     if record.permit().ticket() != ticket {
         return Err(conflict("native reclamation target changed"));
     }
-    if record.confirmed() {
-        return Ok(record);
-    }
+    // A persisted confirmation certifies a previous successful adapter
+    // operation, not a fresh observation of absence after storage recovery.
+    // In particular, Windows namespace removal has no directory-fsync
+    // equivalent in this adapter. Explicit retries must reassert deletion
+    // against the exact non-reused incarnation even after confirmation.
     backend
         .delete_incarnation(record.permit().ticket().incarnation())
         .await?;
+    if record.confirmed() {
+        return Ok(record);
+    }
     catalog.confirm_media_reclamation(record.permit()).await
 }
 

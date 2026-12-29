@@ -614,11 +614,55 @@ where
         .unwrap();
     assert!(confirmed.confirmed());
     assert_eq!(confirmed.permit(), pending.permit());
+    // Fault-inject a namespace rollback *after* the durable confirmation.
+    // This is not a physical power-loss test: restore exactly the private
+    // fixture's old file, as a filesystem recovery could do, then retry.
+    let old_path = dir
+        .path()
+        .join("media")
+        .join(format!("{}.blob", old.incarnation().as_str()));
+    let mut restored_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&old_path)
+        .unwrap();
+    std::io::Write::write_all(&mut restored_file, &payload).unwrap();
+    restored_file.sync_all().unwrap();
+    drop(restored_file);
+    assert!(old_path.is_file());
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Deliberately disallow FILE_SHARE_DELETE. A blocked physical
+        // reconciliation must report failure even with a historical ACK.
+        let hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(&old_path)
+            .unwrap();
+        assert!(
+            reclaim_abandoned_media(&catalog, &resolver, &old)
+                .await
+                .is_err()
+        );
+        assert!(old_path.is_file());
+        drop(hold);
+    }
     assert_eq!(
         reclaim_abandoned_media(&catalog, &resolver, &old)
             .await
             .unwrap(),
         confirmed
+    );
+    assert!(!old_path.exists());
+    assert_eq!(
+        catalog
+            .media_stage(&old)
+            .await
+            .unwrap()
+            .unwrap()
+            .reclamation(),
+        Some(&confirmed)
     );
     let actual = storage
         .read_range(&fresh_blob, 0..payload.len() as u64)
