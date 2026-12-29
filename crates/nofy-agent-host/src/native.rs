@@ -56,7 +56,7 @@ pub fn registry_with_generation_routes(
             grants,
         )?;
     let mut registry = ModuleRegistry::default();
-    #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+    #[cfg(test)]
     c11_factory_snapshot("before_factory_construction");
     let http = nofy_agent_executors::declarative::HttpResourceFactory::new(
         credentials.identity(),
@@ -119,14 +119,14 @@ pub fn registry_with_generation_routes(
         Arc::new(RepeatStageFactory),
         Arc::new(TodoStageFactory),
     ];
-    #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+    #[cfg(test)]
     c11_factory_snapshot("factories_constructed");
     for factory in factories {
-        #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+        #[cfg(test)]
         let diagnostic_id =
             std::env::var_os("NOFY_C11_FACTORY_PROFILE").map(|_| factory.descriptor().factory);
         registry.register_factory(factory)?;
-        #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+        #[cfg(test)]
         if let Some(id) = diagnostic_id {
             c11_factory_snapshot(&id);
         }
@@ -167,23 +167,27 @@ impl nofy_agent_executors::resources::CredentialProvider for HttpCredentials {
     }
 }
 
-#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+#[cfg(test)]
 fn c11_factory_snapshot(label: &str) {
     if std::env::var_os("NOFY_C11_FACTORY_PROFILE").is_none() {
         return;
     }
-    // SAFETY: glibc's allocator counters are thread-safe diagnostics.
-    let heap = unsafe { libc::mallinfo2() };
+    let heap = nofy_tty_utils::diagnostics::allocator_counters()
+        .expect("the explicit profiling test requires allocator counters");
     println!(
         "c11_factory {}",
-        serde_json::json!({"stage":label,"allocated":heap.uordblks,"mapped":heap.hblkhd})
+        serde_json::json!({"stage":label,"allocated":heap.allocated,"mapped":heap.mapped})
     );
 }
 
-#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+#[cfg(test)]
 #[test]
 #[ignore = "explicit native factory startup allocation attribution"]
 fn c11_native_factory_registration_profile() {
+    if let Err(reason) = nofy_tty_utils::diagnostics::allocator_counters() {
+        nofy_test_support::skip("allocator_counters", &reason.to_string());
+        return;
+    }
     assert!(std::env::var_os("NOFY_C11_FACTORY_PROFILE").is_some());
     let credentials = Arc::new(
         nofy_agent_runtime::credentials::EnvironmentCredentials::new(

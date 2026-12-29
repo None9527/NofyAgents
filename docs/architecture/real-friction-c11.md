@@ -405,3 +405,33 @@ remains the subsequent release gate. No arbitrary constraints were
 added to media, model, context or tool execution, and no paid
 software case was rerun. The original software rejection and later
 receipt-reconstructed diagnostic remain separately recorded.
+
+### Cross-platform release-gate correction
+
+The first GitHub verification of ba7b295e exposed one genuine
+release-gate issue: tests and L1–L4 replay passed, but
+`verify-platform-welds.py` rejected Linux/GNU-only diagnostic
+instrumentation and direct glibc calls in Host/Server. This was
+a platform-boundary violation in the performance probes, not a
+failure in the Schema upgrade or a reason to relax the architectural
+gate. Two independent macOS jobs also had no steps or logs after
+runner cancellation; that is not evidence of a code error.
+
+The diagnostic process counters, resident memory readings and
+explicit experimental allocator trim now live behind the existing
+`nofy-tty-utils::diagnostics` platform layer, enabled via dev
+dependencies. Host/Server tests request those capabilities rather
+than compile away on non-Linux systems. Unavailable counters report
+an explicit unsupported error and tests emit a visible skip. The
+original measurement semantics and evidence are retained; no
+production Host registration policy, limits, model behavior,
+dependency whitelist or platform baseline was changed.
+
+Local correction verification: all-target/all-feature workspace check,
+strict workspace Clippy, framework dependency boundaries, lint ratchets
+and platform weld ratchets passed. Four explicit diagnostic test
+cases (platform capability, registry, isolated Host, isolated Schema)
+passed, using the debug test profile to verify measurement availability
+and semantics; these are not replacements for the original release A/B
+performance figures. Cross-platform CI on the correction itself is
+the next independent release gate.

@@ -1,5 +1,4 @@
 //! C11 isolated startup attribution. Not a production allocator policy.
-#![cfg(all(target_os = "linux", target_env = "gnu"))]
 
 use nofy_agent_host::{
     auth::{Authorizer, Scope},
@@ -10,40 +9,25 @@ use nofy_server::{ServerBuilder, WORKER_STACK_BYTES};
 use serde_json::json;
 use std::{path::PathBuf, sync::Arc, time::Instant};
 
+fn require_memory_diagnostics() -> bool {
+    use nofy_tty_utils::diagnostics::{allocator_counters, resident_memory};
+    if let Err(reason) = allocator_counters().and_then(|_| resident_memory()) {
+        nofy_test_support::skip("allocator_and_resident_memory", &reason.to_string());
+        return false;
+    }
+    true
+}
+
 fn snapshot(stage: &str, started: Instant) {
-    // SAFETY: glibc provides a thread-safe read-only allocator diagnostic.
-    // These counters are implementation-specific; do not treat them as
-    // a complete inventory of all mapped or live memory.
-    let heap = unsafe { libc::mallinfo2() };
-    let status = std::fs::read_to_string("/proc/self/status").unwrap();
-    let resident: std::collections::BTreeMap<_, _> = status
-        .lines()
-        .filter_map(|line| {
-            let (key, rest) = line.split_once(':')?;
-            matches!(
-                key,
-                "VmRSS" | "VmHWM" | "VmSize" | "RssAnon" | "RssFile" | "RssShmem"
-            )
-            .then(|| {
-                (
-                    key,
-                    rest.split_whitespace()
-                        .next()
-                        .unwrap()
-                        .parse::<u64>()
-                        .unwrap()
-                        * 1024,
-                )
-            })
-        })
-        .collect();
+    let heap = nofy_tty_utils::diagnostics::allocator_counters().unwrap();
+    let resident = nofy_tty_utils::diagnostics::resident_memory().unwrap();
     println!(
         "c11_idle {}",
         json!({
             "stage":stage,"elapsed_us":started.elapsed().as_micros() as u64,
             "resident_bytes":resident,
-            "glibc_reported":{"arena":heap.arena,"allocated":heap.uordblks,
-                "free_blocks":heap.fordblks,"mapped":heap.hblkhd}
+            "glibc_reported":{"arena":heap.arena,"allocated":heap.allocated,
+                "free_blocks":heap.free_blocks,"mapped":heap.mapped}
         })
     );
 }
@@ -51,6 +35,9 @@ fn snapshot(stage: &str, started: Instant) {
 #[test]
 #[ignore = "manual isolated startup allocation profile; never applies allocator tuning to production"]
 fn c11_idle_host_attribution() {
+    if !require_memory_diagnostics() {
+        return;
+    }
     let mode = std::env::var("NOFY_C11_IDLE_MODE").unwrap_or_else(|_| "full".into());
     assert!(matches!(
         mode.as_str(),
@@ -98,8 +85,7 @@ fn c11_idle_host_attribution() {
                 // This is a diagnostic, not a proposed runtime trim call.
                 // The allocator can only return unused pages; all Host and
                 // router objects remain alive through the next snapshot.
-                // SAFETY: glibc's process-global malloc_trim is thread-safe.
-                let _ = unsafe { libc::malloc_trim(0) };
+                let _ = nofy_tty_utils::diagnostics::trim_unused_allocator_pages().unwrap();
                 snapshot("after_diagnostic_trim", begin);
                 assert!(host.state_dir().is_dir());
                 host.shutdown();
@@ -113,6 +99,9 @@ fn c11_idle_host_attribution() {
 #[test]
 #[ignore = "manual validator retained-allocation attribution"]
 fn c11_schema_validator_retention() {
+    if !require_memory_diagnostics() {
+        return;
+    }
     let begin = Instant::now();
     let mode = std::env::var("NOFY_C11_SCHEMA_MODE").unwrap_or_else(|_| "minimal".into());
     assert!(matches!(mode.as_str(), "minimal" | "native"));
@@ -168,8 +157,7 @@ fn c11_schema_validator_retention() {
     std::hint::black_box(&validators);
     drop(validators);
     snapshot("validators_dropped", begin);
-    // SAFETY: diagnostic in independent Linux/GNU test process; no live
-    // Host uses this as an allocator policy.
-    let _ = unsafe { libc::malloc_trim(0) };
+    // Diagnostic in independent test process; no live Host uses this as policy.
+    let _ = nofy_tty_utils::diagnostics::trim_unused_allocator_pages().unwrap();
     snapshot("validators_dropped_trim", begin);
 }

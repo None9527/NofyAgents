@@ -42,6 +42,7 @@ zeroize = "=1.8.2"
 libc = { workspace = true }
 
 [dev-dependencies]
+nofy-tty-utils = { workspace = true, features = ["diagnostics"] }
 tokio = { workspace = true, features = ["test-util"] }
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
 nofy-test-support = { workspace = true }

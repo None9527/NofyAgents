@@ -21,6 +21,9 @@ use std::io;
 
 pub mod runtime;
 
+#[cfg(feature = "diagnostics")]
+pub mod diagnostics;
+
 /// Read the terminating signal on platforms that report one.
 pub fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
     #[cfg(unix)]

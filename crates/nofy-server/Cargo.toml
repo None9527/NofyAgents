@@ -44,6 +44,7 @@ zeroize = "=1.8.2"
 libc = { workspace = true }
 
 [dev-dependencies]
+nofy-tty-utils = { workspace = true, features = ["diagnostics"] }
 ed25519-dalek = "=2.2.0"
 flate2 = { workspace = true }
 nofy-agent-modules = { path = "../nofy-agent-modules" }
