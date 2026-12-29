@@ -1,0 +1,195 @@
+# C11 — Real work and measured friction
+
+Status: execution started, not a new architecture or a result claim.
+Baseline: C10 main ab42ced4; local test-only 8cbe769a has Windows/Linux
+full-suite and database verification, with three cancelled Mac jobs
+outstanding. Keep the latter as a separate verification obligation.
+No changes to Main Agent topology, production cognition, authorization,
+reclamation policy, or context capacity for this stage.
+
+## Decision and acceptance order
+
+The goal is lower total human/system friction at the same or better
+independently verified goal quality. Token spend alone is not the goal.
+A model with long healthy reasoning is not a stalled transport.
+A paid model failure or unverified receipt is not an intelligence score.
+
+| Milestone | Work | Exit evidence |
+|---|---|---|
+| C11.0 | Freeze existing binaries and profile repeatable transport/workflow controls | Separate model-free delay/CPU/RSS/IO, cold history materialization, hot append, and client polling; preserve all original receipts and outputs |
+| C11.1 | Fresh realistic longitudinal workload across independent domains | Source-pinned, known-good/known-bad independent oracle controls; actual code/data/document/ops/image work, evolving goal and verifiable artifacts; one or more hard Host restarts |
+| C11.2 | Diagnose observed failures and optimize only demonstrated hotspots | Matched control and candidate under same model/tools/permissions/task evidence; independent acceptance no worse; measure p50/p95 and scope-specific cost, not just average token count |
+| C11.3 | Convergence | Repeat fresh holdout chains, fault injection and native three-platform/three-database CI; report exclusions, negative results and limitations |
+
+### C11.0 controlled diagnostic
+
+Reuse the real CLI/Host and native Chat Completions path from
+run-b5-stream-profile.py. A local deterministic simulated provider emits
+0 or 7,000 reasoning frames with a fixed terminal answer and declared
+usage; compare empty vs 12-turn seeded history with 14 KB per turn,
+three independent repeat blocks. Run additional same long-history arms
+with a hard restart before the measured turn. All numbers are test
+dimensions, not limits on real model context or source media.
+
+- Exact wire byte counts and content digests are retained. Fake provider
+  usage is labeled as synthetic, never billed/real-model token metrics.
+- Measure client send/admission, provider ingress/read/decode/send,
+  observed settled state, and subsequent event collection separately.
+- Host and client /proc observations are separately recorded; cumulative
+  high-water RSS is not per-turn peak, unavailable counters are null.
+  Event timestamps are not storage fsync or subscriber arrival times.
+- Verify exactly one observed request for measured turns, ordered
+  reasoning, terminal answer, usage, zero leaks; a failed fixture remains
+  a failed observation instead of being removed from the aggregate.
+- For archive scaling use actual native incremental history and public
+  full-read profiles independently at 1/10/100 MiB (fixed 1 KiB tail);
+  these sizes need not fit a provider window. Do not equate on-wire
+  context bytes with archived evidence bytes.
+- If measurements implicate event persistence or materialization,
+  instrument only the evidence-supported boundary before optimizing.
+  Do not infer a bottleneck from whole-process RSS or client polling.
+
+### C11.1 actual work
+
+Use existing real_long_horizon / project_convergence independent native
+verifier primitives; do not re-label previously seen exercises as holdouts.
+Design four distinct goal chains with frozen inputs, sources and oracles:
+public document/data evidence with superseding corrections, multi-file
+software repair with independent behavior tests, operations diagnosis
+with real CI evidence and exact status classification, and multimodal
+analysis using original images plus source-linked artifacts. Hold an
+unknown or conflicting source as unknown and allow the Agent to request
+original evidence rather than forcing an answer. An in-flight steer,
+same-session continuation, hard restart at a verified durable boundary,
+and model-route crossover are explicit conditions; record which each
+chain covers. Verifier cannot see candidate rationale and candidate
+cannot see hidden checks or reference outputs. Keep experiment
+observation time and authorized costs separate from runtime limits.
+
+Compare quality and wall time including tool waits, repeated calls,
+execution rounds, errors/recovery, actual human gates and context
+traffic; report inference and host time independently where measured.
+Collect real authoritative usage and unknown-effect states. Use
+controlled replay for engineering comparison and fresh live tasks for
+intelligence assessment; stochastic repeated real trials are not exact
+matched latency. Do not learn from unverified solutions. Only consider
+RSI if a recurring work pattern demonstrates transfer opportunities.
+
+
+## First execution (2026-12-29, WSL release baseline)
+
+The replay matrix used the release binaries built from 8cbe769a and the
+native leaf project; it measures the Host/protocol data path, not the
+official Main Agent's semantic intelligence. All 18 measured arms
+(three observations per cell), including six hard restarts, passed
+ordered output/usage and cleanup checks; paired request digests were
+identical within each history size including restart.
+
+| History | Reasoning frames | Restart | Median send→observed settle | Max of 3 (descriptive p95) | Event collection after settle |
+|---|---:|---|---:|---:|---:|
+| empty | 0 | no | 79 ms | 80 ms | 1.99 ms |
+| empty | 7000 | no | 661 ms | 680 ms | 326.79 ms |
+| 12 turns | 0 | no | 72 ms | 72 ms | 1.96 ms |
+| 12 turns | 7000 | no | 653 ms | 682 ms | 326.01 ms |
+| 12 turns | 0 | yes | 89 ms | 92 ms | 1.99 ms |
+| 12 turns | 7000 | yes | 664 ms | 701 ms | 325.77 ms |
+
+The 12-turn wire request was 169,314 bytes versus 568 bytes. Native
+Host CPU median for 7,000 frames was 840–860 ms across the worker
+threads; provider-send completion to observed settlement ~578–582 ms.
+Do not equate this latter measurement with disk flush time. The post-
+settlement collector is primarily an observer cost; it is not part of
+the original turn's settlement latency. /proc IO counters were not
+available in these runs. Fake provider usage is not a billing estimate.
+
+With schema v6 reclamation enabled in the isolated native fixture,
+three runs at each archive size (fixed 1 KiB tail) independently
+verified complete history after load/reopen. Median of each run's
+hot write p95 was 137 / 224 / 236 microseconds for 1 / 10 / 100 MiB;
+warm full logical load 2.579 / 15.468 / 160.617 ms; reopened full load
+2.019 / 15.385 / 145.444 ms. Root size was 1579 bytes in all cases.
+Explicit full materialization remains proportional to bytes. Reopen
+does not evict OS page cache. There is no evidence here to rewrite the
+native hot persistence path. Measure real materialization frequency
+before introducing another abstraction.
+
+Host resident memory is already high *before* a large event stream:
+the full authoring fixture at initial listen was about 377 MiB RSS,
+including ~344 MiB anonymous pages; without authoring registries it
+was ~287 MiB RSS and ~255 MiB anonymous (three pairs). After project
+creation and release publish it was ~422 MiB RSS; the short settled
+baseline was ~435 MiB. This isolates ~90 MiB to enabling authoring
+registries, but does not yet distinguish live allocation from allocator
+retention. Do not reduce thread stacks, trim model context, or implement
+global allocator changes based on this observation.
+
+### First actual Main Agent chain: CI operations evidence
+
+Fresh evidence from C10 candidate, the main failure and the test-only
+repair candidate was frozen from six actual GitHub workflow job lists
+and three exact Windows log excerpts (51 jobs). Source snapshot SHA256:
+eb968663cf19067385a87daaa43970e1804d354a6fbd0199c3f28a0f1cbcfb84.
+Each phase exposed only its current sources. The same Agent session
+produced two separate release-triage JSON artifacts, hard restarting
+Host before phase 2 (334 ms). Both matched independent exact oracles,
+source and prior artifact hashes stayed unchanged. Nine physical model
+requests all settled, 107,892 input + 6,042 output tokens; total model-
+task wall 65.661 s, no accounting error, no remaining owned processes
+or zombies (one isolated resident helper shut down during cleanup).
+The generic DONE prose sentinel did not match; artifact acceptance is
+decisive for this goal type, not completion wording. No billing
+verification or RSI gain is claimed. This single real operations chain
+does not establish broader domain generalization.
+
+### Second actual Main Agent chain: historical public data
+
+Frozen vega-datasets stocks.csv (SHA256 f9953ac6693e587476b4ebf2f0b00d9bb95371ca8c39da4cc6155077b3e417cd,
+revision d6242eb1a61366ad9a1ff8ad6b7a50680bf3d171) was used for new
+annual coverage/return and common-date window/ranking requirements.
+The 20 annual rows include actual incomplete series; the second artifact
+contains five symbols with identical common start/end dates. Exact cents,
+basis-point rounding, missing months, ordering and no-source-mutation
+checks passed independently in both phases. A hard Host restart before
+phase 2 took 334 ms, the same session and previous artifact were preserved.
+
+| Chain | Accepted | Physical requests settled | Confirmed tokens | Task wall | Human gates | Automatic approval pauses | Tool errors |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| CI operations | 2/2 | 9/9 | 113,934 | 65.661 s | 0 | 5 | 0 |
+| historical data | 2/2 | 16/16 | 391,502 | 70.171 s | 0 | 9 | 0 |
+
+Both used the same official Main Agent and authorized paid model, with
+no manual rescue, fake model replies, duplicate physical receipts or
+budget-accounting errors. Earlier inputs are preserved. Each campaign
+reported zero remaining orphans and zombies after isolated helper
+cleanup; neither proves autonomous process-termination behavior outside
+the exercised cases. These are two independent goal chains; neither
+is a large statistical sample, a cross-model test, or RSI evidence.
+
+### Startup attribution: isolate the resource before changing policy
+
+Three native release diagnostic runs per ServerBuilder configuration,
+holding the Host and its router alive, reproduced the full/empty
+difference. Median allocated bytes reported by glibc after router build
+(excludes other possible mappings):
+
+- fresh runtime 0.14 MiB, native registry ready 155.51 MiB;
+- bare Host or preset-only Host 252.38 MiB;
+- modules-only or full Host 341.26 MiB.
+- diagnostic malloc_trim(0) changed full RSS only ~0.39 MiB while
+  the objects remained alive. Module source tree on disk is ~592 KiB,
+  therefore raw module size cannot explain ~89 MiB additional heap.
+
+The 32-validator control contradicts a simple "32 cached validators
+each costs many MiB" theory: 32 minimal compiled validators reported
+~11.60 MiB allocated total, dropping them freed only ~0.05 MiB after
+initial global initialization. Compiling and holding 32 original native
+descriptor schemas after native registry initialization added ~0.64
+MiB of allocator-reported live bytes; dropping them returned it near
+baseline. Do not shrink the existing cache or apply global trim based
+on this data. Next attribution must isolate actual native factory
+initialization/registration categories and module repository validation,
+including any shared per-process initialization, before selecting a fix.
+
+Current stage is measurement/real workload expansion only. Software
+repair and multimodal chains, in-flight steer, and model crossover
+remain outstanding. No production optimization has been claimed.

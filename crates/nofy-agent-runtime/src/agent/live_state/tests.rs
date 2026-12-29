@@ -40,12 +40,31 @@ async fn save(
 }
 async fn assert_logical(s: &LiveState, store: &dyn Checkpointer, key: &str, revision: u64) {
     let saved = store.load(key).await.unwrap().unwrap();
+    assert_logical_checkpoint(s, &saved, revision);
+}
+fn assert_logical_checkpoint(s: &LiveState, saved: &Checkpoint, revision: u64) {
     assert_eq!(saved.revision, revision);
     assert_eq!(saved.version, 1);
     assert_eq!(
         serde_json::to_value(&saved.state).unwrap(),
         serde_json::to_value(&**s).unwrap()
     );
+}
+async fn measured_full_load(
+    state: &LiveState,
+    store: &dyn Checkpointer,
+    key: &str,
+    revision: u64,
+) -> serde_json::Value {
+    let start = std::time::Instant::now();
+    let saved = store.load(key).await.unwrap().unwrap();
+    let load_us = start.elapsed().as_micros() as u64;
+    let start = std::time::Instant::now();
+    assert_logical_checkpoint(state, &saved, revision);
+    serde_json::json!({
+        "load_us": load_us,
+        "independent_verify_us": start.elapsed().as_micros() as u64
+    })
 }
 pub(crate) async fn assert_retired_media_delta(
     handle: &RuntimeHandle,
@@ -404,13 +423,17 @@ async fn sqlite_native_history_catalog_profile() {
         save(&mut state, &store, key, Some(segments + 1 + i as u64), true).await;
         samples.push(start.elapsed().as_micros() as u64);
     }
-    // Full evidence verification deliberately outside the hot timer.
-    assert_logical(&state, &store, key, segments + 10).await;
+    // Full evidence materialization and independent verification are
+    // deliberately outside the native hot-commit timer. Reopening the
+    // SQLite handle is not an OS page-cache eviction.
+    let warm_full = measured_full_load(&state, &store, key, segments + 10).await;
     drop(store);
     handle.release_lease(&lease).await.unwrap();
     drop(handle);
+    let start = std::time::Instant::now();
     let reopened = crate::durable::SqliteStore::open(&path).unwrap();
-    assert_logical(&state, &reopened, key, segments + 10).await;
+    let reopen_us = start.elapsed().as_micros() as u64;
+    let reopened_full = measured_full_load(&state, &reopened, key, segments + 10).await;
     let db = rusqlite::Connection::open(&path).unwrap();
     let (size, count, archived): (u64,u64,u64) = db.query_row(
         "SELECT (SELECT length(CAST(payload AS BLOB)) FROM agent_runtime_checkpoints WHERE key=?1), (SELECT count(*) FROM agent_runtime_history_nodes_v1), (SELECT sum(byte_len) FROM agent_runtime_history_blobs_v1)",
@@ -425,7 +448,9 @@ async fn sqlite_native_history_catalog_profile() {
         "history_catalog {}",
         serde_json::json!({"mib":mib,"segments":count,"root_bytes":size,"archived_bytes":archived,
         "p50_us":samples[4],"p95_us":samples[8],"samples_us":samples,"fixed_tail_bytes":1024,
-        "native_delta_commits":segments+9,"total_commits":segments+10,"full_reopen_verified":true,"authority_version":authority_version,"note":"hot commit includes live tail snapshot, metadata identity checks and native CAS; full evidence read outside timer"})
+        "native_delta_commits":segments+9,"total_commits":segments+10,"full_reopen_verified":true,"authority_version":authority_version,
+        "warm_full":warm_full,"reopen_us":reopen_us,"reopened_full":reopened_full,
+        "note":"hot commit includes live tail snapshot, metadata identity checks and native CAS; full evidence read and independent logical check outside timer; reopen is not OS cache eviction"})
     );
 }
 
