@@ -297,3 +297,111 @@ and [0.46.3 release](https://github.com/Stranger6667/jsonschema/releases/tag/rus
 Compare candidate versions and their actual validation semantics before
 changing the workspace dependency. Do not lower context budgets,
 turn limits or cache capacity to mask retained allocator objects.
+
+### Dependency version control
+
+Reproduce the isolated Linux/glibc control with
+`python3 scripts/run-c11-schema-probe.py --output .nofy-local/c11-schema-probe`.
+It uses two pinned no-default-feature validators in independent fresh
+processes compiled into the same release executable. Four actual module
+parameter schemas and 80 synthetic recursive schemas are compiled and
+dropped while eight original fixed positive/negative JSON values are
+checked per schema. The reproducible script extends this to fourteen
+values with valid/invalid embedding dimensions/purpose and model
+parameters (stream, output tokens, temperature). This limited control compares the validation decision vector
+(not every JSON Schema standard case or textual error string).
+
+The three initial runs retained approximately 48.823 MiB for 0.30.0
+versus 0.749 MiB for 0.58.6; times ~31–32 ms versus ~2.2–2.5 ms.
+All decision vectors agreed in all three runs, and a second
+independent reproduction agreed. The expanded fixture also agreed on
+all 1,176 decisions per repeat in three further runs, including a
+positive value for every real module schema. This is dependency-level evidence,
+not the complete Host's RSS. The candidate upgrades the shared
+workspace dependency and preserves the existing offline reference
+policy, cache bounds, error location and redacted client error mapping.
+The new Runtime regression explicitly exercises recursive local
+references, malformed schemas, unresolved local refs and nested
+error pointers. All-target/all-feature workspace check succeeded;
+the targeted Runtime Schema contract suite passed 2/2. Full native
+Host memory A/B and end-to-end regression are still required.
+
+Actual native registry matched-control result: 3/3 old and 3/3 new
+fresh release test processes ran the same factory registration/drop
+and 40-distinct-schema cache rotation workload. Allocator live heap
+at registry ready fell from 155.410 MiB to 1.636 MiB (~98.95%); after
+dropping the registry and rotating cache, 154.451 MiB fell to
+0.856 MiB (~99.45%). Factory construction before registration remained
+0.075 MiB. This directly confirms the dependency attribution on the
+actual native registry, not just the isolated synthetic probe.
+
+### Software task latency attribution (no additional paid requests)
+
+The 29,740-event native trace contained 41 model start/usage pairs,
+57 matched tool start/completion pairs and one extra tool error
+completion without a tool start. On its 717.574 s event span,
+model-start-to-usage intervals occupied 706.906 s (98.51%),
+tool-start-to-completion intervals only 4.328 s, and the remaining
+unattributed portion 6.340 s after interval union. These are host
+event intervals, not provider-only compute or exact approval latency.
+The independent physical gateway ledger likewise recorded 41 HTTP
+200 completed receipts with 705.602 s cumulative admitted-to-completed
+time (98.05% of 719.661 s end-to-end run wall). The 45 automatic
+authorization pauses are not equivalent to 45 human approvals or
+the primary time cost in this case.
+
+Input grew from 6,785 to 109,720 tokens (median 79,454), no compaction
+occurred. Requests 14 and 15 alone accounted for roughly 306 s of
+gateway time: the former recorded 32,768 output tokens and a settled
+physical receipt but native stop reason failed / stream_interrupted;
+the next actual model request proceeded. The data establish the
+physical/semantic distinction, not the exact upstream cause of
+interruption. A fixed turn or output limit would neither establish
+better task quality nor address this interaction pattern. The
+appropriate next intelligence/friction question is how to preserve
+and retrieve relevant evidence while reducing unnecessary repeated
+model reasoning and improving actionable environment/verification
+feedback. This episode does not justify more execution-engine
+optimization or weakening process isolation.
+
+Complete native Host startup A/B now passed all 12 isolated fresh
+release-process runs (three per version per configuration), same
+fixtures and Runtime/ServerBuilder configuration. Router-ready
+median (glibc live heap, process RSS, elapsed from runtime initialization):
+
+| Host configuration | 0.30.0 → 0.58.6 allocated MiB | RSS MiB | elapsed ms |
+| --- | ---: | ---: | ---: |
+| Bare | 252.375 → 5.686 | 282.180 → 35.879 | 204.115 → 17.296 |
+| Full (module directory + presets) | 341.261 → 5.744 | 372.328 → 38.602 | 273.507 → 24.709 |
+
+Full Host router-ready RSS falls ~89.6%, reported live heap ~98.3%,
+startup elapsed ~91.0%. No schema cache reduction, model policy,
+resource budgets or feature removal is involved. These are
+diagnostic startup measurements in native WSL release processes,
+not full-load inference RSS or cross-platform CI results. Full
+all-feature regression remains ongoing.
+
+### Local convergence gate
+
+The complete WSL release all-feature regression of Runtime, Client,
+Project, Host and Server finished successfully in the original
+invocation, exit 0: **84 reported suites, 1,126 passed, zero failed,
+94 ignored** (including explicit live/environment-dependent tests).
+The compiler finished in 17m 15s. The same compiled Host HTTP test
+executable then ran the explicitly ignored local Qwen4 original-image
+chart regression: one Rust test passed, two independent business
+artifacts matched the frozen oracle, and both provider calls
+returned HTTP 200. Each request transferred the byte-identical
+original JPEG once, the same session preserved the original reference
+after Host reopen, and neither checkpoint held Base64.
+Provider-reported total tokens were 5,147 (4,460 input tokens cached);
+turn latency 545/748 ms cannot be compared fairly to the cold
+pre-upgrade runs because provider caching differed.
+
+These results establish local production code-path compatibility
+and a measured startup fix, not Windows/macOS CI approval or a
+universal Agent intelligence gain. Cross-platform/full storage CI
+remains the subsequent release gate. No arbitrary constraints were
+added to media, model, context or tool execution, and no paid
+software case was rerun. The original software rejection and later
+receipt-reconstructed diagnostic remain separately recorded.

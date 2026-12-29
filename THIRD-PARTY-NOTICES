@@ -3,7 +3,7 @@ THIRD-PARTY NOTICES
 PART I — PER-PACKAGE ENTRIES
 ================================================================================
 
-Base inventory generated from an earlier Cargo.lock (389 external packages); media-view dependencies add nine entries in Part I.
+Base inventory generated from an earlier Cargo.lock (389 external packages); media-view dependencies add nine entries in Part I; C11 updates the JSON Schema dependency entries and adds seven entries.
 
 --------------------------------------------------------------------------------
 adler2 2.0.1
@@ -432,7 +432,7 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-borrow-or-share 0.2.2
+borrow-or-share 0.2.4
 --------------------------------------------------------------------------------
 Source:  https://github.com/yescallop/borrow-or-share
 License: MIT-0
@@ -1097,7 +1097,7 @@ Additional requirements / notices:
   Upstream license expression: MIT/Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-fancy-regex 0.14.0
+fancy-regex 0.19.2
 --------------------------------------------------------------------------------
 Source:  https://github.com/fancy-regex/fancy-regex
 License: MIT
@@ -1181,7 +1181,7 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-fluent-uri 0.3.2
+fluent-uri 0.4.1
 --------------------------------------------------------------------------------
 Source:  https://github.com/yescallop/fluent-uri-rs
 License: MIT
@@ -1234,7 +1234,7 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-fraction 0.15.3
+fraction 0.17.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/dnsl48/fraction
 License: MIT  (upstream declares: MIT/Apache-2.0)
@@ -2019,7 +2019,7 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-jsonschema 0.30.0
+jsonschema 0.58.6
 --------------------------------------------------------------------------------
 Source:  https://github.com/Stranger6667/jsonschema
 License: MIT
@@ -2389,7 +2389,7 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-num-bigint 0.4.6
+num-bigint 0.4.8
 --------------------------------------------------------------------------------
 Source:  https://github.com/rust-num/num-bigint
 License: MIT  (upstream declares: MIT OR Apache-2.0)
@@ -2945,7 +2945,7 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-referencing 0.30.0
+referencing 0.58.6
 --------------------------------------------------------------------------------
 Source:  https://github.com/Stranger6667/jsonschema
 License: MIT
@@ -2970,7 +2970,7 @@ Additional requirements / notices:
   Upstream license expression: MIT OR Apache-2.0. For this distribution, obligations are satisfied under: MIT.
 
 --------------------------------------------------------------------------------
-regex-automata 0.4.13
+regex-automata 0.4.18
 --------------------------------------------------------------------------------
 Source:  https://github.com/rust-lang/regex
 License: MIT  (upstream declares: MIT OR Apache-2.0)
@@ -5448,7 +5448,7 @@ Additional requirements / notices:
   Zlib additional terms: this package is used unmodified; no changes were made to the upstream source as incorporated via crates.io.
 
 --------------------------------------------------------------------------------
-zmij 1.0.19
+zmij 1.0.23
 --------------------------------------------------------------------------------
 Source:  https://github.com/dtolnay/zmij
 License: MIT
@@ -5459,6 +5459,87 @@ Copyright notice:
 
 License text: see Part II — MIT
 
+
+--------------------------------------------------------------------------------
+data-encoding 2.11.1
+--------------------------------------------------------------------------------
+Source:  https://github.com/ia0/data-encoding
+License: MIT
+
+Copyright notice:
+  Copyright (c) 2015-2020 Julien Cretin
+  Copyright (c) 2017-2020 Google Inc.
+
+License text: see Part II — MIT
+
+--------------------------------------------------------------------------------
+jsonschema-regex 0.58.6
+--------------------------------------------------------------------------------
+Source:  https://github.com/Stranger6667/jsonschema
+License: MIT
+
+Copyright notice:
+  Copyright holders / authors (from package metadata):
+    - Dmitry Dygalo <dmitry@dygalo.dev>
+
+License text: see Part II — MIT
+
+--------------------------------------------------------------------------------
+jsonschema-value 0.58.6
+--------------------------------------------------------------------------------
+Source:  https://github.com/Stranger6667/jsonschema
+License: MIT
+
+Copyright notice:
+  Copyright holders / authors (from package metadata):
+    - Dmitry Dygalo <dmitry@dygalo.dev>
+
+License text: see Part II — MIT
+
+--------------------------------------------------------------------------------
+micromap 0.3.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/yegor256/micromap
+License: MIT
+
+Copyright notice:
+  Copyright (c) 2023-2026 Yegor Bugayenko
+
+License text: see Part II — MIT
+
+--------------------------------------------------------------------------------
+strum 0.28.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/Peternator7/strum
+License: MIT
+
+Copyright notice:
+  Copyright (c) 2019 Peter Glotfelty
+
+License text: see Part II — MIT
+
+--------------------------------------------------------------------------------
+strum_macros 0.28.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/Peternator7/strum
+License: MIT
+
+Copyright notice:
+  Copyright (c) 2019 Peter Glotfelty
+
+License text: see Part II — MIT
+
+--------------------------------------------------------------------------------
+unicode-general-category 1.1.0
+--------------------------------------------------------------------------------
+Source:  https://github.com/yeslogic/unicode-general-category
+License: Apache-2.0
+
+Copyright notice:
+  Copyright holders / authors (from package metadata):
+    - YesLogic Pty. Ltd. <info@yeslogic.com>
+
+License text: see Part II — Apache-2.0
 
 ================================================================================
 PART I (continued) — IN-TREE SOURCE PORTS

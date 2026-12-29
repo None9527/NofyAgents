@@ -181,7 +181,7 @@ impl ModelCapabilities {
         if let Some(schema) = &self.settings_schema {
             crate::tools::validate_schema(schema)?;
             jsonschema::validate(schema, settings).map_err(|e| {
-                Error::Composition(format!("model settings {}: {e}", e.instance_path))
+                Error::Composition(format!("model settings {}: {e}", e.instance_path()))
             })?;
         }
         Ok(())

@@ -768,7 +768,7 @@ fn omni_connection_allow_private_networks_defaults_off_and_passes_through_explic
             "settings failed omni settings.schema.json: {:?}",
             validator
                 .iter_errors(&settings)
-                .map(|e| format!("{}: {e}", e.instance_path))
+                .map(|e| format!("{}: {e}", e.instance_path()))
                 .collect::<Vec<_>>()
         );
         let mut source = fresh_omni_preset();
@@ -929,7 +929,7 @@ fn main_agent_meters_by_default_and_preserves_explicit_budget_and_retry_limits()
             "settings failed omni settings.schema.json: {:?}",
             validator
                 .iter_errors(&settings)
-                .map(|e| format!("{}: {e}", e.instance_path))
+                .map(|e| format!("{}: {e}", e.instance_path()))
                 .collect::<Vec<_>>()
         );
         let mut source = fresh_omni_preset();

@@ -744,7 +744,9 @@ impl KernelSdkDispatch {
         if let Some(first_error) = self.validator.iter_errors(&args).next() {
             return Err(HostError::Invalid(format!(
                 "invalid arguments for {} at `{}`: {}",
-                self.spec.operation, first_error.instance_path, first_error
+                self.spec.operation,
+                first_error.instance_path(),
+                first_error
             )));
         }
 

@@ -113,7 +113,7 @@ fn violation(error: &jsonschema::ValidationError<'_>) -> String {
             text
         }
     }
-    match &error.kind {
+    match error.kind() {
         Kind::AdditionalProperties { unexpected } => {
             format!("unknown fields: {}", unexpected.join(", "))
         }
@@ -141,15 +141,15 @@ fn violation(error: &jsonschema::ValidationError<'_>) -> String {
         Kind::MaxProperties { limit } => format!("must have at most {limit} properties"),
         Kind::Pattern { pattern } => format!("must match the pattern {pattern}"),
         Kind::UniqueItems => "items must be unique".to_owned(),
-        Kind::OneOfNotValid => {
+        Kind::OneOfNotValid { .. } => {
             "matches none of the allowed shapes (oneOf); check the discriminating field".to_owned()
         }
-        Kind::OneOfMultipleValid => "matches more than one allowed shape (oneOf)".to_owned(),
-        Kind::AnyOf => "matches none of the allowed shapes (anyOf)".to_owned(),
+        Kind::OneOfMultipleValid { .. } => "matches more than one allowed shape (oneOf)".to_owned(),
+        Kind::AnyOf { .. } => "matches none of the allowed shapes (anyOf)".to_owned(),
         _ => format!(
             "value violates {}",
             error
-                .schema_path
+                .schema_path()
                 .to_string()
                 .rsplit('/')
                 .next()
@@ -172,9 +172,9 @@ pub fn validate(operation_name: &str, input: &Value) -> Result<()> {
             .iter_errors(input)
             .take(8)
             .map(|error| {
-                let mut path = error.instance_path.to_string();
+                let mut path = error.instance_path().to_string();
                 let message = if let jsonschema::error::ValidationErrorKind::Required { property } =
-                    &error.kind
+                    error.kind()
                 {
                     if let Some(name) = property.as_str() {
                         path.push('/');
@@ -191,7 +191,7 @@ pub fn validate(operation_name: &str, input: &Value) -> Result<()> {
                 };
                 json!({
                     "path": path,
-                    "schema_path": error.schema_path.to_string(),
+                    "schema_path": error.schema_path().to_string(),
                     "message": message,
                 })
             })
@@ -420,7 +420,7 @@ mod tests {
             let val = serde_json::to_value(&env).unwrap();
             let errors: Vec<String> = validator
                 .iter_errors(&val)
-                .map(|e| format!("{}: {e}", e.instance_path))
+                .map(|e| format!("{}: {e}", e.instance_path()))
                 .collect();
             assert!(
                 errors.is_empty(),

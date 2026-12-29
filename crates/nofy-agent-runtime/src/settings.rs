@@ -9,7 +9,7 @@ pub fn validate_json_schema(schema: &Value) -> Result<(), crate::Error> {
 pub fn validate_json_value(schema: &Value, value: &Value) -> Result<(), crate::Error> {
     crate::schema::compiled(schema)?
         .validate(value)
-        .map_err(|e| crate::Error::Composition(format!("JSON value {}: {e}", e.instance_path)))
+        .map_err(|e| crate::Error::Composition(format!("JSON value {}: {e}", e.instance_path())))
 }
 
 /// Validate a JSON value against a local schema, returning up to 8 structured

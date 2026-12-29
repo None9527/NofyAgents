@@ -124,7 +124,7 @@ pub(crate) fn validate_with_details(
         .iter_errors(value)
         .take(MAX_VALIDATION_ERRORS)
         .map(|err| {
-            let path = err.instance_path.to_string();
+            let path = err.instance_path().to_string();
             let path = if path.is_empty() { "/".into() } else { path };
             (path, err.to_string())
         })

@@ -55,8 +55,8 @@ impl ModuleRegistry {
             ..Default::default()
         };
         for error in validator.iter_errors(config) {
-            let path = error.instance_path.to_string();
-            if is_unsettled(config, &path, &error.kind, is_placeholder) {
+            let path = error.instance_path().to_string();
+            if is_unsettled(config, &path, error.kind(), is_placeholder) {
                 continue;
             }
             check.issues.push(ConfigIssue {

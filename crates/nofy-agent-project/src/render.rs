@@ -647,9 +647,9 @@ pub(crate) fn package_modules(
     if let Some(error) = validator.iter_errors(&settings).next() {
         let mut e = Error::incomplete(format!(
             "module parameters do not match the package interface at {}",
-            error.instance_path
+            error.instance_path()
         ));
-        e.details = json!({"alias":alias,"path":error.instance_path.to_string()});
+        e.details = json!({"alias":alias,"path":error.instance_path().to_string()});
         return Err(e);
     }
     let mut renderer = Renderer {

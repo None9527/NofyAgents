@@ -65,6 +65,46 @@
     "candidate_sha256": {
       "scripts/operator.py": "a2d23326bf8a773bbf3f25d21b54778f8ab615e1c30ed270ad351a3ae7e95e35",
       "metagpt_core/utils/sanitize.py": "1c8063f6b45dc01d1464e791221578dc6cde45daf059c36caa73a11103944041"
+    },
+    "timing_attribution": {
+      "event_span_ms": 717574,
+      "run_wall_ms": 719661,
+      "model_started_to_usage_union_ms": 706906,
+      "gateway_admitted_to_completed_sum_ms": 705602.2827625275,
+      "gateway_attempts_http200_completed": 41,
+      "tool_started_to_completed_union_ms": 4328,
+      "combined_union_ms": 711234,
+      "unattributed_event_span_ms": 6340,
+      "model_median_ms": 7285,
+      "gateway_median_ms": 7254.254102706909,
+      "model_input_tokens_first": 6785,
+      "model_input_tokens_last": 109720,
+      "input_tokens_median": 79454,
+      "compaction_events": 0,
+      "largest_physical_attempts": [
+        {
+          "ordinal": 15,
+          "duration_ms": 159607.63931274414,
+          "input_tokens": 46503,
+          "output_tokens": 15152
+        },
+        {
+          "ordinal": 14,
+          "duration_ms": 146302.3099899292,
+          "input_tokens": 46436,
+          "output_tokens": 32768,
+          "reported_stop_reason": "failed",
+          "runtime_attempt_phase": "stream_interrupted",
+          "provider_receipt": "HTTP 200 completed",
+          "followed_by_new_model_request": true
+        }
+      ],
+      "model_usage_stop_reasons": {
+        "tool_calls": 39,
+        "failed": 1,
+        "stop": 1
+      },
+      "scope": "host event clock union and independently matched gateway ledger; intervals are not provider-only compute; no unsupported reason assigned to failed response"
     }
   },
   "startup_factory_profiles": [

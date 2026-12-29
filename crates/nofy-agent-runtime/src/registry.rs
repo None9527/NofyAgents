@@ -445,7 +445,7 @@ impl ModuleRegistry {
         }
         let errors: Vec<String> = validator
             .iter_errors(&definition.config)
-            .map(|e| format!("{}: {e}", e.instance_path))
+            .map(|e| format!("{}: {e}", e.instance_path()))
             .collect();
         if !errors.is_empty() {
             return Err(Error::Composition(format!(

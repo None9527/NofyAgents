@@ -32,3 +32,27 @@ fn repeated_declarations_still_validate_each_value_and_changed_schema() {
         assert!(validate_json_value(&external, &json!({})).is_err());
     }
 }
+
+#[test]
+fn recursive_local_schemas_preserve_decisions_and_error_pointers() {
+    let schema = json!({
+        "$schema":"https://json-schema.org/draft/2020-12/schema",
+        "$ref":"#/$defs/node",
+        "$defs":{"node":{
+            "type":"object",
+            "properties":{"value":{"type":"integer"},"child":{"$ref":"#/$defs/node"}},
+            "required":["value"],"additionalProperties":false
+        }}
+    });
+    validate_json_schema(&schema).unwrap();
+    validate_json_value(&schema, &json!({"value":1,"child":{"value":2}})).unwrap();
+    let invalid = json!({"value":1,"child":{"value":"wrong"}});
+    let details = nofy_agent_runtime::settings::validate_json_value_detailed(&schema, &invalid)
+        .unwrap()
+        .unwrap_err();
+    assert!(details.iter().any(|(path, _)| path == "/child/value"));
+    assert!(validate_json_value(&schema, &json!({"value":1,"child":{}})).is_err());
+    assert!(validate_json_value(&schema, &json!({"value":1,"unexpected":true})).is_err());
+    assert!(validate_json_schema(&json!({"type":"not-a-json-type"})).is_err());
+    assert!(validate_json_schema(&json!({"$ref":"#/$defs/missing"})).is_err());
+}
