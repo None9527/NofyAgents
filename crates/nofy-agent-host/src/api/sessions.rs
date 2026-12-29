@@ -985,8 +985,11 @@ mod tests {
         assert_eq!(limiter.active.load(Ordering::Acquire), 0);
     }
 
-    #[tokio::test]
-    async fn workspace_changes_coalesces_bursts_and_closes_at_max_lifetime() {
+    async fn workspace_fixture() -> (
+        tempfile::TempDir,
+        KernelHost,
+        nofy_agent_runtime::system::CompiledSystem,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let token = "workspace-stream-fixture-000000000001".to_string();
         let mut registry = native::registry(Arc::new(
@@ -1041,13 +1044,42 @@ mod tests {
             .prepare(&host.registry)
             .unwrap();
 
+        (dir, host, compiled)
+    }
+
+    async fn submit_workspace_run(
+        host: &KernelHost,
+        compiled: &nofy_agent_runtime::system::CompiledSystem,
+        idx: usize,
+    ) {
+        let request = ManagedRunRequest {
+            approval_mode: None,
+            run_id: format!("burst-run-{idx}"),
+            thread_id: format!("burst-thread-{idx}"),
+            system: "ws-test".into(),
+            release: compiled.bundle.digest.clone(),
+            program: "main".into(),
+            input: Some(
+                serde_json::from_value(json!({"text": "hello", "attachments": []})).unwrap(),
+            ),
+            parameters: None,
+        };
+        host.supervisor
+            .submit_managed(request, compiled)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn workspace_changes_coalesces_committed_burst() {
+        let (_dir, host, compiled) = workspace_fixture().await;
         let limiter = Arc::new(WorkspaceStreamLimiter::new(1));
         let permit = limiter.try_acquire().unwrap();
         let response = build_workspace_stream(
             host.clone(),
             permit,
             Duration::from_millis(80),
-            Duration::from_millis(350),
+            MAX_WORKSPACE_STREAM_LIFETIME,
         )
         .into_response();
         let mut body = response.into_body().into_data_stream();
@@ -1064,44 +1096,98 @@ mod tests {
         );
 
         for idx in 0..6 {
-            let request = ManagedRunRequest {
-                approval_mode: None,
-                run_id: format!("burst-run-{idx}"),
-                thread_id: format!("burst-thread-{idx}"),
-                system: "ws-test".into(),
-                release: compiled.bundle.digest.clone(),
-                program: "main".into(),
-                input: Some(
-                    serde_json::from_value(json!({"text": "hello", "attachments": []})).unwrap(),
-                ),
-                parameters: None,
-            };
-            host.supervisor
-                .submit_managed(request, &compiled)
-                .await
-                .unwrap();
+            submit_workspace_run(&host, &compiled, idx).await;
         }
 
-        let mut coalesced_frames = 0usize;
-        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(2), body.next())
+        // Database commits above use real time. Only the stream timer is
+        // advanced virtually, so slow Windows storage cannot consume its test
+        // lifetime or accidentally determine whether coalescing succeeds.
+        tokio::time::pause();
+        assert!(futures::poll!(body.next()).is_pending());
+        tokio::time::advance(Duration::from_millis(79)).await;
+        assert!(futures::poll!(body.next()).is_pending());
+        tokio::time::advance(Duration::from_millis(2)).await;
+        let frame = tokio::time::timeout(Duration::from_secs(2), body.next())
             .await
-            .expect("stream must terminate at max_lifetime")
-        {
-            let bytes = chunk.unwrap();
-            let text = String::from_utf8_lossy(&bytes);
-            if text.contains("event: workspace") {
-                coalesced_frames += 1;
-            }
-        }
-        assert_eq!(
-            coalesced_frames, 1,
-            "rapid burst of 6 commits should coalesce into a single workspace frame"
+            .expect("committed burst must emit a workspace frame")
+            .expect("live stream must not expire")
+            .unwrap();
+        let text = String::from_utf8_lossy(&frame);
+        assert!(text.contains("event: workspace"), "{text}");
+        assert!(text.contains(r#""runs":true"#), "{text}");
+        assert!(
+            futures::poll!(body.next()).is_pending(),
+            "six committed changes must coalesce into one frame"
         );
         drop(body);
-        assert_eq!(
-            limiter.active.load(Ordering::Acquire),
-            0,
-            "stream permit must be released after max_lifetime closes the stream"
-        );
+        assert_eq!(limiter.active.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn workspace_changes_expired_unpolled_commit_reconciles_on_reconnect() {
+        let (_dir, host, compiled) = workspace_fixture().await;
+        let limiter = Arc::new(WorkspaceStreamLimiter::new(1));
+        let mut observed = host.runtime.observe_workspace();
+        let mut body = build_workspace_stream(
+            host.clone(),
+            limiter.try_acquire().unwrap(),
+            Duration::from_millis(80),
+            MAX_WORKSPACE_STREAM_LIFETIME,
+        )
+        .into_response()
+        .into_body()
+        .into_data_stream();
+        let initial = body.next().await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&initial).contains(r#"{"sessions":true,"runs":true}"#));
+        submit_workspace_run(&host, &compiled, 0).await;
+        // Prove there is a committed invalidation pending, then reproduce the
+        // old test's slow-consumer path without relying on OS I/O latency.
+        assert!(observed.has_changed().unwrap());
+        assert!(observed.borrow_and_update().runs > 0);
+        tokio::time::pause();
+        tokio::time::advance(MAX_WORKSPACE_STREAM_LIFETIME).await;
+        assert!(body.next().await.is_none());
+        drop(body);
+        assert_eq!(limiter.active.load(Ordering::Acquire), 0);
+
+        let mut reconnected = build_workspace_stream(
+            host,
+            limiter.try_acquire().unwrap(),
+            Duration::from_millis(80),
+            MAX_WORKSPACE_STREAM_LIFETIME,
+        )
+        .into_response()
+        .into_body()
+        .into_data_stream();
+        let initial = reconnected.next().await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&initial).contains(r#"{"sessions":true,"runs":true}"#));
+    }
+
+    #[tokio::test]
+    async fn workspace_changes_closes_at_max_lifetime() {
+        let (_dir, host, _compiled) = workspace_fixture().await;
+        let limiter = Arc::new(WorkspaceStreamLimiter::new(1));
+        // No real I/O is performed while the virtual clock controls the SSE
+        // lifetime. Closing an invalidation-only stream is not an event loss:
+        // a new connection always starts with a full reconciliation signal.
+        tokio::time::pause();
+        let mut body = build_workspace_stream(
+            host.clone(),
+            limiter.try_acquire().unwrap(),
+            Duration::from_millis(80),
+            Duration::from_millis(350),
+        )
+        .into_response()
+        .into_body()
+        .into_data_stream();
+        let initial = body.next().await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&initial).contains(r#"{"sessions":true,"runs":true}"#));
+        assert!(futures::poll!(body.next()).is_pending());
+        tokio::time::advance(Duration::from_millis(349)).await;
+        assert!(futures::poll!(body.next()).is_pending());
+        tokio::time::advance(Duration::from_millis(2)).await;
+        assert!(body.next().await.is_none(), "expired stream must close");
+        drop(body);
+        assert_eq!(limiter.active.load(Ordering::Acquire), 0);
     }
 }
