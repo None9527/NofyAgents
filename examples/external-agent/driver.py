@@ -974,6 +974,7 @@ def build_deployment_document(
     has_api_key: bool = False,
     allow_private: bool = False,
     reasoning_effort: str | None = "low",
+    native_provider: bool = False,
 ) -> dict[str, Any]:
     """Construct a 100% self-contained `nofy.deployment/v1` declaration with zero Omni/preset references."""
     norm_url = normalize_base_url(base_url)
@@ -982,8 +983,22 @@ def build_deployment_document(
     manifest = json.loads((TOOLS_DIR / "manifest.json").read_text(encoding="utf-8"))
     auditor_py = (TOOLS_DIR / "auditor.py").read_text(encoding="utf-8")
     manifest_raw = (TOOLS_DIR / "manifest.json").read_text(encoding="utf-8")
-    model_rhai = (PROTOCOL_DIR / "model.rhai").read_text(encoding="utf-8")
     params_schema_raw = (PROTOCOL_DIR / "parameters.schema.json").read_text(encoding="utf-8")
+    protocol_files = {"parameters.schema.json": params_schema_raw}
+    protocol_source: dict[str, Any] = {
+        "kind": "native" if native_provider else "artifact",
+        "settings_schema": "parameters.schema.json",
+    }
+    if not native_provider:
+        protocol_files["model.rhai"] = (PROTOCOL_DIR / "model.rhai").read_text(encoding="utf-8")
+        protocol_source["entries"] = ["model.rhai"]
+    protocol_version = "2" if native_provider else "1"
+    native_config = {
+        "native_codec": "chat_completions_v2",
+        "native_epoch": True,
+        "request_message_projection": True,
+        "native_wire_input": True,
+    } if native_provider else {}
 
     conn_cfg: dict[str, Any] = {
         "headers": {},
@@ -1030,27 +1045,21 @@ def build_deployment_document(
                     "config": conn_cfg,
                 },
                 {
-                    "reference": {"id": "protocol-code", "version": "1"},
+                    "reference": {"id": "protocol-code", "version": protocol_version},
                     "factory": "resource.artifact",
                     "config": {
                         "bundle": {
                             "schema_version": 1,
-                            "files": {
-                                "model.rhai": model_rhai,
-                                "parameters.schema.json": params_schema_raw,
-                            },
+                            "files": protocol_files,
                         }
                     },
                 },
                 {
-                    "reference": {"id": "model-protocol", "version": "1"},
+                    "reference": {"id": "model-protocol", "version": protocol_version},
                     "factory": "resource.model_protocol",
                     "config": {
-                        "source": {
-                            "kind": "artifact",
-                            "entries": ["model.rhai"],
-                            "settings_schema": "parameters.schema.json",
-                        },
+                        "source": protocol_source,
+                        **native_config,
                         "capabilities": {
                             "streaming": True,
                             "image_input": False,
@@ -1059,7 +1068,7 @@ def build_deployment_document(
                         "limits": {"max_requests": 4},
                     },
                     "dependencies": {
-                        "artifact": {"id": "protocol-code", "version": "1"},
+                        "artifact": {"id": "protocol-code", "version": protocol_version},
                     },
                 },
                 {
@@ -1068,7 +1077,7 @@ def build_deployment_document(
                     "config": {"model": model},
                     "dependencies": {
                         "connection": {"id": "model-conn", "version": "1"},
-                        "protocol": {"id": "model-protocol", "version": "1"},
+                        "protocol": {"id": "model-protocol", "version": protocol_version},
                     },
                 },
                 {
@@ -1660,6 +1669,7 @@ def run_all_checks(
     nofyd_bin: Path | None = None,
     nofy_bin: Path | None = None,
     keep_state: bool = False,
+    native_provider: bool = False,
 ) -> dict[str, Any]:
     scrubber = SecretScrubber()
     api_key_value: str | None = None
@@ -1772,6 +1782,7 @@ def run_all_checks(
             has_api_key=api_key_value is not None,
             allow_private=allow_private,
             reasoning_effort=reasoning_effort,
+            native_provider=native_provider,
         )
         deploy_v1 = client.expect_ok(
             client.request(
@@ -1821,6 +1832,7 @@ def run_all_checks(
             has_api_key=api_key_value is not None,
             allow_private=allow_private,
             reasoning_effort=reasoning_effort,
+            native_provider=native_provider,
         )
         deploy_v2 = client.expect_ok(
             client.request(
@@ -2444,6 +2456,7 @@ def run_all_checks(
         {
             "ok": all_passed,
             "mode": mode,
+            "protocol_control": "native_chat_completions_v2" if native_provider else "rhai",
             "model": effective_model,
             "passed_checks": passed_count,
             "total_checks": 6,
@@ -2500,6 +2513,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional path to `nofy` CLI binary (default: target/debug/nofy).",
     )
     parser.add_argument(
+        "--native-provider",
+        action="store_true",
+        help="Use the versioned native Chat Completions control, with no Rhai protocol source.",
+    )
+    parser.add_argument(
         "--keep-state",
         action="store_true",
         help="Retain the temporary state directory after cleanup (for post-mortem debugging).",
@@ -2519,6 +2537,7 @@ def main(argv: list[str] | None = None) -> int:
             nofyd_bin=args.nofyd_bin,
             nofy_bin=args.nofy_bin,
             keep_state=args.keep_state,
+            native_provider=args.native_provider,
         )
     except Exception as exc:
         err_report = {"ok": False, "mode": args.mode, "error": str(exc)}

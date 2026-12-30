@@ -68,7 +68,7 @@ impl GenerationEffectAuthority for BoundGenerationAuthority<'_> {
 
 fn path_for(codec: NativeCodec) -> &'static str {
     match codec {
-        NativeCodec::ChatCompletionsV1 => "chat/completions",
+        NativeCodec::ChatCompletionsV1 | NativeCodec::ChatCompletionsV2 => "chat/completions",
         NativeCodec::ResponsesV1 => "responses",
         NativeCodec::MessagesV1 | NativeCodec::MessagesV2 => "messages",
     }
@@ -76,7 +76,7 @@ fn path_for(codec: NativeCodec) -> &'static str {
 
 fn official_base(codec: NativeCodec, base: &str) -> bool {
     match codec {
-        NativeCodec::ChatCompletionsV1 => matches!(
+        NativeCodec::ChatCompletionsV1 | NativeCodec::ChatCompletionsV2 => matches!(
             base,
             "https://api.openai.com/v1/"
                 | "https://api.deepseek.com/v1/"
@@ -99,7 +99,7 @@ fn local_tools(body: &Value, codec: NativeCodec) -> bool {
     };
     tools.as_array().is_some_and(|tools| {
         tools.iter().all(|tool| match codec {
-            NativeCodec::ChatCompletionsV1 => {
+            NativeCodec::ChatCompletionsV1 | NativeCodec::ChatCompletionsV2 => {
                 tool["type"] == "function"
                     && keys(tool, &["type", "function"])
                     && keys(
@@ -173,18 +173,20 @@ fn allowed_message_blocks(body: &Value, codec: NativeCodec) -> bool {
                 })
             })
         }
-        NativeCodec::ChatCompletionsV1 => body["messages"].as_array().is_some_and(|messages| {
-            messages.iter().all(|message| {
-                matches!(
-                    message["role"].as_str(),
-                    Some("user" | "assistant" | "system" | "developer" | "tool" | "function")
-                ) && message.get("tool_calls").is_none_or(|calls| {
-                    calls
-                        .as_array()
-                        .is_some_and(|calls| calls.iter().all(|call| call["type"] == "function"))
+        NativeCodec::ChatCompletionsV1 | NativeCodec::ChatCompletionsV2 => {
+            body["messages"].as_array().is_some_and(|messages| {
+                messages.iter().all(|message| {
+                    matches!(
+                        message["role"].as_str(),
+                        Some("user" | "assistant" | "system" | "developer" | "tool" | "function")
+                    ) && message.get("tool_calls").is_none_or(|calls| {
+                        calls.as_array().is_some_and(|calls| {
+                            calls.iter().all(|call| call["type"] == "function")
+                        })
+                    })
                 })
             })
-        }),
+        }
     }
 }
 fn pure_body(codec: NativeCodec, model: &str, body: &Value) -> bool {
@@ -195,7 +197,7 @@ fn pure_body(codec: NativeCodec, model: &str, body: &Value) -> bool {
         return false;
     }
     match codec {
-        NativeCodec::ChatCompletionsV1 => {
+        NativeCodec::ChatCompletionsV1 | NativeCodec::ChatCompletionsV2 => {
             keys(
                 body,
                 &[

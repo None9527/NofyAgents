@@ -389,9 +389,17 @@ impl Protocol {
         evaluate(&engine, &ast, input, self.limits.max_input_bytes, budget)
     }
     pub fn validate(&self) -> Result<(), Error> {
-        self.compile().map(|_| ())
+        if self.has_native_control() {
+            self.validate_declaration()
+        } else {
+            self.compile().map(|_| ())
+        }
     }
-    fn compile(&self) -> Result<Rc<rhai::AST>, Error> {
+    fn has_native_control(&self) -> bool {
+        self.native_codec
+            .is_some_and(|codec| codec.has_native_control())
+    }
+    fn validate_declaration(&self) -> Result<(), Error> {
         self.limits.validate()?;
         if (self.native_wire_input || self.limits.max_wire_input_bytes.is_some())
             && !self.uses_native_wire_input()
@@ -442,11 +450,24 @@ impl Protocol {
         {
             return Err(invalid("invalid retained stream state keys"));
         }
-        if self.source.trim().is_empty() || self.source.len() > 65536 {
+        if self.has_native_control() {
+            if !self.source.is_empty() || !self.request_message_projection {
+                return Err(invalid(
+                    "native control requires no script source and ordered native projection",
+                ));
+            }
+        } else if self.source.trim().is_empty() || self.source.len() > 65536 {
             return Err(invalid("protocol source requires 1..=65536 bytes"));
         }
         if let Some(schema) = &self.capabilities.settings_schema {
             nofy_agent_runtime::settings::validate_json_schema(schema)?;
+        }
+        Ok(())
+    }
+    fn compile(&self) -> Result<Rc<rhai::AST>, Error> {
+        self.validate_declaration()?;
+        if self.has_native_control() {
+            return Err(invalid("native control cannot compile Rhai"));
         }
         let key = content_digest(&self.source)?;
         if let Some(cached) = AST_CACHE.with(|cache| {
@@ -626,16 +647,29 @@ pub(crate) struct RhaiStreamState {
     retained_memory_bytes: usize,
 }
 
+enum Control {
+    Native,
+    Script(Rc<rhai::AST>),
+}
 pub(crate) struct Compiled {
     program: Arc<Protocol>,
-    ast: Rc<rhai::AST>,
+    control: Control,
 }
 impl Compiled {
     pub(crate) fn new(program: Arc<Protocol>) -> Result<Self, Error> {
-        Ok(Self {
-            ast: program.compile()?,
-            program,
-        })
+        let control = if program.has_native_control() {
+            program.validate_declaration()?;
+            Control::Native
+        } else {
+            Control::Script(program.compile()?)
+        };
+        Ok(Self { program, control })
+    }
+    fn script_ast(&self) -> Result<&rhai::AST, Error> {
+        match &self.control {
+            Control::Script(ast) => Ok(ast),
+            Control::Native => Err(failure("native_control_cannot_evaluate_rhai")),
+        }
     }
     pub(crate) fn evaluate(
         &self,
@@ -678,10 +712,11 @@ impl Compiled {
             return Ok(result);
         }
         if let Some(codec) = self.program.native_codec
-            && matches!(
-                input.get("phase").and_then(Value::as_str),
-                Some("history" | "request_messages")
-            )
+            && (codec.has_native_control()
+                || matches!(
+                    input.get("phase").and_then(Value::as_str),
+                    Some("history" | "request_messages")
+                ))
         {
             let input_bytes = count_encoded_size(&input, cap)?;
             let work = 1u64.saturating_add(input_bytes.div_ceil(16) as u64);
@@ -690,10 +725,10 @@ impl Compiled {
                 .filter(|n| *n <= self.program.limits.max_operations)
                 .filter(|_| work <= self.program.limits.max_step_operations)
                 .ok_or_else(|| failure("operation_limit"))?;
-            let value = if input.get("phase").and_then(Value::as_str) == Some("history") {
-                codec.history(&input)?
-            } else {
-                codec.render(&input, cap)?
+            let value = match input.get("phase").and_then(Value::as_str) {
+                Some("history") => codec.history(&input)?,
+                Some("request_messages") => codec.render(&input, cap)?,
+                _ => codec.control(&input, cap)?,
             };
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
@@ -708,7 +743,7 @@ impl Compiled {
         let input_bytes = count_encoded_size(&input, cap)?;
         let budget = self.program.limits.memory_for_input(input_bytes);
         let engine = engine_with_resident(&self.program.limits, spent.clone(), cancel, 0, budget);
-        let value = evaluate(&engine, &self.ast, input, cap, budget)?;
+        let value = evaluate(&engine, self.script_ast()?, input, cap, budget)?;
         Ok(crate::models::execution::Evaluation {
             value,
             spent: spent.load(Ordering::Relaxed),
@@ -843,7 +878,7 @@ impl Compiled {
         let mut scope = rhai::Scope::new();
         scope.push_dynamic("args", Dynamic::from_map(args));
         let output = engine
-            .eval_ast_with_scope::<Dynamic>(&mut scope, &self.ast)
+            .eval_ast_with_scope::<Dynamic>(&mut scope, self.script_ast()?)
             .map_err(|error| map_eval_error(&error, "event", MAX_EVAL_MEMORY_BYTES))?;
         let mut map = output
             .try_cast::<rhai::Map>()
@@ -953,7 +988,7 @@ impl Compiled {
         let mut scope = rhai::Scope::new();
         scope.push_dynamic("args", Dynamic::from_map(args));
         let output = engine
-            .eval_ast_with_scope::<Dynamic>(&mut scope, &self.ast)
+            .eval_ast_with_scope::<Dynamic>(&mut scope, self.script_ast()?)
             .map_err(|error| map_eval_error(&error, "finish", budget))?;
         let value = crate::models::json::value(&output, cap)
             .map_err(|error| map_json_error(&error, "output"))?;
@@ -974,6 +1009,41 @@ impl Compiled {
 mod tests {
     use super::*;
     use crate::models::execution::{Session, Trusted};
+
+    #[test]
+    fn full_native_control_has_no_script_ast_or_fallback() {
+        use crate::models::native::NativeCodec;
+        let protocol = Protocol {
+            source: String::new(),
+            native_codec: Some(NativeCodec::ChatCompletionsV2),
+            capabilities: Default::default(),
+            native_epoch: true,
+            request_message_projection: true,
+            media_navigation: true,
+            native_wire_input: true,
+            stream_retained_keys: Vec::new(),
+            limits: Limits::default(),
+        };
+        protocol.validate().unwrap();
+        assert!(protocol.compile().is_err());
+        let compiled = Compiled::new(Arc::new(protocol.clone())).unwrap();
+        assert!(matches!(compiled.control, Control::Native));
+        assert!(compiled.script_ast().is_err());
+        assert!(
+            Compiled::new(Arc::new(Protocol {
+                native_codec: Some(NativeCodec::ChatCompletionsV1),
+                ..protocol.clone()
+            }))
+            .is_err()
+        );
+        assert!(
+            Compiled::new(Arc::new(Protocol {
+                request_message_projection: false,
+                ..protocol
+            }))
+            .is_err()
+        );
+    }
 
     #[test]
     fn native_ordered_wire_capacity_is_not_a_script_or_opt_in_setting() {

@@ -1,6 +1,7 @@
 //! Versioned native protocol data-plane implementations.
 pub(crate) mod chat;
 pub(crate) mod chat_request;
+mod control;
 mod messages;
 mod responses;
 pub(crate) mod structured_request;
@@ -10,17 +11,33 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum NativeCodec {
     ChatCompletionsV1,
+    ChatCompletionsV2,
     ResponsesV1,
     MessagesV1,
     MessagesV2,
 }
 impl NativeCodec {
+    pub(crate) fn has_native_control(self) -> bool {
+        matches!(self, Self::ChatCompletionsV2)
+    }
+
+    pub(crate) fn control(
+        self,
+        input: &serde_json::Value,
+        cap: usize,
+    ) -> Result<serde_json::Value, nofy_agent_runtime::Error> {
+        match self {
+            Self::ChatCompletionsV2 => control::evaluate_chat(input, cap),
+            _ => Err(crate::models::failure("native_control_unavailable")),
+        }
+    }
+
     pub(crate) fn history(
         self,
         input: &serde_json::Value,
     ) -> Result<serde_json::Value, nofy_agent_runtime::Error> {
         match self {
-            Self::ChatCompletionsV1 => chat_request::history(input),
+            Self::ChatCompletionsV1 | Self::ChatCompletionsV2 => chat_request::history(input),
             other => structured_request::history(input, other),
         }
     }
@@ -30,7 +47,9 @@ impl NativeCodec {
         cap: usize,
     ) -> Result<serde_json::Value, nofy_agent_runtime::Error> {
         match self {
-            Self::ChatCompletionsV1 => chat_request::render(input, cap, false),
+            Self::ChatCompletionsV1 | Self::ChatCompletionsV2 => {
+                chat_request::render(input, cap, false)
+            }
             other => structured_request::render(input, cap, other, false),
         }
     }
@@ -40,7 +59,9 @@ impl NativeCodec {
         cap: usize,
     ) -> Result<serde_json::Value, nofy_agent_runtime::Error> {
         match self {
-            Self::ChatCompletionsV1 => chat_request::render(input, cap, true),
+            Self::ChatCompletionsV1 | Self::ChatCompletionsV2 => {
+                chat_request::render(input, cap, true)
+            }
             other => structured_request::render(input, cap, other, true),
         }
     }
@@ -59,6 +80,7 @@ impl NativeCodec {
                 format!("{:x}", Sha256::digest(source.as_bytes()))
                     == "eef5ce5ac27f6b4ac28064c6ddcc0b9c0ff845cefdf2ad5ffc8ccaca28a2fe70"
             }
+            Self::ChatCompletionsV2 => source.is_empty(),
             Self::ChatCompletionsV1 => {
                 format!("{:x}", Sha256::digest(source.as_bytes()))
                     == "b079c33ed21bd8555189093599d15454c59740889da9f9c2ab6fa6b6bf0a9cd2"
@@ -79,7 +101,9 @@ impl NativeStream {
         cap: usize,
     ) -> Result<Self, nofy_agent_runtime::Error> {
         Ok(match codec {
-            NativeCodec::ChatCompletionsV1 => Self::Chat(chat::ChatStream::new(state, cap)?),
+            NativeCodec::ChatCompletionsV1 | NativeCodec::ChatCompletionsV2 => {
+                Self::Chat(chat::ChatStream::new(state, cap)?)
+            }
             NativeCodec::MessagesV1 | NativeCodec::MessagesV2 => Self::Messages(
                 messages::MessagesStream::new(state, cap, codec == NativeCodec::MessagesV2)?,
             ),

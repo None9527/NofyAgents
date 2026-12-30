@@ -199,7 +199,14 @@ fn model(url: &str, profile: &str) -> Arc<dyn Model> {
     model_with_endpoint(url, profile, None)
 }
 fn model_with_endpoint(url: &str, profile: &str, endpoint: Option<(u64, u64)>) -> Arc<dyn Model> {
-    let (artifact, config) = declarations(profile);
+    let (artifact, mut config) = declarations(profile);
+    // Run the unchanged contract suite in a separate native-only lane.
+    // The ordinary default remains the original script compatibility lane.
+    if profile == "chat_completions" && std::env::var_os("NOFY_TEST_CHAT_CONTROL_NATIVE").is_some()
+    {
+        config["source"] = json!({"kind":"native","settings_schema":"parameters.schema.json"});
+        config["native_codec"] = json!("chat_completions_v2");
+    }
     let artifact = ArtifactFactory.build(&artifact, &BTreeMap::new()).unwrap();
     let protocol = ProtocolFactory::trusted()
         .build(&config, &BTreeMap::from([("artifact".into(), artifact)]))

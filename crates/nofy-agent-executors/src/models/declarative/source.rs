@@ -21,6 +21,10 @@ enum Source {
         #[serde(default)]
         settings_schema: Option<String>,
     },
+    Native {
+        #[serde(default)]
+        settings_schema: Option<String>,
+    },
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,7 +50,13 @@ impl Declaration {
     pub fn dependencies(&self) -> BTreeMap<String, ModuleKind> {
         match self.source {
             Source::Inline { .. } => BTreeMap::new(),
-            Source::Artifact { .. } => BTreeMap::from([("artifact".into(), ModuleKind::Resource)]),
+            Source::Artifact { .. }
+            | Source::Native {
+                settings_schema: Some(_),
+            } => BTreeMap::from([("artifact".into(), ModuleKind::Resource)]),
+            Source::Native {
+                settings_schema: None,
+            } => BTreeMap::new(),
         }
     }
     pub fn resolve(mut self, deps: &BTreeMap<String, ModuleInstance>) -> Result<Protocol, Error> {
@@ -67,22 +77,7 @@ impl Declaration {
                     .ok_or_else(|| invalid("protocol artifact has another resource type"))?;
                 bundle.validate()?;
                 if let Some(path) = settings_schema {
-                    entry_path(&path)?;
-                    if self.capabilities.settings_schema.is_some() {
-                        return Err(invalid(
-                            "model settings schema must have one declared source",
-                        ));
-                    }
-                    let text = bundle.files.get(&path).ok_or_else(|| {
-                        invalid("model settings schema is absent from its artifact")
-                    })?;
-                    if text.len() > 65536 {
-                        return Err(invalid("model settings schema exceeds 65536 bytes"));
-                    }
-                    self.capabilities.settings_schema = Some(
-                        serde_json::from_str(text)
-                            .map_err(|_| invalid("invalid JSON model settings schema artifact"))?,
-                    );
+                    load_schema(&mut self.capabilities, &bundle, &path)?;
                 }
                 let mut source = String::new();
                 let mut seen = BTreeSet::new();
@@ -102,6 +97,27 @@ impl Declaration {
                 }
                 source
             }
+            Source::Native { settings_schema } => {
+                if !self
+                    .native_codec
+                    .is_some_and(|codec| codec.has_native_control())
+                {
+                    return Err(invalid(
+                        "native source requires a versioned native control codec",
+                    ));
+                }
+                if let Some(path) = settings_schema {
+                    let Some(ModuleInstance::Resource(resource)) = deps.get("artifact") else {
+                        return Err(invalid("protocol requires its declared artifact resource"));
+                    };
+                    let bundle = resource
+                        .get::<ArtifactBundle>()
+                        .ok_or_else(|| invalid("protocol artifact has another resource type"))?;
+                    bundle.validate()?;
+                    load_schema(&mut self.capabilities, &bundle, &path)?;
+                }
+                String::new()
+            }
         };
         Ok(Protocol {
             source,
@@ -115,4 +131,29 @@ impl Declaration {
             limits: self.limits,
         })
     }
+}
+
+fn load_schema(
+    capabilities: &mut ModelCapabilities,
+    bundle: &ArtifactBundle,
+    path: &str,
+) -> Result<(), Error> {
+    entry_path(path)?;
+    if capabilities.settings_schema.is_some() {
+        return Err(invalid(
+            "model settings schema must have one declared source",
+        ));
+    }
+    let text = bundle
+        .files
+        .get(path)
+        .ok_or_else(|| invalid("model settings schema is absent from its artifact"))?;
+    if text.len() > 65536 {
+        return Err(invalid("model settings schema exceeds 65536 bytes"));
+    }
+    capabilities.settings_schema = Some(
+        serde_json::from_str(text)
+            .map_err(|_| invalid("invalid JSON model settings schema artifact"))?,
+    );
+    Ok(())
 }

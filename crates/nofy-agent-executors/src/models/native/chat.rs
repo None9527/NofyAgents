@@ -206,6 +206,148 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     #[test]
+    fn full_native_control_matches_legacy_chat_phases() {
+        use crate::models::native::NativeCodec;
+        let old = Compiled::new(Arc::new(protocol(Some(NativeCodec::ChatCompletionsV1)))).unwrap();
+        let mut declaration = protocol(Some(NativeCodec::ChatCompletionsV2));
+        declaration.source.clear();
+        let native = Compiled::new(Arc::new(declaration.clone())).unwrap();
+        declaration.source = r#"throw "must not compile";"#.into();
+        assert!(Compiled::new(Arc::new(declaration)).is_err());
+        let cap = 4 * 1024 * 1024;
+        let cancel = CancellationToken::new();
+        let evaluate =
+            |evaluator: &Compiled, input: Value| evaluator.evaluate(input, 0, cap, cancel.clone());
+        let compare = |input: Value| {
+            let old_result = evaluate(&old, input.clone());
+            let new_result = evaluate(&native, input.clone());
+            match (old_result, new_result) {
+                (Ok(a), Ok(b)) => {
+                    assert_eq!(a.value, b.value, "phase {} input {}", input["phase"], input)
+                }
+                (Err(Error::ModelFailure(a)), Err(Error::ModelFailure(b))) => assert_eq!(
+                    serde_json::to_value(a).unwrap(),
+                    serde_json::to_value(b).unwrap(),
+                    "phase {} input {}",
+                    input["phase"],
+                    input
+                ),
+                (a, b) => panic!(
+                    "phase {} results disagree: old={:?}, new={:?}",
+                    input["phase"],
+                    a.map(|v| v.value),
+                    b.map(|v| v.value)
+                ),
+            }
+        };
+        let tool = json!({"type":"function","function":{"name":"inspect","description":"check","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}});
+        let schema = json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false});
+        for settings in [
+            json!({}),
+            json!({"stream":false,"temperature":0.2,"top_p":0.8,"reasoning_effort":"high","max_output_tokens":23}),
+            json!({"strict_tools":"prefer","json_schema":schema,"structured_output_retries":2,"completion_length_retries":1}),
+            json!({"json_schema":true,"structured_output_fallback":"prompt","tool_choice":{"function":"inspect"}}),
+            json!({"hosted_tools":[{"type":"web_search"}]}),
+            json!({"reasoning_summary":"auto"}),
+            json!({"structured_output_retries":1}),
+            json!({"tool_choice":{"function":"unknown"}}),
+            json!({"stream":false,"strict_tools":"require","completion_length_retries":1,"length_policy":"complete_partial"}),
+        ] {
+            let req = json!({"messages":[],"tools":[tool],"settings":settings});
+            let admit = json!({"phase":"admit","request":req,"model":"m","endpoint_limits":{"max_output_tokens":100},"max_requests":8});
+            compare(admit.clone());
+            if let Ok(admission) = evaluate(&old, admit) {
+                let request = json!({"phase":"request","model":"m","request":req,"admission":admission.value,"request_message_projection":true});
+                compare(request.clone());
+                let exchange = evaluate(&old, request).unwrap().value;
+                for (status, body) in [
+                    (400, "strict tool limit"),
+                    (400, "response_format not supported with tools"),
+                    (429, r#"{"error":{"code":"rate"}}"#),
+                    (503, "unavailable"),
+                ] {
+                    compare(
+                        json!({"phase":"http_error","state":exchange["state"],"status":status,"body":body,"retry_after_ms":23}),
+                    );
+                }
+            }
+        }
+        let terminal = |settings: Value, message: Value, stop: &str| {
+            let mut state = start();
+            state["request"]["settings"] = settings;
+            state["deferred_messages"] = json!(true);
+            state["message"] = message;
+            state["usage"] = json!({"prompt_tokens":3,"completion_tokens":2});
+            state["stop"] = json!(stop);
+            state
+        };
+        for state in [
+            terminal(
+                json!({}),
+                json!({"role":"assistant","content":"ok","reasoning_content":"opaque"}),
+                "stop",
+            ),
+            terminal(
+                json!({}),
+                json!({"role":"assistant","content":"","refusal":"no"}),
+                "content_filter",
+            ),
+            terminal(
+                json!({}),
+                json!({"role":"assistant","content":""}),
+                "length",
+            ),
+            terminal(
+                json!({"completion_length_retries":1}),
+                json!({"role":"assistant","content":"partial"}),
+                "length",
+            ),
+            terminal(
+                json!({"json_schema":schema}),
+                json!({"role":"assistant","content":r#"{"answer":"ok"}"#}),
+                "length",
+            ),
+            terminal(
+                json!({"json_schema":schema}),
+                json!({"role":"assistant","content":"not JSON"}),
+                "stop",
+            ),
+            terminal(
+                json!({"json_schema":schema}),
+                json!({"role":"assistant","content":r#"{"wrong":3}"#}),
+                "stop",
+            ),
+            terminal(
+                json!({}),
+                json!({"role":"assistant","content":"","tool_calls":[{"id":"x","type":"function","function":{"name":"inspect","arguments":r#"{"n":18446744073709551615}"#}}]}),
+                "tool_calls",
+            ),
+            terminal(
+                json!({}),
+                json!({"role":"assistant","content":"","tool_calls":[{"id":"x","type":"function","function":{"name":"inspect","arguments":r#"{"n":"#}}]}),
+                "tool_calls",
+            ),
+            terminal(
+                json!({"completion_length_retries":1}),
+                json!({"role":"assistant","content":"","tool_calls":[{"id":"x","type":"function","function":{"name":"inspect","arguments":r#"{"n":"#}}]}),
+                "length",
+            ),
+        ] {
+            compare(json!({"phase":"finish","state":state}));
+        }
+        for value in [
+            json!({"role":"assistant","content":"hello"}),
+            json!({"role":"assistant","content":"hello","refusal":"no"}),
+            json!({"role":"assistant","content":"hello","audio":{}}),
+        ] {
+            compare(
+                json!({"phase":"native_epoch","local_call_ids":[],"stop_reason":"stop","native_messages":[{"role":"opaque","provider":"openai.chat_completions/v1","value":value}]}),
+            );
+        }
+        compare(json!({"phase":"unrecognized"}));
+    }
+
+    #[test]
     fn native_provider_failure_and_cancel_preserve_boundary() {
         let codec = crate::models::native::NativeCodec::ChatCompletionsV1;
         let old = Compiled::new(Arc::new(protocol(None))).unwrap();
