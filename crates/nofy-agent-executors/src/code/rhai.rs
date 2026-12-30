@@ -6,24 +6,20 @@ use rhai::{Dynamic, Engine, EvalAltResult, OptimizationLevel, Position};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    cell::RefCell,
-    collections::VecDeque,
     rc::Rc,
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
 
-const AST_CACHE_CAPACITY: usize = 128;
 const MIN_STRING_LIMIT: usize = 1024 * 1024;
 const MAX_STRING_LIMIT: usize = MAX_SINGLE_STRING_BYTES;
 const MAX_ARRAY_SIZE: usize = 4096;
 const MAX_MAP_SIZE: usize = 4096;
 
-type AstCacheEntry = (([u8; 32], u64), Rc<rhai::AST>);
+use rhai_guard::ast_cache::AstCache;
 
 thread_local! {
-    static AST_CACHE: RefCell<VecDeque<AstCacheEntry>> =
-        const { RefCell::new(VecDeque::new()) };
+    static AST_CACHE: AstCache<([u8; 32], u64)> = const { AstCache::new() };
 }
 
 #[derive(Clone)]
@@ -134,31 +130,13 @@ fn engine(
 fn compile_cached(source: &str, operations: u64, engine: &Engine) -> Result<Rc<rhai::AST>, String> {
     let digest: [u8; 32] = Sha256::digest(source.as_bytes()).into();
     let key = (digest, operations);
-    if let Some(cached) = AST_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let index = cache
-            .iter()
-            .position(|(cached_key, _)| cached_key == &key)?;
-        let entry = cache.remove(index)?;
-        let ast = entry.1.clone();
-        cache.push_back(entry);
-        Some(ast)
-    }) {
-        return Ok(cached);
-    }
-    let ast = Rc::new(
-        engine
-            .compile(source)
-            .map_err(|e| format!("invalid Rhai method source: {e}"))?,
-    );
     AST_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= AST_CACHE_CAPACITY {
-            cache.pop_front();
-        }
-        cache.push_back((key, ast.clone()));
-    });
-    Ok(ast)
+        cache.get_or_compile(key, || {
+            engine
+                .compile(source)
+                .map_err(|e| format!("invalid Rhai method source: {e}"))
+        })
+    })
 }
 
 pub(super) fn validate(source: &str, operations: u64) -> Result<(), String> {
@@ -259,6 +237,7 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rhai_guard::ast_cache::AST_CACHE_CAPACITY;
 
     #[test]
     fn ast_cache_reuses_compiled_ast_and_respects_bound() {
@@ -278,7 +257,7 @@ mod tests {
             let _ = compile_cached(&src, 10_000, &eng).unwrap();
         }
         AST_CACHE.with(|cache| {
-            assert!(cache.borrow().len() <= AST_CACHE_CAPACITY);
+            assert!(cache.entry_count() <= AST_CACHE_CAPACITY);
         });
     }
 

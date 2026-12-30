@@ -174,6 +174,31 @@ async fn identical_lease_coordinates_from_distinct_authorities_do_not_authorize_
     peer.release_lease(&next).await.unwrap();
 }
 
+#[tokio::test]
+async fn erased_authority_retains_only_the_lease_bound_capabilities() {
+    use nofy_agent_runtime::{
+        governance::BudgetStore, lease::LeaseAuthority, runtime_contract::RuntimeHandle,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let a = RuntimeHandle::erase(SqliteStore::open(&dir.path().join("a.db")).unwrap());
+    let b = RuntimeHandle::erase(SqliteStore::open(&dir.path().join("b.db")).unwrap());
+    assert!(a.fencing_epoch().is_none());
+    assert!(!a.tracks_capacity_liveness());
+    let proof = a
+        .acquire_lease("run".into(), "worker".into(), Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(b.fenced_state(&proof).is_err());
+    let state = a.fenced_state(&proof).unwrap();
+    assert!(state.fencing_epoch().is_some());
+    assert!(state.tracks_capacity_liveness());
+    state.save("thread", None, checkpoint(1)).await.unwrap();
+    assert_eq!(a.load("thread").await.unwrap().unwrap().revision, 1);
+    a.release_lease(&proof).await.unwrap();
+    assert!(state.save("thread", Some(1), checkpoint(2)).await.is_err());
+    assert_eq!(a.load("thread").await.unwrap().unwrap().revision, 1);
+}
+
 fn append(path: &Path, text: &str) {
     use std::io::Write;
     writeln!(

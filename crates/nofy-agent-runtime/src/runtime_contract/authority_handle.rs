@@ -135,121 +135,6 @@ impl RuntimeAuthorityPort for RuntimeHandle {
 }
 
 #[async_trait::async_trait]
-impl Checkpointer for FencedRuntimeState {
-    fn fencing_epoch(&self) -> Option<crate::state::CheckpointEpoch> {
-        Checkpointer::fencing_epoch(self.0.as_ref())
-    }
-    fn is_durable(&self) -> bool {
-        Checkpointer::is_durable(self.0.as_ref())
-    }
-    async fn load(&self, key: &str) -> Result<Option<Checkpoint>, Error> {
-        Checkpointer::load(self.0.as_ref(), key).await
-    }
-    async fn save(
-        &self,
-        key: &str,
-        expected: Option<u64>,
-        checkpoint: Checkpoint,
-    ) -> Result<(), Error> {
-        Checkpointer::save(self.0.as_ref(), key, expected, checkpoint).await
-    }
-    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
-    async fn save_native(
-        &self,
-        key: &str,
-        expected: Option<u64>,
-        write: crate::context_policy::history_segments::NativeHistoryWrite,
-    ) -> Result<Option<crate::context_policy::history_segments::NativeHistorySeal>, Error> {
-        Checkpointer::save_native(self.0.as_ref(), key, expected, write).await
-    }
-    async fn save_tool_media(
-        &self,
-        key: &str,
-        expected: Option<u64>,
-        checkpoint: Checkpoint,
-        commit: crate::media::ToolMediaCommit,
-    ) -> Result<(), Error> {
-        Checkpointer::save_tool_media(self.0.as_ref(), key, expected, checkpoint, commit).await
-    }
-}
-#[async_trait::async_trait]
-impl BudgetStore for FencedRuntimeState {
-    fn tracks_capacity_liveness(&self) -> bool {
-        BudgetStore::tracks_capacity_liveness(self.0.as_ref())
-    }
-    async fn has_live_capacity(&self, scope: &BudgetScope) -> Result<bool, Error> {
-        BudgetStore::has_live_capacity(self.0.as_ref(), scope).await
-    }
-    async fn refresh_capacity_liveness(
-        &self,
-        reservations: &[BudgetReservation],
-    ) -> Result<bool, Error> {
-        BudgetStore::refresh_capacity_liveness(self.0.as_ref(), reservations).await
-    }
-    fn is_durable(&self) -> bool {
-        BudgetStore::is_durable(self.0.as_ref())
-    }
-    fn storage_identity(&self) -> Option<String> {
-        BudgetStore::storage_identity(self.0.as_ref())
-    }
-    async fn enroll(&self, spec: &BudgetSpec) -> Result<BudgetSummary, Error> {
-        BudgetStore::enroll(self.0.as_ref(), spec).await
-    }
-    async fn inspect(&self, scope: &BudgetScope) -> Result<Option<BudgetSummary>, Error> {
-        BudgetStore::inspect(self.0.as_ref(), scope).await
-    }
-    async fn reserve(
-        &self,
-        spec: &BudgetSpec,
-        request: &BudgetRequest,
-    ) -> Result<BudgetDecision, Error> {
-        BudgetStore::reserve(self.0.as_ref(), spec, request).await
-    }
-    async fn admit_group(
-        &self,
-        specs: &[BudgetSpec],
-        request: &BudgetRequest,
-        controlled_resume: bool,
-    ) -> Result<crate::governance::BudgetGroupDecision, Error> {
-        BudgetStore::admit_group(self.0.as_ref(), specs, request, controlled_resume).await
-    }
-    fn supports_model_deferral(&self) -> bool {
-        BudgetStore::supports_model_deferral(self.0.as_ref())
-    }
-    async fn defer_model_group(
-        &self,
-        reservations: &[BudgetReservation],
-        proof: &crate::governance::ModelDeferral,
-    ) -> Result<Vec<BudgetSummary>, Error> {
-        BudgetStore::defer_model_group(self.0.as_ref(), reservations, proof).await
-    }
-    async fn settle_group(
-        &self,
-        reservations: &[BudgetReservation],
-        receipt: BudgetReceipt,
-    ) -> Result<Vec<BudgetSummary>, Error> {
-        BudgetStore::settle_group(self.0.as_ref(), reservations, receipt).await
-    }
-    async fn claim(&self, reservation: &BudgetReservation) -> Result<BudgetClaim, Error> {
-        BudgetStore::claim(self.0.as_ref(), reservation).await
-    }
-    async fn settle(
-        &self,
-        reservation: &BudgetReservation,
-        receipt: BudgetReceipt,
-    ) -> Result<BudgetSummary, Error> {
-        BudgetStore::settle(self.0.as_ref(), reservation, receipt).await
-    }
-    async fn events(
-        &self,
-        scope: &BudgetScope,
-        after: u64,
-        limit: usize,
-    ) -> Result<Vec<BudgetEvent>, Error> {
-        BudgetStore::events(self.0.as_ref(), scope, after, limit).await
-    }
-}
-#[async_trait::async_trait]
 impl InputInbox for FencedRuntimeState {
     fn identity(&self) -> String {
         InputInbox::identity(self.0.as_ref())
@@ -319,10 +204,13 @@ impl FencedHookEffects for FencedRuntimeState {
         FencedHookEffects::hook_reconciliation_id(self.0.as_ref(), effect_id).await
     }
 }
-macro_rules! delegate_authority {
-    ($target:ty, [$($generics:tt)*]) => {
+// Both handles expose the same ordinary port methods. Only the lease-bound
+// handle forwards native checkpoint writes and live-capacity ownership.
+macro_rules! delegate_checkpoint {
+    ($target:ty, [$($generics:tt)*], [$($extra:tt)*]) => {
 #[async_trait::async_trait]
 impl $($generics)* Checkpointer for $target {
+    $($extra)*
     fn is_durable(&self) -> bool {
         Checkpointer::is_durable(self.0.as_ref())
     }
@@ -345,8 +233,13 @@ impl $($generics)* Checkpointer for $target {
         Checkpointer::save_tool_media(self.0.as_ref(),key,expected,checkpoint,commit).await
     }
 }
+    };
+}
+macro_rules! delegate_budget {
+    ($target:ty, [$($generics:tt)*], [$($extra:tt)*]) => {
 #[async_trait::async_trait]
 impl $($generics)* BudgetStore for $target {
+    $($extra)*
     fn is_durable(&self) -> bool {
         BudgetStore::is_durable(self.0.as_ref())
     }
@@ -395,6 +288,40 @@ impl $($generics)* BudgetStore for $target {
         BudgetStore::events(self.0.as_ref(), scope, after, limit).await
     }
 }
+    };
+}
+delegate_checkpoint!(FencedRuntimeState, [], [
+    fn fencing_epoch(&self) -> Option<crate::state::CheckpointEpoch> {
+        Checkpointer::fencing_epoch(self.0.as_ref())
+    }
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    async fn save_native(
+        &self,
+        key: &str,
+        expected: Option<u64>,
+        write: crate::context_policy::history_segments::NativeHistoryWrite,
+    ) -> Result<Option<crate::context_policy::history_segments::NativeHistorySeal>, Error> {
+        Checkpointer::save_native(self.0.as_ref(), key, expected, write).await
+    }
+]);
+delegate_budget!(FencedRuntimeState, [], [
+    fn tracks_capacity_liveness(&self) -> bool {
+        BudgetStore::tracks_capacity_liveness(self.0.as_ref())
+    }
+    async fn has_live_capacity(&self, scope: &BudgetScope) -> Result<bool, Error> {
+        BudgetStore::has_live_capacity(self.0.as_ref(), scope).await
+    }
+    async fn refresh_capacity_liveness(
+        &self,
+        reservations: &[BudgetReservation],
+    ) -> Result<bool, Error> {
+        BudgetStore::refresh_capacity_liveness(self.0.as_ref(), reservations).await
+    }
+]);
+macro_rules! delegate_authority {
+    ($target:ty, [$($generics:tt)*]) => {
+    delegate_checkpoint!($target, [$($generics)*], []);
+    delegate_budget!($target, [$($generics)*], []);
 #[async_trait::async_trait]
 impl $($generics)* MailboxSender for $target {
     async fn submit(&self, envelope: MailEnvelope) -> Result<MailDelivery, Error> {

@@ -20,15 +20,11 @@ use nofy_agent_runtime::{
 use rhai::{Dynamic, Engine, OptimizationLevel};
 #[cfg(feature = "rhai")]
 use std::{
-    cell::RefCell,
-    collections::VecDeque,
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
-#[cfg(feature = "rhai")]
-const AST_CACHE_CAPACITY: usize = 128;
 #[cfg(feature = "rhai")]
 const MAX_ARRAY_SIZE: usize = 16384;
 #[cfg(feature = "rhai")]
@@ -45,7 +41,7 @@ enum Terminal {
 
 #[cfg(feature = "rhai")]
 thread_local! {
-    static AST_CACHE: RefCell<VecDeque<(String, Rc<rhai::AST>)>> = const { RefCell::new(VecDeque::new()) };
+    static AST_CACHE: rhai_guard::ast_cache::AstCache<String> = const { rhai_guard::ast_cache::AstCache::new() };
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -499,32 +495,16 @@ impl Protocol {
             return Err(invalid("native control cannot compile Rhai"));
         }
         let key = content_digest(&self.source)?;
-        if let Some(cached) = AST_CACHE.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            let index = cache
-                .iter()
-                .position(|(cached_key, _)| cached_key == &key)?;
-            let entry = cache.remove(index)?;
-            let ast = entry.1.clone();
-            cache.push_back(entry);
-            Some(ast)
-        }) {
-            return Ok(cached);
-        }
         // No constant folding executes user expressions during pure build.
-        let compiled = Rc::new(
-            engine(&self.limits, Arc::default(), CancellationToken::new())
-                .compile(&self.source)
-                .map_err(|error| invalid(format!("invalid model protocol Rhai source: {error}")))?,
-        );
         AST_CACHE.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            if cache.len() >= AST_CACHE_CAPACITY {
-                cache.pop_front();
-            }
-            cache.push_back((key, compiled.clone()));
-        });
-        Ok(compiled)
+            cache.get_or_compile(key, || {
+                engine(&self.limits, Arc::default(), CancellationToken::new())
+                    .compile(&self.source)
+                    .map_err(|error| {
+                        invalid(format!("invalid model protocol Rhai source: {error}"))
+                    })
+            })
+        })
     }
 }
 #[cfg(feature = "rhai")]
