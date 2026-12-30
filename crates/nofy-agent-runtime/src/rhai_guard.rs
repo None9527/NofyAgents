@@ -14,6 +14,8 @@
 //!   `keys`, `values`, `push`, `insert`, `mixin`, `fill_with`).
 //! - Streaming `serde::de::DeserializeSeed` bounded JSON parser that rejects oversized
 //!   node counts, nesting depth, and accumulated bytes before allocating a full DOM.
+pub mod json;
+
 use rhai::packages::{
     ArithmeticPackage, BasicArrayPackage, BasicFnPackage, BasicIteratorPackage, BasicMapPackage,
     BasicMathPackage, BasicStringPackage, LogicPackage, MoreStringPackage, Package,
