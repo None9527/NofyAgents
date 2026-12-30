@@ -400,3 +400,6 @@ the stopped fault arm are not counted as passing positive cases.
   production lines and 93 total Rust lines; C12's correctness work is
   measured separately, not claimed as a repository-wide net decrease.
   Three-platform CI and real network database validation remain pending.
+
+Final local revision 44b2463f: Runtime, Executors, Modules, Host and Eval
+all-feature regression 1,159 passed, 0 failed, 93 ignored (84 suite summaries). This is a different crate set than the prior Server-inclusive run, not a direct change in coverage. Native DB/three-platform CI remain pending.
