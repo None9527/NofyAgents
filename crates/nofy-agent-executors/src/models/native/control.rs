@@ -14,6 +14,14 @@ pub(super) enum Provider {
     Messages,
 }
 
+fn put(value: &mut Value, key: &str, entry: Value) -> Result<()> {
+    value
+        .as_object_mut()
+        .ok_or_else(|| failure("control_state_contract"))?
+        .insert(key.to_owned(), entry);
+    Ok(())
+}
+
 fn setting<'a>(s: &'a Value, key: &str, default: &'a str) -> &'a str {
     field(s, key).as_str().unwrap_or(default)
 }
@@ -198,10 +206,9 @@ pub(super) fn chat_native_epoch(input: &Value) -> Value {
     let Some(messages) = field(input, "native_messages").as_array() else {
         return Value::Null;
     };
-    if messages.len() != 1 {
+    let [message] = messages.as_slice() else {
         return Value::Null;
-    }
-    let message = &messages[0];
+    };
     if field(message, "role") != "opaque"
         || field(message, "provider") != "openai.chat_completions/v1"
     {
@@ -330,8 +337,10 @@ fn exchange(mut state: Value, cap: usize, provider: Provider) -> Result<Value> {
     let mut projected = nullable_array(field(request, "messages"))?.to_vec();
     let mut body = json!({"model":field(&state,"model"),"stream":streaming});
     match provider {
-        Provider::Chat if streaming => body["stream_options"] = json!({"include_usage":true}),
-        Provider::Responses => body["store"] = json!(false),
+        Provider::Chat if streaming => {
+            put(&mut body, "stream_options", json!({"include_usage":true}))?
+        }
+        Provider::Responses => put(&mut body, "store", json!(false))?,
         _ => {}
     }
     let choice = field(s, "tool_choice");
@@ -367,15 +376,15 @@ fn exchange(mut state: Value, cap: usize, provider: Provider) -> Result<Value> {
                     Provider::Messages => json!({"name":field(f,"name"),"input_schema":parameters}),
                 };
                 if !field(f, "description").is_null() {
-                    func["description"] = field(f, "description").clone();
+                    put(&mut func, "description", field(f, "description").clone())?;
                 }
                 if is_strict {
-                    func["strict"] = json!(true);
+                    put(&mut func, "strict", json!(true))?;
                 }
                 let wire = match provider {
                     Provider::Chat => json!({"type":"function","function":func}),
                     Provider::Responses => {
-                        func["type"] = json!("function");
+                        put(&mut func, "type", json!("function"))?;
                         func
                     }
                     Provider::Messages => func,
@@ -394,25 +403,33 @@ fn exchange(mut state: Value, cap: usize, provider: Provider) -> Result<Value> {
         output
     };
     match provider {
-        Provider::Chat if !output.is_null() => body["max_completion_tokens"] = output.clone(),
-        Provider::Responses if !output.is_null() => body["max_output_tokens"] = output.clone(),
+        Provider::Chat if !output.is_null() => {
+            put(&mut body, "max_completion_tokens", output.clone())?
+        }
+        Provider::Responses if !output.is_null() => {
+            put(&mut body, "max_output_tokens", output.clone())?
+        }
         Provider::Messages => {
-            body["max_tokens"] = if output.is_null() {
-                json!(4096)
-            } else {
-                output.clone()
-            }
+            put(
+                &mut body,
+                "max_tokens",
+                if output.is_null() {
+                    json!(4096)
+                } else {
+                    output.clone()
+                },
+            )?;
         }
         _ => {}
     }
     for key in ["temperature", "top_p"] {
         if !field(s, key).is_null() {
-            body[key] = field(s, key).clone();
+            put(&mut body, key, field(s, key).clone())?;
         }
     }
     let effort = field(s, "reasoning_effort");
     match provider {
-        Provider::Chat if !effort.is_null() => body["reasoning_effort"] = effort.clone(),
+        Provider::Chat if !effort.is_null() => put(&mut body, "reasoning_effort", effort.clone())?,
         Provider::Responses => {
             let mut reasoning = serde_json::Map::new();
             if !effort.is_null() {
@@ -423,34 +440,49 @@ fn exchange(mut state: Value, cap: usize, provider: Provider) -> Result<Value> {
                 reasoning.insert("summary".into(), summary.clone());
             }
             if !reasoning.is_empty() {
-                body["reasoning"] = Value::Object(reasoning);
+                put(&mut body, "reasoning", Value::Object(reasoning))?;
             }
             if !field(s, "prompt_cache_key").is_null() {
-                body["prompt_cache_key"] = field(s, "prompt_cache_key").clone();
+                put(
+                    &mut body,
+                    "prompt_cache_key",
+                    field(s, "prompt_cache_key").clone(),
+                )?;
             }
         }
         Provider::Messages if !effort.is_null() && effort != "none" && effort != "minimal" => {
-            body["thinking"] = json!({"type":"adaptive","display":"summarized"});
-            body["output_config"] =
-                json!({"effort":if effort=="xhigh"{json!("high")}else{effort.clone()}});
+            put(
+                &mut body,
+                "thinking",
+                json!({"type":"adaptive","display":"summarized"}),
+            )?;
+            put(
+                &mut body,
+                "output_config",
+                json!({"effort":if effort=="xhigh"{json!("high")}else{effort.clone()}}),
+            )?;
         }
         _ => {}
     }
     if !choice.is_null() && (provider != Provider::Messages || choice != "none") {
-        body["tool_choice"] = match provider {
-            Provider::Chat if choice.is_object() => {
-                json!({"type":"function","function":{"name":field(choice,"function")}})
-            }
-            Provider::Responses if choice.is_object() => {
-                json!({"type":"function","name":field(choice,"function")})
-            }
-            Provider::Messages if choice.is_object() => {
-                json!({"type":"tool","name":field(choice,"function")})
-            }
-            Provider::Messages if choice == "required" => json!({"type":"any"}),
-            Provider::Messages => json!({"type":"auto"}),
-            _ => choice.clone(),
-        };
+        put(
+            &mut body,
+            "tool_choice",
+            match provider {
+                Provider::Chat if choice.is_object() => {
+                    json!({"type":"function","function":{"name":field(choice,"function")}})
+                }
+                Provider::Responses if choice.is_object() => {
+                    json!({"type":"function","name":field(choice,"function")})
+                }
+                Provider::Messages if choice.is_object() => {
+                    json!({"type":"tool","name":field(choice,"function")})
+                }
+                Provider::Messages if choice == "required" => json!({"type":"any"}),
+                Provider::Messages => json!({"type":"auto"}),
+                _ => choice.clone(),
+            },
+        )?;
     }
     let schema = field(s, "json_schema");
     if !schema.is_null() {
@@ -464,7 +496,7 @@ fn exchange(mut state: Value, cap: usize, provider: Provider) -> Result<Value> {
             } else {
                 format!("Return the final answer as JSON satisfying {schema_text}")
             };
-            body["system"] = json!([{"type":"text","text":prompt}]);
+            put(&mut body, "system", json!([{"type":"text","text":prompt}]))?;
         } else if format_disabled {
             let prompt = if schema == true {
                 "Return the final answer as valid JSON.".into()
@@ -490,33 +522,45 @@ fn exchange(mut state: Value, cap: usize, provider: Provider) -> Result<Value> {
                 }
             };
             if provider == Provider::Chat {
-                body["response_format"] = format;
+                put(&mut body, "response_format", format)?;
             } else {
-                body["text"] = json!({"format":format});
+                put(&mut body, "text", json!({"format":format}))?;
             }
         }
     }
     if !mapped.is_empty() {
-        body["tools"] = json!(mapped);
+        put(&mut body, "tools", json!(mapped))?;
     }
-    state["strict_tools_disabled"] = json!(strict_disabled);
+    put(&mut state, "strict_tools_disabled", json!(strict_disabled))?;
     let path = match provider {
         Provider::Chat => {
-            state["structured_format_disabled"] = json!(format_disabled);
-            state["message"] = json!({"role":"assistant","content":""});
-            state["calls"] = json!([]);
-            state["usage"] = json!({});
-            state["metadata"] = json!({});
-            state["stop"] = Value::Null;
-            state["seen"] = json!(false);
+            put(
+                &mut state,
+                "structured_format_disabled",
+                json!(format_disabled),
+            )?;
+            put(
+                &mut state,
+                "message",
+                json!({"role":"assistant","content":""}),
+            )?;
+            put(&mut state, "calls", json!([]))?;
+            put(&mut state, "usage", json!({}))?;
+            put(&mut state, "metadata", json!({}))?;
+            put(&mut state, "stop", Value::Null)?;
+            put(&mut state, "seen", json!(false))?;
             "chat/completions"
         }
         Provider::Responses => {
-            state["structured_format_disabled"] = json!(format_disabled);
-            state["response"] = json!({});
-            state["items"] = json!([]);
-            state["completed"] = json!([]);
-            state["seen"] = json!(false);
+            put(
+                &mut state,
+                "structured_format_disabled",
+                json!(format_disabled),
+            )?;
+            put(&mut state, "response", json!({}))?;
+            put(&mut state, "items", json!([]))?;
+            put(&mut state, "completed", json!([]))?;
+            put(&mut state, "seen", json!(false))?;
             "responses"
         }
         Provider::Messages => {
@@ -524,11 +568,15 @@ fn exchange(mut state: Value, cap: usize, provider: Provider) -> Result<Value> {
                 .as_object_mut()
                 .ok_or_else(|| failure("request_contract"))?
                 .remove("structured_format_disabled");
-            state["message"] = json!({"role":"assistant","content":[]});
-            state["blocks"] = json!([]);
-            state["arguments"] = json!([]);
-            state["stopped"] = json!([]);
-            state["usage"] = json!({});
+            put(
+                &mut state,
+                "message",
+                json!({"role":"assistant","content":[]}),
+            )?;
+            put(&mut state, "blocks", json!([]))?;
+            put(&mut state, "arguments", json!([]))?;
+            put(&mut state, "stopped", json!([]))?;
+            put(&mut state, "usage", json!({}))?;
             "messages"
         }
     };
@@ -601,7 +649,7 @@ fn http_error(input: &Value, cap: usize, provider: Provider) -> Result<Value> {
             && mentions_conflict
         {
             let mut next = retry_state(state)?;
-            next["structured_format_disabled"] = json!(true);
+            put(&mut next, "structured_format_disabled", json!(true))?;
             return Ok(
                 json!({"next":exchange(next,cap,provider)?,"input_tokens":0,"output_tokens":0}),
             );
@@ -617,7 +665,7 @@ fn http_error(input: &Value, cap: usize, provider: Provider) -> Result<Value> {
                 || lower.contains("maximum of 20 strict"))
         {
             let mut next = retry_state(state)?;
-            next["strict_tools_disabled"] = json!(true);
+            put(&mut next, "strict_tools_disabled", json!(true))?;
             return Ok(
                 json!({"next":exchange(next,cap,provider)?,"input_tokens":0,"output_tokens":0}),
             );
@@ -712,13 +760,17 @@ fn length_retry_counted(
         );
     }
     let mut next = retry_state(state)?;
-    next["request"]["messages"].as_array_mut().ok_or_else(||failure("request_contract"))?.push(json!({
+    next.get_mut("request").and_then(|v| v.get_mut("messages")).and_then(Value::as_array_mut).ok_or_else(||failure("request_contract"))?.push(json!({
         "role":"user","content":"The previous response exceeded the output limit and was discarded before any local tool call executed. Produce a shorter complete response. If tools are needed, emit only one complete small local tool call at a time; do not batch large edits or repeat reasoning."
     }));
-    next["length_retries_used"] = json!(
-        used.checked_add(1)
-            .ok_or_else(|| failure("operation_limit"))?
-    );
+    put(
+        &mut next,
+        "length_retries_used",
+        json!(
+            used.checked_add(1)
+                .ok_or_else(|| failure("operation_limit"))?
+        ),
+    )?;
     Ok(
         json!({"next":exchange(next,cap,provider)?,"input_tokens":input,"output_tokens":output,"retry_reason":"completion_length"}),
     )
@@ -1028,15 +1080,21 @@ fn finish_response(
             match validate_candidate(schema, value, cap)? {
                 Err(error) => failure_message = Some(error),
                 Ok(value) => {
-                    response["output"] = json!(strings(&value, cap)?);
-                    response["info"]["structured_output"] = value.clone();
-                    response["tool_calls"] = json!([]);
+                    put(&mut response, "output", json!(strings(&value, cap)?))?;
+                    put(
+                        response
+                            .get_mut("info")
+                            .ok_or_else(|| failure("control_state_contract"))?,
+                        "structured_output",
+                        value.clone(),
+                    )?;
+                    put(&mut response, "tool_calls", json!([]))?;
                     response
                         .as_object_mut()
                         .ok_or_else(|| failure("finish_contract"))?
                         .remove("malformed_tool_calls");
                     if let Some(id) = final_id {
-                        response["messages"].as_array_mut().ok_or_else(||failure("finish_contract"))?.push(json!({"role":"tool","call_id":id,"content":{"structured_output":value},"is_error":false}));
+                        response.get_mut("messages").and_then(Value::as_array_mut).ok_or_else(||failure("finish_contract"))?.push(json!({"role":"tool","call_id":id,"content":{"structured_output":value},"is_error":false}));
                     }
                 }
             }
@@ -1047,8 +1105,9 @@ fn finish_response(
         if attempt >= count(s, "structured_output_retries", 2)? {
             return Err(reject("structured_output_invalid", &error));
         }
-        let mut repair = response["messages"]
-            .as_array()
+        let mut repair = response
+            .get("messages")
+            .and_then(Value::as_array)
             .ok_or_else(|| failure("finish_contract"))?
             .clone();
         for call in nullable_array(field(&response, "tool_calls"))? {
@@ -1056,47 +1115,65 @@ fn finish_response(
         }
         repair.push(json!({"role":"user","content":format!("Correct the final answer to match the declared JSON Schema. {error}. No tool in an invalid finalization batch was executed.")}));
         let mut next = retry_state(state)?;
-        next["trail"]
-            .as_array_mut()
+        next.get_mut("trail")
+            .and_then(Value::as_array_mut)
             .ok_or_else(|| failure("finish_contract"))?
             .extend(repair.iter().cloned());
-        next["request"]["messages"]
-            .as_array_mut()
+        next.get_mut("request")
+            .and_then(|v| v.get_mut("messages"))
+            .and_then(Value::as_array_mut)
             .ok_or_else(|| failure("finish_contract"))?
             .extend(repair);
-        next["attempt"] = json!(
-            attempt
-                .checked_add(1)
-                .ok_or_else(|| failure("operation_limit"))?
-        );
+        put(
+            &mut next,
+            "attempt",
+            json!(
+                attempt
+                    .checked_add(1)
+                    .ok_or_else(|| failure("operation_limit"))?
+            ),
+        )?;
         return Ok(
             json!({"next":exchange(next,cap,provider)?,"input_tokens":in_tokens,"output_tokens":out_tokens}),
         );
     }
     let mut messages = nullable_array(field(state, "trail"))?.to_vec();
     messages.append(
-        response["messages"]
-            .as_array_mut()
+        response
+            .get_mut("messages")
+            .and_then(Value::as_array_mut)
             .ok_or_else(|| failure("finish_contract"))?,
     );
-    response["messages"] = json!(messages);
+    put(&mut response, "messages", json!(messages))?;
     let used = count(state, "length_retries_used", 0)?;
     if used > 0 {
-        response["info"]["provider"]["completion_length_retries_used"] = json!(used);
+        put(
+            response
+                .get_mut("info")
+                .ok_or_else(|| failure("control_state_contract"))?
+                .get_mut("provider")
+                .ok_or_else(|| failure("control_state_contract"))?,
+            "completion_length_retries_used",
+            json!(used),
+        )?;
     }
     Ok(json!({"response":response}))
 }
 
 fn answer_provider(state: &Value, metadata: Value) -> Value {
-    let mut provider =
-        json!({"native":metadata,"structured_output_repairs":field(state,"attempt")});
+    let mut provider = serde_json::Map::new();
+    provider.insert("native".into(), metadata);
+    provider.insert(
+        "structured_output_repairs".into(),
+        field(state, "attempt").clone(),
+    );
     if field(state, "strict_tools_disabled").as_bool() == Some(true) {
-        provider["strict_tools_fallback"] = json!(true);
+        provider.insert("strict_tools_fallback".into(), json!(true));
     }
     if field(state, "structured_format_disabled").as_bool() == Some(true) {
-        provider["structured_format_fallback"] = json!(true);
+        provider.insert("structured_format_fallback".into(), json!(true));
     }
-    provider
+    Value::Object(provider)
 }
 
 pub(super) fn chat_finish(state: &Value, cap: usize) -> Result<Value> {
@@ -1109,7 +1186,7 @@ pub(super) fn chat_finish(state: &Value, cap: usize) -> Result<Value> {
                 "provider left a gap in tool call indices",
             ));
         }
-        message["tool_calls"] = json!(stream_calls);
+        put(&mut message, "tool_calls", json!(stream_calls))?;
     }
     let stop = field(state, "stop");
     let mut calls = Vec::new();
@@ -1135,10 +1212,21 @@ pub(super) fn chat_finish(state: &Value, cap: usize) -> Result<Value> {
                         .as_str()
                         .ok_or_else(|| failure("finish_contract"))?;
                     malformed.insert(id.into(), bad);
-                    sanitized["function"]["arguments"] = json!("{}");
+                    put(
+                        sanitized
+                            .get_mut("function")
+                            .ok_or_else(|| failure("control_state_contract"))?,
+                        "arguments",
+                        json!("{}"),
+                    )?;
                 } else {
-                    sanitized["function"]["arguments"] =
-                        json!(strings(field(&invocation, "arguments"), cap)?);
+                    put(
+                        sanitized
+                            .get_mut("function")
+                            .ok_or_else(|| failure("control_state_contract"))?,
+                        "arguments",
+                        json!(strings(field(&invocation, "arguments"), cap)?),
+                    )?;
                 }
                 kept.push(sanitized);
                 calls.push(invocation);
@@ -1152,7 +1240,7 @@ pub(super) fn chat_finish(state: &Value, cap: usize) -> Result<Value> {
                 .ok_or_else(|| failure("finish_contract"))?
                 .remove("tool_calls");
         } else {
-            message["tool_calls"] = json!(kept);
+            put(&mut message, "tool_calls", json!(kept))?;
         }
     }
     let output = field(&message, "content");
@@ -1185,7 +1273,7 @@ pub(super) fn chat_finish(state: &Value, cap: usize) -> Result<Value> {
     }
     let usage = field(state, "usage");
     let mut metadata = field(state, "metadata").clone();
-    metadata["usage"] = usage.clone();
+    put(&mut metadata, "usage", usage.clone())?;
     let provider = answer_provider(state, metadata);
     let mut response = json!({
         "output":output,"tool_calls":calls,"messages":[{"role":"opaque","provider":"openai.chat_completions/v1","value":message}],
@@ -1193,7 +1281,7 @@ pub(super) fn chat_finish(state: &Value, cap: usize) -> Result<Value> {
         "info":{"stop_reason":stop,"refusal":refusal,"structured_output":null,"provider":provider}
     });
     if !malformed.is_empty() {
-        response["malformed_tool_calls"] = json!(malformed);
+        put(&mut response, "malformed_tool_calls", json!(malformed))?;
     }
     finish_response(state, response, cap, Provider::Chat)
 }
@@ -1265,7 +1353,7 @@ fn responses_finish(state: &Value, cap: usize) -> Result<Value> {
                         malformed: bad,
                     } => {
                         if let Some(bad) = bad {
-                            retained["arguments"] = json!("{}");
+                            put(&mut retained, "arguments", json!("{}"))?;
                             malformed.insert(
                                 field(&invocation, "id")
                                     .as_str()
@@ -1274,8 +1362,11 @@ fn responses_finish(state: &Value, cap: usize) -> Result<Value> {
                                 bad,
                             );
                         } else {
-                            retained["arguments"] =
-                                json!(strings(field(&invocation, "arguments"), cap)?);
+                            put(
+                                &mut retained,
+                                "arguments",
+                                json!(strings(field(&invocation, "arguments"), cap)?),
+                            )?;
                         }
                         calls.push(invocation);
                     }
@@ -1319,7 +1410,7 @@ fn responses_finish(state: &Value, cap: usize) -> Result<Value> {
     let mut answer = json!({"output":output,"tool_calls":calls,"messages":messages,"input_tokens":input,"output_tokens":generated,
          "info":{"stop_reason":stop,"refusal":refusal,"structured_output":null,"provider":answer_provider(state,response.clone())}});
     if !malformed.is_empty() {
-        answer["malformed_tool_calls"] = json!(malformed);
+        put(&mut answer, "malformed_tool_calls", json!(malformed))?;
     }
     finish_response(state, answer, cap, Provider::Responses)
 }
@@ -1339,19 +1430,24 @@ fn messages_finish(state: &Value, cap: usize) -> Result<Value> {
         }
         let native = json!({"role":"opaque","provider":"anthropic.messages/v1","value":{"role":"assistant","content":field(message,"content")}});
         let mut next = retry_state(state)?;
-        next["trail"]
-            .as_array_mut()
+        next.get_mut("trail")
+            .and_then(Value::as_array_mut)
             .ok_or_else(|| failure("finish_contract"))?
             .push(native.clone());
-        next["request"]["messages"]
-            .as_array_mut()
+        next.get_mut("request")
+            .and_then(|v| v.get_mut("messages"))
+            .and_then(Value::as_array_mut)
             .ok_or_else(|| failure("finish_contract"))?
             .push(native);
-        next["hosted_rounds"] = json!(
-            rounds
-                .checked_add(1)
-                .ok_or_else(|| failure("operation_limit"))?
-        );
+        put(
+            &mut next,
+            "hosted_rounds",
+            json!(
+                rounds
+                    .checked_add(1)
+                    .ok_or_else(|| failure("operation_limit"))?
+            ),
+        )?;
         next.as_object_mut()
             .ok_or_else(|| failure("finish_contract"))?
             .remove("length_retries_used");
@@ -1412,7 +1508,7 @@ fn messages_finish(state: &Value, cap: usize) -> Result<Value> {
                             .ok_or_else(|| failure("finish_contract"))?;
                         map.remove("_raw_arguments");
                         map.remove("_empty_argument_stream");
-                        item["input"] = field(&invocation, "arguments").clone();
+                        put(&mut item, "input", field(&invocation, "arguments").clone())?;
                         clean.push(item);
                         if let Some(bad) = bad {
                             malformed.insert(
@@ -1451,13 +1547,13 @@ fn messages_finish(state: &Value, cap: usize) -> Result<Value> {
         ));
     }
     let mut metadata = message.clone();
-    metadata["content"] = json!(clean);
-    metadata["usage"] = usage.clone();
+    put(&mut metadata, "content", json!(clean))?;
+    put(&mut metadata, "usage", usage.clone())?;
     let (input, generated) = usage_pair(usage, Provider::Messages)?;
     let mut answer = json!({"output":output,"tool_calls":calls,"messages":[{"role":"opaque","provider":"anthropic.messages/v1","value":{"role":"assistant","content":clean}}],
         "input_tokens":input,"output_tokens":generated,"info":{"stop_reason":stop,"refusal":refusal,"structured_output":null,"provider":answer_provider(state,metadata)}});
     if !malformed.is_empty() {
-        answer["malformed_tool_calls"] = json!(malformed);
+        put(&mut answer, "malformed_tool_calls", json!(malformed))?;
     }
     finish_response(state, answer, cap, Provider::Messages)
 }
@@ -1490,6 +1586,35 @@ mod tests {
     use nofy_agent_runtime::Error;
     use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn malformed_native_control_state_returns_error_instead_of_panicking() {
+        // IndexMut used to panic on a scalar metadata or assistant message.
+        let state = json!({
+            "request":{"settings":{}},
+            "message":{"role":"assistant","content":"valid output"},
+            "calls":[],
+            "metadata":42,
+            "usage":{"prompt_tokens":1,"completion_tokens":1},
+            "stop":"stop",
+            "trail":[]
+        });
+        for bad in [
+            state,
+            json!({"message":false,"calls":[{"id":"call","function":{"name":"read","arguments":"{}"}}]}),
+        ] {
+            let error = chat_finish(&bad, 65536).unwrap_err();
+            assert!(
+                matches!(error, Error::ModelFailure(ref f) if f.code.as_deref() == Some("control_state_contract")),
+                "{error:?}"
+            );
+        }
+        let wrong_request = json!({"request":{"settings":{"completion_length_retries":1},"messages":false},
+            "trail":[],"attempt":0,"admission":{}});
+        assert!(
+            length_retry_counted(&wrong_request, 1, 1, "length", 65536, Provider::Chat).is_err()
+        );
+    }
 
     #[test]
     fn full_native_structured_providers_match_legacy_control() {
