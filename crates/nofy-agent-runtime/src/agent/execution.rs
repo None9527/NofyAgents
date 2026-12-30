@@ -480,7 +480,10 @@ impl Agent {
         if let Some(command) = deferred_retry {
             loop {
                 match host
-                    .drain_inputs_with_replan(Some(&command.ticket), Some(&command))
+                    .drain_inputs_with_replan(Some(super::input_host::ModelReplan::Failed {
+                        ticket: &command.ticket,
+                        retry: Some(&command),
+                    }))
                     .await?
                 {
                     Some(Step::Complete(outcome)) => return Ok(outcome),

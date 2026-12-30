@@ -233,3 +233,55 @@ fixtures, real SQLite lost-transcript/ACK fault cases, previous exact
 retry, descendant and unknown-effect recovery tests. Dependency and
 platform guards passed. Local only; no CI or external model calls in this
 regression.
+
+### Successful response before local plan commitment
+
+An additional independent marker control showed a related issue even when
+the old sampling succeeded: if a steer was pending before the model
+returned its valid local tool plan, the old and new markers both executed
+instead of only the revised marker. The already-admitted-tool control and
+no-steer control passed on baseline. The same input arbitration now handles
+a physically selected local-only response with pending tool calls *before*
+the transcript/tool-plan CAS; no unexecuted plan is inserted into the
+working transcript when a validated steer is selected. Its original
+immutable model receipt and actual input/output tokens remain recorded,
+with a kernel-owned supersession status event (an adapter cannot forge it).
+The committed/admitted-tool batch still follows the existing effect and
+recovery protocol; a steer is not a rollback. Arbitration is a model
+response acceptance boundary, not a promise to cancel any effect that
+happens to have not physically started during a later race.
+
+The marker control now passes: pre-plan correction executes only
+`new-effect`; already-admitted executes and truthfully settles both
+`old-effect` and `new-effect` once; no steer still executes only
+`old-effect`. A deliberate SQLite CAS failure after a successful selected
+response and before the steering transcript commit also passed reopening:
+the committed original model receipt is replayed without a new provider
+invocation, steer delivered once, correct marker, all three actual sample
+usage counters included once, one supersession event. All 18 mailbox tests
+passed. Full regression/Clippy gates remain pending.
+
+Successful-response boundary local acceptance: **1,267 passed / 0 failed /
+89 ignored**, 92 suite summaries; all five crate all-feature/all-target
+Clippy with warnings denied, dependency and platform guards passed. No
+provider charges in these deterministic fixtures. Distinct marker and
+lost-CAS controls passed.
+
+## C12 real-model controlled evidence preflight
+
+`scripts/run-c12-real-steering.py` retains the user-facing goal, independent
+oracle and resource/receipt contracts of the live experiment. Frozen public
+sources: Vega stocks CSV at commit d6242eb1 (exact C11 source SHA verified),
+C11 public CI snapshot (exact SHA), AFlow MATH operator source at commit
+3f457218. Tasks use different report goals from C11, not the old A/B/A
+chain. Three domains (data, operations, software source analysis), each
+with original and revised report; 18 exact scorer controls passed (gold,
+alternate unordered row ordering, materially wrong rows), duplicate rows
+rejected. The verifier and inputs are frozen before paid calls. The gateway
+holds a real model request only after witnessing an actual committed source
+tool observation; exactly one durable correction per changed-goal arm;
+controlled HTTP rejection is deliberately upstream-unsent, not a paid
+inference. Ordinary model samples use the authorized real route and same
+normal-window settings. Isolated workspace, original-source integrity,
+correct artifact, absence of obsolete artifact, model/receipt accounting,
+and cleanup are evaluated independently. No claim of a live result yet.

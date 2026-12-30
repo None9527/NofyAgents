@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 
+// Kernel-only status on accepted steering before a selected local plan is
+// committed. An adapter cannot impersonate this boundary.
+pub(crate) const MODEL_RESPONSE_SUPERSEDED_STATUS: &str = "nofy_model_response_superseded_v1";
+
 /// Workspace invalidation counters for sessions and runs (quiet during token streams).
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct WorkspaceChanges {

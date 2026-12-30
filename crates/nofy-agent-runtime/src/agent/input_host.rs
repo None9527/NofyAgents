@@ -59,6 +59,21 @@ fn validate_view(
         )),
     }
 }
+/// A single input arbitration path for a local primary sample before its
+/// tool plan crosses the transcript/dispatch boundary. A failed attempt and
+/// a selected-but-not-committed response retain their own original receipts.
+#[derive(Clone, Copy)]
+pub(super) enum ModelReplan<'a> {
+    Failed {
+        ticket: &'a crate::governance::ModelRetryTicket,
+        retry: Option<&'a crate::governance::ModelRetryCommand>,
+    },
+    Selected {
+        operation_id: &'a str,
+        response: &'a crate::ModelResponse,
+    },
+}
+
 impl AgentHost<'_> {
     pub(super) fn start_mailbox_input(&mut self) -> Result<(), Error> {
         if self.closing && self.state.complete {
@@ -97,17 +112,20 @@ impl AgentHost<'_> {
         Ok(())
     }
     pub(super) async fn drain_inputs(&mut self) -> Result<Option<Step<RunOutcome>>, Error> {
-        self.drain_inputs_with_replan(None, None).await
+        self.drain_inputs_with_replan(None).await
     }
 
-    /// A settled, unselected primary response has no local tool to dispatch.
-    /// In that one case an accepted steer can retire the request and become
-    /// the next model input. Use the same mailbox/hook/acknowledgement path.
+    /// A steer received before the local plan is committed can become the
+    /// next model input. An already admitted tool batch is not cancelled.
+    /// Use the same mailbox/hook/acknowledgement path in both cases.
     pub(super) async fn drain_inputs_with_replan(
         &mut self,
-        replan: Option<&crate::governance::ModelRetryTicket>,
-        retry: Option<&crate::governance::ModelRetryCommand>,
+        replan: Option<ModelReplan<'_>>,
     ) -> Result<Option<Step<RunOutcome>>, Error> {
+        let retry = match replan {
+            Some(ModelReplan::Failed { retry, .. }) => retry,
+            _ => None,
+        };
         // Model-free roots watch their own cancellation channel but cannot
         // turn ordinary Agent mail into extra executable calls.
         if self.agent.model.is_none() {
@@ -397,44 +415,70 @@ impl AgentHost<'_> {
         ) {
             return self.settle_input(delivery, Some(error.to_string())).await;
         }
-        if let Some(ticket) = replan {
+        if let Some(replan) = replan {
             let pending = self.state.pending_model.as_ref().ok_or_else(|| {
-                Error::Checkpoint("settled steering replan lost its pending model".into())
+                Error::Checkpoint("steering replan lost its pending model".into())
             })?;
-            if ticket.operation_scope.is_some()
-                || ticket.operation_id != pending.operation_id
+            let operation = match replan {
+                ModelReplan::Failed { ticket, .. } if ticket.operation_scope.is_none() => {
+                    ticket.operation_id.as_str()
+                }
+                ModelReplan::Selected {
+                    operation_id,
+                    response,
+                } if !response.tool_calls.is_empty() => operation_id,
+                _ => return Err(Error::Checkpoint("invalid steering replan boundary".into())),
+            };
+            if operation != pending.operation_id
                 || crate::model::has_hosted_tools(&pending.request)
                 || delivery.envelope.input.kind() != InputKind::Interject
             {
-                return Err(Error::Checkpoint(
-                    "settled steering replan identity changed".into(),
-                ));
+                return Err(Error::Checkpoint("steering replan identity changed".into()));
             }
-            let recovery = self
-                .context
-                .capabilities
-                .get::<crate::governance::ModelRecovery>()
-                .ok_or_else(|| {
-                    Error::Checkpoint("settled steering replan requires model recovery".into())
-                })?;
-            // The immutable failed attempt remains in the journal/ledger.
-            // Closing eligibility before the input CAS is recoverable: if
-            // the CAS is lost, replaying the old settled failure recreates
-            // its ticket, never dispatches it, and reclaims this same input.
-            if let Some(command) = retry {
-                let sequence = recovery.authorize_steering(command, &delivery).await?;
-                *self.state.control_sequence_mut() = sequence
-                    .checked_add(crate::controllers::epoch(&self.context).await?)
-                    .ok_or_else(|| Error::Checkpoint("control sequence exhausted".into()))?;
-            } else {
-                recovery
-                    .completed(
-                        &self.context,
-                        &ticket.operation_id,
-                        &ticket.request_fingerprint,
-                        ticket.generation,
-                    )
-                    .await?;
+            match replan {
+                ModelReplan::Failed { ticket, retry } => {
+                    let recovery = self
+                        .context
+                        .capabilities
+                        .get::<crate::governance::ModelRecovery>()
+                        .ok_or_else(|| {
+                            Error::Checkpoint(
+                                "settled steering replan requires model recovery".into(),
+                            )
+                        })?;
+                    // The failed attempt remains immutable, including when
+                    // its retry eligibility is closed before the input CAS.
+                    if let Some(command) = retry {
+                        let sequence = recovery.authorize_steering(command, &delivery).await?;
+                        *self.state.control_sequence_mut() = sequence
+                            .checked_add(crate::controllers::epoch(&self.context).await?)
+                            .ok_or_else(|| {
+                                Error::Checkpoint("control sequence exhausted".into())
+                            })?;
+                    } else {
+                        recovery
+                            .completed(
+                                &self.context,
+                                &ticket.operation_id,
+                                &ticket.request_fingerprint,
+                                ticket.generation,
+                            )
+                            .await?;
+                    }
+                }
+                ModelReplan::Selected { response, .. } => {
+                    // The physically selected response remains in its model
+                    // receipt; none of its local tools was admitted. Account
+                    // the actual usage in the same checkpoint as the steer.
+                    *self.state.input_tokens_mut() = self
+                        .state
+                        .input_tokens
+                        .saturating_add(response.input_tokens);
+                    *self.state.output_tokens_mut() = self
+                        .state
+                        .output_tokens
+                        .saturating_add(response.output_tokens);
+                }
             }
             *self.state.pending_model_mut() = None;
             self.state.hook_progress_mut().prepared_model = None;
@@ -444,7 +488,29 @@ impl AgentHost<'_> {
         self.state.append(view);
         self.state.hook_progress_mut().synthetic_inputs.push(index);
         self.state.input_progress_mut().capture.insert(index, raw);
-        self.settle_input(delivery, None).await
+        let sequence = delivery.sequence;
+        let result = self.settle_input(delivery, None).await?;
+        if let Some(ModelReplan::Selected {
+            operation_id,
+            response,
+        }) = replan
+        {
+            self.emit(RunEvent::ModelUsage {
+                input_tokens: response.input_tokens,
+                output_tokens: response.output_tokens,
+                info: response.info.clone(),
+            })
+            .await?;
+            self.emit(RunEvent::ModelDelta {
+                delta: crate::ModelDelta::Status {
+                    name: crate::events::MODEL_RESPONSE_SUPERSEDED_STATUS.into(),
+                    data: json!({"operation_id":operation_id,"input_sequence":sequence,
+                    "unadmitted_tool_calls":response.tool_calls.len()}),
+                },
+            })
+            .await?;
+        }
+        Ok(result)
     }
     async fn settle_input(
         &mut self,

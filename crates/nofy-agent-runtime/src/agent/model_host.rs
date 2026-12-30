@@ -241,7 +241,12 @@ impl AgentHost<'_> {
             && let Some(ticket) = recovery.failure_ticket().await?
             && ticket.operation_scope.is_none()
             && ticket.operation_id == pending.operation_id
-            && let Some(control) = self.drain_inputs_with_replan(Some(&ticket), None).await?
+            && let Some(control) = self
+                .drain_inputs_with_replan(Some(super::input_host::ModelReplan::Failed {
+                    ticket: &ticket,
+                    retry: None,
+                }))
+                .await?
         {
             return Ok(control);
         }
@@ -272,6 +277,23 @@ impl AgentHost<'_> {
                     "malformed tool call error exceeds metadata bounds".into(),
                 ));
             }
+        }
+        // The provider has settled, but the local tool plan is not yet in
+        // the transcript or admitted. Let a previously queued, valid steer
+        // change that plan rather than execute actions from a stale request.
+        // Text-only answers and already committed batches keep their normal
+        // semantics, as do hosted/unknown effects.
+        if persistent_model
+            && !hosted_dependencies
+            && !response.tool_calls.is_empty()
+            && let Some(control) = self
+                .drain_inputs_with_replan(Some(super::input_host::ModelReplan::Selected {
+                    operation_id: &pending.operation_id,
+                    response: &response,
+                }))
+                .await?
+        {
+            return Ok(control);
         }
         *self.state.input_tokens_mut() = self
             .state

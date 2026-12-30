@@ -151,7 +151,10 @@ where
                 // Runtime-owned boundaries are never accepted from adapters.
                 // Preserve colliding provider data under a distinct status.
                 let delta = match delta {
-                    ModelDelta::Status { name, data } if name == ATTEMPT_STATUS => {
+                    ModelDelta::Status { name, data }
+                        if name == ATTEMPT_STATUS
+                            || name == crate::events::MODEL_RESPONSE_SUPERSEDED_STATUS =>
+                    {
                         ModelDelta::Status {
                             name: "adapter_status".into(),
                             data: json!({"name":name,"data":data}),

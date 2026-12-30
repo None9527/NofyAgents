@@ -103,6 +103,14 @@ fn compile(
     tools: Option<ToolCatalog>,
     hook: Option<Arc<HookRegistration>>,
 ) -> nofy_agent_runtime::program::CompiledProgram {
+    compile_with_model_journal(model, tools, hook, false)
+}
+fn compile_with_model_journal(
+    model: Arc<dyn Model>,
+    tools: Option<ToolCatalog>,
+    hook: Option<Arc<HookRegistration>>,
+    journal: bool,
+) -> nofy_agent_runtime::program::CompiledProgram {
     let mut registry = ModuleRegistry::default();
     registry
         .register_factory(Arc::new(StaticPromptFactory))
@@ -120,6 +128,13 @@ fn compile(
     ];
     let mut definition =
         json!({"name":"mail","model":{"id":"m","version":"1"},"prompt":{"id":"p","version":"1"}});
+    if journal {
+        registry
+            .register_factory(Arc::new(model_journal::ModelJournalFactory))
+            .unwrap();
+        modules.push(json!({"reference":{"id":"j","version":"1"},"factory":"binding.model_journal","config":{}}));
+        definition["bindings"] = json!([{"id":"j","version":"1"}]);
+    }
     if let Some(tools) = tools {
         registry
             .register_factory(Arc::new(InstanceFactory::new(
@@ -1441,5 +1456,277 @@ async fn late_steer_retry_recovers_lost_transcript_or_ack_without_old_generation
         drop(agent);
         drop(guarded);
         reopened.release(&lease).await.unwrap();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SuccessSteerBoundary {
+    BeforePlan,
+    LostPlanCommit,
+    AlreadyAdmitted,
+    NoSteer,
+}
+
+#[tokio::test]
+async fn steer_before_successful_model_plan_dispatch_reconsiders_obsolete_local_tool() {
+    success_steer_boundary(SuccessSteerBoundary::BeforePlan).await;
+}
+
+#[tokio::test]
+async fn superseded_successful_model_response_survives_lost_steer_checkpoint() {
+    success_steer_boundary(SuccessSteerBoundary::LostPlanCommit).await;
+}
+
+#[tokio::test]
+async fn steer_does_not_erase_an_already_admitted_effect() {
+    success_steer_boundary(SuccessSteerBoundary::AlreadyAdmitted).await;
+}
+
+#[tokio::test]
+async fn no_steer_keeps_original_local_plan() {
+    success_steer_boundary(SuccessSteerBoundary::NoSteer).await;
+}
+
+async fn success_steer_boundary(boundary: SuccessSteerBoundary) {
+    struct Planned {
+        requests: Arc<Mutex<Vec<ModelRequest>>>,
+        sampled: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+    #[async_trait::async_trait]
+    impl Model for Planned {
+        async fn complete(
+            &self,
+            request: ModelRequest,
+            _: &RunContext,
+        ) -> Result<ModelResponse, Error> {
+            let index = {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push(request.clone());
+                requests.len() - 1
+            };
+            let text = serde_json::to_string(&request.messages).unwrap();
+            let revised = text.contains("REVISED_TARGET");
+            let done=request.messages.iter().any(|m| matches!(m, Message::Tool {content,is_error:false,..} if content.to_string().contains("\"new-effect\"")));
+            let marker = if index == 0 {
+                self.sampled.notify_one();
+                self.release.notified().await;
+                Some("old-effect")
+            } else if revised && !done {
+                Some("new-effect")
+            } else {
+                None
+            };
+            Ok(ModelResponse {
+                tool_calls: marker
+                    .map(|marker| {
+                        vec![ToolCall {
+                            id: marker.into(),
+                            name: "record_marker".into(),
+                            arguments: json!({"marker":marker}),
+                        }]
+                    })
+                    .unwrap_or_default(),
+                output: if marker.is_none() {
+                    "complete".into()
+                } else {
+                    String::new()
+                },
+                input_tokens: 3,
+                output_tokens: 2,
+                ..Default::default()
+            })
+        }
+    }
+    struct Markers {
+        effects: Arc<Mutex<Vec<String>>>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        hold_old: bool,
+    }
+    impl Tool for Markers {
+        type Args = Value;
+        type Output = Value;
+        fn id(&self) -> nofy_tool::protocol::ToolId {
+            nofy_tool::protocol::ToolId::new("record_marker").unwrap()
+        }
+        fn description(&self, _: &nofy_tool::runtime::ListToolsContext) -> ToolDescription {
+            let mut d = ToolDescription::new("record_marker", "record the physical marker");
+            d.arguments_schema = Some(
+                json!({"type":"object","properties":{"marker":{"enum":["old-effect","new-effect"]}},"required":["marker"],"additionalProperties":false}),
+            );
+            d
+        }
+        async fn run(
+            &self,
+            _: ToolCallContext,
+            args: Value,
+        ) -> Result<Value, nofy_tool::runtime::ToolError> {
+            let marker = args["marker"].as_str().unwrap().to_owned();
+            self.effects.lock().unwrap().push(marker.clone());
+            if self.hold_old && marker == "old-effect" {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok(args)
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("runtime.db");
+    let mut store = SqliteStore::open(&path).unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let sampled = Arc::new(Notify::new());
+    let model_release = Arc::new(Notify::new());
+    let effects = Arc::new(Mutex::new(Vec::new()));
+    let tool_entered = Arc::new(Notify::new());
+    let tool_release = Arc::new(Notify::new());
+    let mut tools = ToolCatalog::new();
+    tools
+        .insert(ToolEntry::typed(Markers {
+            effects: effects.clone(),
+            entered: tool_entered.clone(),
+            release: tool_release.clone(),
+            hold_old: boundary == SuccessSteerBoundary::AlreadyAdmitted,
+        }))
+        .unwrap();
+    let compiled = compile_with_model_journal(
+        Arc::new(Planned {
+            requests: requests.clone(),
+            sampled: sampled.clone(),
+            release: model_release.clone(),
+        }),
+        Some(tools),
+        None,
+        true,
+    );
+    let work = tokio::spawn({
+        let store = store.clone();
+        let compiled = compiled.clone();
+        async move {
+            RunSupervisor::new(store)
+                .execute_program(&compiled, RunInput::new("perform old effect"), context())
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(3), sampled.notified())
+        .await
+        .unwrap();
+    if matches!(
+        boundary,
+        SuccessSteerBoundary::BeforePlan | SuccessSteerBoundary::LostPlanCommit
+    ) {
+        let receipt = store
+            .submit(envelope(
+                "new-target",
+                "REVISED_TARGET perform the new effect instead of the old effect",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(receipt.status, InputStatus::Pending);
+        assert!(effects.lock().unwrap().is_empty());
+        if boundary == SuccessSteerBoundary::LostPlanCommit {
+            let sql = rusqlite::Connection::open(&path).unwrap();
+            sql.execute_batch("CREATE TRIGGER lose_superseded_plan BEFORE UPDATE ON agent_runtime_checkpoints WHEN NEW.key='4:mailthread' AND instr(NEW.payload,'REVISED_TARGET')>0 AND json_extract(NEW.payload,'$.state.pending_model') IS NULL BEGIN SELECT RAISE(ABORT,'lost superseded plan commit'); END;").unwrap();
+        }
+    }
+    model_release.notify_one();
+    if boundary == SuccessSteerBoundary::AlreadyAdmitted {
+        tokio::time::timeout(Duration::from_secs(3), tool_entered.notified())
+            .await
+            .unwrap();
+        assert_eq!(*effects.lock().unwrap(), vec!["old-effect"]);
+        store
+            .submit(envelope(
+                "new-target",
+                "REVISED_TARGET perform the new effect instead of the old effect",
+            ))
+            .await
+            .unwrap();
+        tool_release.notify_one();
+    }
+    let first = tokio::time::timeout(Duration::from_secs(8), work)
+        .await
+        .unwrap()
+        .unwrap();
+    let result = if boundary == SuccessSteerBoundary::LostPlanCommit {
+        assert!(matches!(first, Err(Error::Checkpoint(_))), "{first:?}");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert!(effects.lock().unwrap().is_empty());
+        assert_eq!(
+            store
+                .input_status(&address(), "new-target")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            InputStatus::Claimed
+        );
+        let sql = rusqlite::Connection::open(&path).unwrap();
+        sql.execute_batch("DROP TRIGGER lose_superseded_plan")
+            .unwrap();
+        drop(sql);
+        drop(store);
+        store = SqliteStore::open(&path).unwrap();
+        RunSupervisor::new(store.clone())
+            .execute_program(&compiled, RunInput::resume(), context())
+            .await
+            .unwrap()
+    } else {
+        first.unwrap()
+    };
+    let RunOutcome::Completed { state, .. } = result else {
+        panic!("expected completed")
+    };
+    let expected: Vec<&str> = match boundary {
+        SuccessSteerBoundary::BeforePlan | SuccessSteerBoundary::LostPlanCommit => {
+            vec!["new-effect"]
+        }
+        SuccessSteerBoundary::AlreadyAdmitted => vec!["old-effect", "new-effect"],
+        SuccessSteerBoundary::NoSteer => vec!["old-effect"],
+    };
+    assert_eq!(*effects.lock().unwrap(), expected);
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        if boundary == SuccessSteerBoundary::NoSteer {
+            2
+        } else {
+            3
+        }
+    );
+    let expected_samples = if boundary == SuccessSteerBoundary::NoSteer {
+        2
+    } else {
+        3
+    };
+    assert_eq!(state.input_tokens, 3 * expected_samples);
+    assert_eq!(state.output_tokens, 2 * expected_samples);
+    if matches!(
+        boundary,
+        SuccessSteerBoundary::BeforePlan | SuccessSteerBoundary::LostPlanCommit
+    ) {
+        let events = store.events("run", 0, 1000).await.unwrap();
+        assert_eq!(events.iter().filter(|e| matches!(&e.event,
+            RunEvent::ModelDelta{delta:ModelDelta::Status{name,..}} if name=="nofy_model_response_superseded_v1")).count(), 1);
+    }
+    if boundary != SuccessSteerBoundary::NoSteer {
+        assert_eq!(
+            store
+                .input_status(&address(), "new-target")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            InputStatus::Delivered
+        );
+        assert_eq!(
+            state
+                .messages
+                .iter()
+                .filter(
+                    |m| matches!(m,Message::User{content} if content.contains("REVISED_TARGET"))
+                )
+                .count(),
+            1
+        );
     }
 }
