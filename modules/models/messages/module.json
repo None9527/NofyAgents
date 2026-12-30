@@ -1,7 +1,7 @@
 {
   "format": "nofy.module-package/v1",
   "name": "model-messages",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Frozen Anthropic Messages protocol and model adapter; connection and secret references supplied explicitly.",
   "parameters_schema": {
     "type": "object",
@@ -274,12 +274,6 @@
             "bundle": {
               "schema_version": 1,
               "files": {
-                "common.rhai": {
-                  "$file": "common.rhai"
-                },
-                "messages.rhai": {
-                  "$file": "messages.rhai"
-                },
                 "parameters.schema.json": {
                   "$file": "parameters.schema.json"
                 }
@@ -299,11 +293,7 @@
           "factory": "resource.model_protocol",
           "config": {
             "source": {
-              "kind": "artifact",
-              "entries": [
-                "common.rhai",
-                "messages.rhai"
-              ],
+              "kind": "native",
               "settings_schema": "parameters.schema.json"
             },
             "capabilities": {
@@ -312,10 +302,9 @@
               "structured_output": true
             },
             "limits": {
-              "max_requests": 8,
-              "max_eval_memory_bytes": 134217728
+              "max_requests": 8
             },
-            "native_codec": "messages_v2",
+            "native_codec": "messages_v3",
             "request_message_projection": true,
             "media_navigation": true,
             "native_wire_input": true

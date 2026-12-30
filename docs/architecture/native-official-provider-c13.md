@@ -107,3 +107,86 @@ The source delta is +1,412/-71 lines (including tests/fixture), not a
 production-size reduction claim while old compatibility still exists.
 Next: factor shared control into the other native providers and activate
 one current official package per protocol only after parity.
+
+## C13.2 local evidence — 22981c6f
+
+Responses V2 and Messages V3 share native admission, request control,
+fallback and structured-output repair with Chat Completions V2. All three
+retain their existing provider-native wire/history reducers and separate
+effect authority. The versioned hybrids remain executable; the new source
+declarations cannot carry executable Rhai.
+
+- Full phase differential and no-AST checks: 3/3; executor lib 52/52.
+- The existing HTTP profile suite: 43 passed, 4 ignored in each lane,
+  legacy default and native-control opt-in. Strict Clippy on executor,
+  Host and server passed.
+- Real Host helper stream replay: nine combinations (three providers,
+  original script, frozen hybrid and source-free native); exact unsigned
+  tool result, signed/opaque history, streamed deltas and terminal usage
+  preserved. The native lane carries only the settings schema.
+- Bare physical Host + Python tool + deterministic loopback model:
+  all six old/new provider combinations independently 6/6. Chat SSE;
+  Responses and Messages JSON on this business fixture (SSE covered by
+  the helper replay above). Hard Host kill and cold restart preserved the
+  same approval; zero preapproval effects, exactly one final stamp,
+  valid CAS, zero ledger vs event drift, no remaining orphans or zombies.
+  The loopback token counts are synthetic receipts, not paid-provider
+  usage; Responses 13,695 and Messages 14,175 each in both their old
+  and native lanes. These are correctness experiments, not inference
+  performance claims.
+- New candidate provider package versions Chat 0.1.8, Responses 0.1.5,
+  Messages 0.1.5, and canonical Main 0.3.18 pin exactly these digests.
+  Each provider source manifest and artifact contains only its settings
+  schema plus package declarations; scripts remain as compatibility
+  fixtures, never the selected official provider. No public push, remote
+  release or main merge. Candidate package validation and cross-platform
+  regression remain separate gates.
+
+## C13.3 scope: native mechanisms vs userland policy
+
+The current official compaction already has native context sizing,
+eligibility/indexing, source selection validation, media reference
+projection, receipt authority, independent recovery and original evidence.
+The userland indexed policy consumes only index facts for plan, a selected
+source for prepare and a typed response for finish; the old unindexed
+implementation is not on this default path.
+
+Do not port the obsolete unindexed paths merely to remove an interpreter.
+First measure policy invocation separately from Runtime projection, model
+sampling, media transfer, checkpoint and evidence recall. If native
+indexed policy is justified, implement just the versioned indexed contract
+under the existing factory/trait and reuse the same validation, sampling,
+and receipt path. Preserve KEEP_ORIGINAL, exact native text, original
+source retrieval, manual selection, ordering, and model decisions rather
+than turning compression into an inflexible truncation rule. Generic
+context.programmed and tool.rhai remain legitimate optional extensions.
+
+The simple update_plan policy is currently an 8-line pure script; it
+validates a declarative plan with at most one active item and records a
+result through existing Runtime semantics. It does not connect other
+languages, and is not a large-payload hot path. Do not create a general
+new tool language/VM to replace it; use a compact native implementation
+only if this demonstrably removes friction without fragmenting the
+factory surface. Rhai is also a compiled dependency (legacy protocol
+support); absence of script execution in an active provider is not the
+same claim as a script-free binary or fully script-free Main preset.
+
+### C13.2 package regression evidence
+
+The new Main template independently assembled all three providers with the
+new codec and schema-only artifact; the full prior Python script suite
+passed 213/217, four explicitly skipped. Actual Main fixture used the
+new Chat package for 12 complete turns, a hard restart and a final
+7,000-frame SSE turn: 13/13, final exactly one physical request, 7,004
+model delta events, 0.932 s fixture wall, clean teardown. This is not
+a matched throughput comparison or a paid-model inference result.
+
+The initial broader Rust run found one deliberately version-specific
+obsolete test expecting the official export to contain
+chat_completions.rhai. Kept the export/digest/tamper/real Host prepare
+checks and replaced that single old expectation with checks of the
+native codec, native source, absent script entries and exact schema-only
+artifact. Its entire main_agent suite then passed 8/8. All other tests
+that ran were green. Remaining server lifecycle/process-tree suites and
+final strict Clippy are tracked separately, as are cross-platform and
+real network-store CI.

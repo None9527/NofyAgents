@@ -352,7 +352,7 @@ fn omni_template_renders_in_rust_from_modules_repository_without_checked_in_froz
     assert_eq!(index["presets"].as_array().unwrap().len(), 1);
     assert_eq!(
         index["default"],
-        json!({"id":"main-agent","version":"0.3.17"})
+        json!({"id":"main-agent","version":"0.3.18"})
     );
     assert!(registry.get("omni", Some("0.1.0"), None).is_err());
     assert!(registry.get("main-agent", Some("0.2.0"), None).is_err());
@@ -361,7 +361,8 @@ fn omni_template_renders_in_rust_from_modules_repository_without_checked_in_froz
     assert!(registry.get("main-agent", Some("0.3.13"), None).is_err());
     assert!(registry.get("main-agent", Some("0.3.14"), None).is_err());
     assert!(registry.get("main-agent", Some("0.3.16"), None).is_err());
-    let canonical = registry.get("main-agent", Some("0.3.17"), None).unwrap();
+    assert!(registry.get("main-agent", Some("0.3.17"), None).is_err());
+    let canonical = registry.get("main-agent", Some("0.3.18"), None).unwrap();
     let declaration = canonical.json(&canonical.declaration).unwrap();
     assert_eq!(
         declaration["system"]["programs"]["main"]["definition"]["settings"]["recover_confirmed_length"],
@@ -376,7 +377,7 @@ fn omni_template_renders_in_rust_from_modules_repository_without_checked_in_froz
         "main-agent"
     );
     let mut source = registry
-        .get("main-agent", Some("0.3.17"), Some("assistant"))
+        .get("main-agent", Some("0.3.18"), Some("assistant"))
         .unwrap();
     nofy_agent_project::repository::verify_package_sources(&source).unwrap();
     source.settings_json = Some(
@@ -415,6 +416,35 @@ fn omni_template_renders_in_rust_from_modules_repository_without_checked_in_froz
         "MODEL_KEY"
     );
     assert!(pack(&source).is_ok());
+    // Each enabled official provider resolves a native codec with a schema-only
+    // artifact. A frozen package must not accidentally bundle script execution.
+    for (profile, prefix, codec) in [
+        ("chat_completions", "provider", "chat_completions_v2"),
+        ("responses", "provider-responses", "responses_v2"),
+        ("messages", "provider-messages", "messages_v3"),
+    ] {
+        let mut configured = source.clone();
+        let mut settings: serde_json::Value =
+            serde_json::from_str(configured.settings_json.as_ref().unwrap()).unwrap();
+        settings["model_protocol"] = json!(profile);
+        configured.settings_json = Some(settings.to_string());
+        let document = build(&configured, &FactoryKinds::new()).unwrap()["document"].clone();
+        let modules = document["modules"].as_array().unwrap();
+        let protocol = modules
+            .iter()
+            .find(|m| m["reference"]["id"] == format!("{prefix}.protocol"))
+            .unwrap();
+        assert_eq!(protocol["config"]["source"]["kind"], "native");
+        assert_eq!(protocol["config"]["native_codec"], codec);
+        assert!(protocol["config"]["source"].get("entries").is_none());
+        let artifact = modules
+            .iter()
+            .find(|m| m["reference"]["id"] == format!("{prefix}.artifact"))
+            .unwrap();
+        let files = artifact["config"]["bundle"]["files"].as_object().unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files.contains_key("parameters.schema.json"));
+    }
 }
 
 #[test]
@@ -547,7 +577,7 @@ fn fresh_omni_preset() -> Source {
         .unwrap();
     TemplateRegistry::open(&root)
         .unwrap()
-        .get("main-agent", Some("0.3.17"), Some("assistant"))
+        .get("main-agent", Some("0.3.18"), Some("assistant"))
         .unwrap()
 }
 fn missing_paths(source: &Source) -> Vec<String> {

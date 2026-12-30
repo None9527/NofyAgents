@@ -763,7 +763,24 @@ fn omni_repository_is_pinned_exportable_and_provider_source_is_complete() {
     assert!(document["programs"].get("assistant").is_some());
     assert!(document["programs"].get("main").is_none());
     let encoded = serde_json::to_string(&document).unwrap();
-    assert!(encoded.contains("chat_completions.rhai"));
+    // The complete official provider is now schema-only: the pinned native
+    // implementation belongs to the kernel, not a bundled script.
+    let modules = document["modules"].as_array().unwrap();
+    let protocol = modules
+        .iter()
+        .find(|m| m["reference"]["id"] == "provider.protocol")
+        .unwrap();
+    assert_eq!(protocol["config"]["native_codec"], "chat_completions_v2");
+    assert_eq!(protocol["config"]["source"]["kind"], "native");
+    assert!(protocol["config"]["source"].get("entries").is_none());
+    let artifact = modules
+        .iter()
+        .find(|m| m["reference"]["id"] == "provider.artifact")
+        .unwrap();
+    let files = artifact["config"]["bundle"]["files"].as_object().unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(files.contains_key("parameters.schema.json"));
+    assert!(!encoded.contains("chat_completions.rhai"));
     assert!(!encoded.contains("$file"));
     assert!(!encoded.contains("$parameter"));
     assert!(encoded.contains("assemble"));

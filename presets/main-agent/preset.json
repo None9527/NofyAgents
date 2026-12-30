@@ -340,7 +340,7 @@
       },
       "provider": {
         "bindings": {},
-        "digest": "a9ac3d1ef3028bf2cc9944c80f8f290d981e59dc96206d3266afd1907c36fff9",
+        "digest": "0a98055721d0846e7ce87ed59ea49e1a735263780a2f3f888b2ff7e13dc65ae0",
         "exports": {
           "connection": "connection",
           "model": "model",
@@ -365,11 +365,11 @@
           }
         },
         "repository": "nofy",
-        "version": "0.1.7"
+        "version": "0.1.8"
       },
       "provider-messages": {
         "bindings": {},
-        "digest": "b194ff9d54a512117f40b52f5007a9c94c6965f04445e9701d2c06d8c2b13605",
+        "digest": "2de44a16fad2ba249ed395ad8e5712708114ea4f5ef65a2fa048e2b214138ece",
         "exports": {
           "connection": "connection",
           "model": "model",
@@ -394,11 +394,11 @@
           }
         },
         "repository": "nofy",
-        "version": "0.1.4"
+        "version": "0.1.5"
       },
       "provider-responses": {
         "bindings": {},
-        "digest": "00925a21357b7eceb50c8d439f83985aa7f5013651e60fd52840566b739e8158",
+        "digest": "d6ae7c284033eb4c9c5d1aa45975186234532d693b45ac6c2b2a31547270c76f",
         "exports": {
           "connection": "connection",
           "model": "model",
@@ -423,7 +423,7 @@
           }
         },
         "repository": "nofy",
-        "version": "0.1.4"
+        "version": "0.1.5"
       },
       "resilience": {
         "bindings": {},

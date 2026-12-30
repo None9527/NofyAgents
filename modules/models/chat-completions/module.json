@@ -1,7 +1,7 @@
 {
   "format": "nofy.module-package/v1",
   "name": "model-chat-completions",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "Frozen Chat Completions protocol and model adapter; connection and secret references supplied explicitly.",
   "parameters_schema": {
     "type": "object",
@@ -274,12 +274,6 @@
             "bundle": {
               "schema_version": 1,
               "files": {
-                "common.rhai": {
-                  "$file": "common.rhai"
-                },
-                "chat_completions.rhai": {
-                  "$file": "chat_completions.rhai"
-                },
                 "parameters.schema.json": {
                   "$file": "parameters.schema.json"
                 }
@@ -299,11 +293,7 @@
           "factory": "resource.model_protocol",
           "config": {
             "source": {
-              "kind": "artifact",
-              "entries": [
-                "common.rhai",
-                "chat_completions.rhai"
-              ],
+              "kind": "native",
               "settings_schema": "parameters.schema.json"
             },
             "capabilities": {
@@ -312,16 +302,11 @@
               "structured_output": true
             },
             "limits": {
-              "max_requests": 8,
-              "max_eval_memory_bytes": 134217728
+              "max_requests": 8
             },
             "native_epoch": true,
-            "stream_retained_keys": [
-              "request",
-              "trail"
-            ],
             "request_message_projection": true,
-            "native_codec": "chat_completions_v1",
+            "native_codec": "chat_completions_v2",
             "media_navigation": true,
             "native_wire_input": true
           },
