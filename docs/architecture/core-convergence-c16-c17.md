@@ -243,3 +243,50 @@ scalable adapters pass above them without an artificial total quota.
 C16/C17 local gate is closed. The user authorized a single isolated
 combined CI push only after both stages completed; no intermediate stage
 commit was pushed, and main is not changed by this local acceptance.
+
+### C17 independent downstream hosting correction
+
+The sole combined CI push at 52569038 triggered platform run 52845833233
+and storage run 52845833210. The latter reached the independent
+network-only SDK live fixture, then aborted (SIGABRT) in the MySQL test.
+Earlier real PostgreSQL/MySQL command, atomic checkpoint and collaboration
+fixtures passed. The aborted process did not establish downstream PG
+execution or any later storage steps.
+
+Both native backend failures were reproduced in WSL using the *unmodified*
+candidate and independent unoptimized Cargo consumer: libtest's ordinary
+2 MiB thread stack overflowed. PostgreSQL with an 8 MiB diagnostic stack
+passed; GDB captured the nested inline async polling frames. This is not
+a recursive execution or a database-specific failure. The independent
+temporary package did not inherit the workspace's pre-existing
+RUST_MIN_STACK configuration, and the bare async API has a documented
+caller-owned stack contract (docs/runtime-hosting.md). No production stack
+budget or execution behavior was changed. Exploratory async boxing did not
+establish arbitrary small-stack safety and was not retained.
+
+The revised downstream fixture now exercises both previously supported
+hosting modes: the public managed process entry and the caller-owned
+current-thread Tokio runtime on an explicitly sized host thread. Both run
+typed and erased Supervisor execution and durable readback on PostgreSQL
+and MySQL. Actual isolated PostgreSQL 18.7 / MySQL 8.4.13 in WSL passed
+all four live fixtures in 0.89 s with no RUST_MIN_STACK override; dependency
+graph and SDK smoke test also passed. The CI PostgreSQL version is 17.
+This validates the existing hosting contract, not 2 MiB bare async safety.
+
+The original exact remote run completed 16/17 jobs overall: all 13
+platform jobs and three of four storage jobs succeeded. Only the
+backend-contract job failed as described above. The independent fixture
+correction was then verified by locally replaying the full backend-contract
+workflow from the real database command contract step through the final
+evaluation store contracts using the original test commands and isolated
+local databases (only endpoint/runner paths differed). All nine workflow
+steps passed, plus the managed entry contract. Rust reported 116 passes,
+zero failures across 19 summaries (six harness-ignored cases were executed
+in the corresponding explicit live invocations). The four prepared native
+topology tests passed, and all three SIGKILL/standalone leaf recovery phases
+verified exact effects, original authority retention and cleanup. The
+dedicated PostgreSQL and MySQL instances were stopped after verification.
+
+This is local recovery evidence for the one failed remote job, not a
+17/17 result for a new remote SHA. No production Rust file changed in this
+correction and no second CI push or main merge was performed.

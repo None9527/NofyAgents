@@ -1,6 +1,6 @@
 # Explicit application stack budgets
 
-`Agent::invoke` runs on its caller. It does not spawn a thread, create a runtime, or change cancellation and borrowed-future ownership. A current-thread Tokio runtime created on OS main uses that main thread's stack. Setting a Tokio worker stack size does not change the thread calling `Runtime::block_on`. **The bare async API remains compatible and can still overflow a small stack.**
+`Agent::invoke` runs on its caller. It does not spawn a thread, create a runtime, or change cancellation and borrowed-future ownership. A current-thread Tokio runtime created on OS main uses that main thread's stack. Setting a Tokio worker stack size does not change the thread calling `Runtime::block_on`. **The bare async API remains compatible and can still overflow a small stack.** The public `RunSupervisor::execute_program` (including network-only Runtime and erased authority) follows the same caller-owned contract.
 
 ## Recommended entry for standalone SDK applications
 
@@ -36,6 +36,8 @@ cargo run --offline -p nofy-agent-runtime --example managed_entry
 The native Rust contract test suite (`crates/nofy-agent-runtime/tests/managed_entry.rs`) verifies thread naming, current-thread Tokio runtime entry, non-`Send` future/output handling, runtime shutdown ordering before `Termination::report`, exit-code preservation, and panic payload propagation. The unmodified caller-owned async APIs remain unchanged; managed success does not establish that caller-owned runtimes fit a small stack.
 
 This SDK-only entry does not alter the Nofy resident host or unrelated threads.
+
+The independent network-only SDK fixture tests both this managed entry and an explicitly sized caller-owned current-thread runtime, including typed and erased native PostgreSQL/MySQL execution and durable readback. Its temporary Cargo package intentionally does not inherit the workspace's test-only stack environment.
 
 ## Costs and limits
 

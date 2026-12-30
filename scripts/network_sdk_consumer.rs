@@ -4,6 +4,7 @@ use nofy_agent_runtime::{
     Error, Model, ModelRequest, ModelResponse, RunContext, RunInput, RunOutcome, StaticPrompt,
     compile::compile_agent,
     history::ExecutionHistoryReader,
+    managed,
     network_storage::NetworkRuntimeCore,
     program::CompiledProgram,
     registry::{InstanceFactory, ModuleDefinition, ModuleInstance, ModuleRef, ModuleRegistry},
@@ -11,7 +12,7 @@ use nofy_agent_runtime::{
     supervisor::RunSupervisor,
 };
 use serde_json::json;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, process::ExitCode, sync::Arc};
 
 struct Respond;
 #[async_trait::async_trait]
@@ -108,14 +109,54 @@ async fn real_backend(var: &str) {
     }
 }
 
-#[tokio::test]
-#[ignore = "requires dedicated PostgreSQL native runtime database"]
-async fn postgres_downstream_supervisor() {
-    real_backend("NOFY_TEST_RUNTIME_POSTGRES_URL").await;
+// An independent Cargo package does not inherit the repository's test
+// thread stack configuration. Exercise the two documented hosting modes
+// directly; do not modify RUST_MIN_STACK, Tokio globals or production limits.
+fn managed_backend(var: &'static str) {
+    let code = managed::run(move || async move {
+        assert_eq!(std::thread::current().name(), Some("nofy-sdk-main"));
+        real_backend(var).await;
+        ExitCode::SUCCESS
+    });
+    assert_eq!(code, ExitCode::SUCCESS);
 }
 
-#[tokio::test]
+fn embedded_backend(var: &'static str) {
+    std::thread::Builder::new()
+        .name("downstream-embedded".into())
+        .stack_size(managed::STACK_BYTES)
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move { real_backend(var).await });
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires dedicated PostgreSQL native runtime database"]
+fn postgres_downstream_supervisor() {
+    managed_backend("NOFY_TEST_RUNTIME_POSTGRES_URL");
+}
+
+#[test]
 #[ignore = "requires dedicated MySQL native runtime database"]
-async fn mysql_downstream_supervisor() {
-    real_backend("NOFY_TEST_RUNTIME_MYSQL_URL").await;
+fn mysql_downstream_supervisor() {
+    managed_backend("NOFY_TEST_RUNTIME_MYSQL_URL");
+}
+
+#[test]
+#[ignore = "requires dedicated PostgreSQL native runtime database"]
+fn postgres_embedded_supervisor() {
+    embedded_backend("NOFY_TEST_RUNTIME_POSTGRES_URL");
+}
+
+#[test]
+#[ignore = "requires dedicated MySQL native runtime database"]
+fn mysql_embedded_supervisor() {
+    embedded_backend("NOFY_TEST_RUNTIME_MYSQL_URL");
 }
