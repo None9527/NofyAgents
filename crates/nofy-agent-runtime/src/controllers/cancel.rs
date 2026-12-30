@@ -1,5 +1,5 @@
 use super::*;
-use crate::supervisor::ChildCancelResumeCommand;
+use crate::runtime_contract::ChildCancelResumeCommand;
 
 impl ControllerBinding {
     fn cancel_accepted(

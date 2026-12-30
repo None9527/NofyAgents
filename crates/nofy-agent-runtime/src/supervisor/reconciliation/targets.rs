@@ -1,11 +1,13 @@
 //! Bounded advisory recovery views. Project metadata inside SQLite rather than
 //! materializing every child's full configuration and transcript in memory.
+#[cfg(feature = "sqlite")]
 use super::*;
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests;
 
 pub use crate::runtime_contract::{ChildRecoveryPage, ChildRecoveryTarget};
 
+#[cfg(feature = "sqlite")]
 impl SqliteStore {
     /// A view can change before an operator responds. Acceptance still verifies
     /// the full call, epoch and original child/root proof under the root lease.

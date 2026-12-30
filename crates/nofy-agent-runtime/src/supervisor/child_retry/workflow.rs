@@ -23,7 +23,7 @@ pub(super) async fn hook_route(
                 &route.hook_identity,
                 &route.workflow_identity
             ))
-            .map_err(db_error)?
+            .map_err(receipt_error)?
         )
     );
     let cp = store.load(&route.checkpoint_key).await?.ok_or_else(|| {
@@ -51,7 +51,7 @@ pub(super) async fn hook_route(
         ));
     }
     let base = serde_json::to_string(&("hook-v1", &route.event.id, &route.hook_identity))
-        .map_err(db_error)?;
+        .map_err(receipt_error)?;
     let key = binding.hook_key(&base).await?;
     crate::hooks::HookJournal::new(store)
         .validate_controller_route(&route, &key)
@@ -99,7 +99,7 @@ pub(super) async fn graph_route(
     })?;
     let expected_key =
         serde_json::to_string(&("workflow-graph-v1", parent_thread, parent_run, reference))
-            .map_err(db_error)?;
+            .map_err(receipt_error)?;
     let cp = store.load(key).await?.ok_or_else(|| {
         ControlPreflightError::rejected_checkpoint("workflow graph checkpoint missing".into())
     })?;
@@ -108,7 +108,7 @@ pub(super) async fn graph_route(
             "workflow graph composition/key changed".into(),
         ));
     }
-    let state: WorkflowProgress = serde_json::from_value(cp.state.data).map_err(db_error)?;
+    let state: WorkflowProgress = serde_json::from_value(cp.state.data).map_err(receipt_error)?;
     let progress = state.nodes.get(node).ok_or_else(|| {
         ControlPreflightError::rejected_checkpoint("workflow failed node missing".into())
     })?;
@@ -132,7 +132,8 @@ pub(super) async fn graph_route(
     let expected_child = format!(
         "workflow-node:{:x}",
         Sha256::digest(
-            serde_json::to_vec(&(parent_thread, parent_run, node, attempt)).map_err(db_error)?
+            serde_json::to_vec(&(parent_thread, parent_run, node, attempt))
+                .map_err(receipt_error)?
         )
     );
     if state.version != 1
@@ -160,7 +161,7 @@ pub(super) async fn graph_route(
         reference: reference.clone(),
         node: node.clone(),
         attempt: *attempt,
-        failed: serde_json::to_value(progress).map_err(db_error)?,
+        failed: serde_json::to_value(progress).map_err(receipt_error)?,
         epoch: state.control_epoch,
     }))
 }

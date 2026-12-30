@@ -992,6 +992,53 @@ impl NetworkRuntimeCore {
         Ok(cp)
     }
 
+    async fn load_batch_bound(
+        &self,
+        keys: &[String],
+        proof: Option<&Lease>,
+    ) -> Result<Vec<Option<Checkpoint>>, Error> {
+        let mut tx = self.begin().await?;
+        if let Some(proof) = proof {
+            self.check_lease(&mut tx, proof).await?;
+        }
+        let mut results = Vec::with_capacity(keys.len());
+        for key in keys {
+            results.push(self.load_checkpoint(&mut tx, key, proof.is_some()).await?);
+        }
+        if let Some(proof) = proof {
+            self.check_lease(&mut tx, proof).await?;
+        }
+        tx.commit().await?;
+        Ok(results)
+    }
+
+    async fn save_batch_bound(
+        &self,
+        writes: Vec<crate::state::CheckpointWrite>,
+        proof: Option<&Lease>,
+    ) -> Result<(), Error> {
+        let writes = crate::state::prepare_checkpoint_batch(writes)?;
+        let mut tx = self.begin().await?;
+        if let Some(proof) = proof {
+            self.check_lease(&mut tx, proof).await?;
+        }
+        let epoch = proof.map(Lease::checkpoint_epoch);
+        for write in writes {
+            self.save_checkpoint_full(
+                &mut tx,
+                &write.key,
+                write.expected,
+                write.checkpoint,
+                epoch.clone(),
+            )
+            .await?;
+        }
+        if let Some(proof) = proof {
+            self.check_lease(&mut tx, proof).await?;
+        }
+        tx.commit().await
+    }
+
     async fn save_bound(
         &self,
         key: &str,
@@ -1051,6 +1098,15 @@ impl NetworkRuntimeCore {
 
 #[async_trait::async_trait]
 impl Checkpointer for NetworkRuntimeCore {
+    fn supports_atomic_batch(&self) -> bool {
+        true
+    }
+    async fn load_batch(&self, keys: &[String]) -> Result<Vec<Option<Checkpoint>>, Error> {
+        self.load_batch_bound(keys, None).await
+    }
+    async fn save_batch(&self, writes: Vec<crate::state::CheckpointWrite>) -> Result<(), Error> {
+        self.save_batch_bound(writes, None).await
+    }
     fn is_durable(&self) -> bool {
         true
     }
@@ -1063,6 +1119,15 @@ impl Checkpointer for NetworkRuntimeCore {
 }
 #[async_trait::async_trait]
 impl Checkpointer for NetworkFencedState {
+    fn supports_atomic_batch(&self) -> bool {
+        true
+    }
+    async fn load_batch(&self, keys: &[String]) -> Result<Vec<Option<Checkpoint>>, Error> {
+        self.core.load_batch_bound(keys, Some(&self.proof)).await
+    }
+    async fn save_batch(&self, writes: Vec<crate::state::CheckpointWrite>) -> Result<(), Error> {
+        self.core.save_batch_bound(writes, Some(&self.proof)).await
+    }
     fn fencing_epoch(&self) -> Option<crate::state::CheckpointEpoch> {
         Some(self.proof.checkpoint_epoch())
     }

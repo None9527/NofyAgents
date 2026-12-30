@@ -1,6 +1,6 @@
 use super::*;
 use crate::runtime_contract::ActionReceiptIdentity;
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio_util::sync::CancellationToken;
 
@@ -12,7 +12,7 @@ pub(super) enum ManagedActionExecution {
     Unsettled(Box<Result<RunOutcome, Error>>),
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 use crate::durable::is_transient_renew_error;
 
 impl<A: RuntimeAuthority> RunSupervisor<A> {
@@ -527,7 +527,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;

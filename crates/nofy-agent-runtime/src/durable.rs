@@ -1136,6 +1136,25 @@ impl SqliteStore {
             lease: lease.clone(),
         }
     }
+    fn load_checkpoint_in_tx(tx: &Transaction<'_>, key: &str) -> Result<Option<Checkpoint>, Error> {
+        let mut statement = tx
+            .prepare_cached("SELECT revision,payload FROM agent_runtime_checkpoints WHERE key=?1")
+            .map_err(db_error)?;
+        let row: Option<(i64, String)> = statement
+            .query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
+            .map_err(db_error)?;
+        row.map(|(revision, payload)| {
+            let checkpoint = decode_checkpoint_payload(tx, key, &payload)?;
+            if i64::try_from(checkpoint.revision).ok() != Some(revision) {
+                return Err(Error::Checkpoint(
+                    "checkpoint revision metadata mismatch".into(),
+                ));
+            }
+            Ok(checkpoint)
+        })
+        .transpose()
+    }
     async fn load_guarded(
         &self,
         key: &str,
@@ -1144,28 +1163,60 @@ impl SqliteStore {
         let key = key.to_string();
         let clock = self.clock.clone();
         self.read_transaction(move |tx| {
-            let now = clock.now_ms();
-            if let Some(lease) = lease {
-                check_lease(tx, &lease, now)?;
+            if let Some(lease) = &lease {
+                check_lease(tx, lease, clock.now_ms())?;
             }
-            let row: Option<(i64, String)> = tx
-                .query_row(
-                    "SELECT revision,payload FROM agent_runtime_checkpoints WHERE key=?1",
-                    [&key],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(db_error)?;
-            row.map(|(revision, payload)| {
-                let checkpoint = decode_checkpoint_payload(tx, &key, &payload)?;
-                if i64::try_from(checkpoint.revision).ok() != Some(revision) {
-                    return Err(Error::Checkpoint(
-                        "checkpoint revision metadata mismatch".into(),
-                    ));
-                }
-                Ok(checkpoint)
-            })
-            .transpose()
+            Self::load_checkpoint_in_tx(tx, &key)
+        })
+        .await
+    }
+    async fn load_batch_guarded(
+        &self,
+        keys: &[String],
+        lease: Option<Lease>,
+    ) -> Result<Vec<Option<Checkpoint>>, Error> {
+        let keys = keys.to_vec();
+        let clock = self.clock.clone();
+        self.read_transaction(move |tx| {
+            if let Some(lease) = &lease {
+                check_lease(tx, lease, clock.now_ms())?;
+            }
+            let results = keys
+                .iter()
+                .map(|key| Self::load_checkpoint_in_tx(tx, key))
+                .collect::<Result<Vec<_>, _>>()?;
+            if let Some(lease) = &lease {
+                check_lease(tx, lease, clock.now_ms())?;
+            }
+            Ok(results)
+        })
+        .await
+    }
+    async fn save_batch_guarded(
+        &self,
+        writes: Vec<crate::state::CheckpointWrite>,
+        lease: Option<Lease>,
+    ) -> Result<(), Error> {
+        let writes = crate::state::prepare_checkpoint_batch(writes)?;
+        let clock = self.clock.clone();
+        self.transaction_scoped(lease.clone(), move |tx| {
+            if let Some(lease) = &lease {
+                check_lease(tx, lease, clock.now_ms())?;
+            }
+            let epoch = lease.as_ref().map(Lease::checkpoint_epoch);
+            for write in writes {
+                save_full_checkpoint(
+                    tx,
+                    &write.key,
+                    write.expected,
+                    write.checkpoint,
+                    epoch.clone(),
+                )?;
+            }
+            if let Some(lease) = &lease {
+                check_lease(tx, lease, clock.now_ms())?;
+            }
+            Ok(())
         })
         .await
     }
@@ -1395,6 +1446,15 @@ impl LeaseAuthority for SqliteStore {
 
 #[async_trait::async_trait]
 impl Checkpointer for SqliteStore {
+    fn supports_atomic_batch(&self) -> bool {
+        true
+    }
+    async fn load_batch(&self, keys: &[String]) -> Result<Vec<Option<Checkpoint>>, Error> {
+        self.load_batch_guarded(keys, None).await
+    }
+    async fn save_batch(&self, writes: Vec<crate::state::CheckpointWrite>) -> Result<(), Error> {
+        self.save_batch_guarded(writes, None).await
+    }
     fn is_durable(&self) -> bool {
         true
     }
@@ -1413,6 +1473,19 @@ impl Checkpointer for SqliteStore {
 }
 #[async_trait::async_trait]
 impl Checkpointer for GuardedCheckpointer {
+    fn supports_atomic_batch(&self) -> bool {
+        true
+    }
+    async fn load_batch(&self, keys: &[String]) -> Result<Vec<Option<Checkpoint>>, Error> {
+        self.store
+            .load_batch_guarded(keys, Some(self.lease.clone()))
+            .await
+    }
+    async fn save_batch(&self, writes: Vec<crate::state::CheckpointWrite>) -> Result<(), Error> {
+        self.store
+            .save_batch_guarded(writes, Some(self.lease.clone()))
+            .await
+    }
     fn fencing_epoch(&self) -> Option<crate::state::CheckpointEpoch> {
         Some(self.lease.checkpoint_epoch())
     }

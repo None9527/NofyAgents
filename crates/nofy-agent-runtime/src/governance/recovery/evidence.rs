@@ -236,7 +236,7 @@ impl ModelRecovery {
         }
         self.save_evidence(revision, saved).await
     }
-    #[cfg(any(feature = "sqlite", test))]
+    #[cfg(any(feature = "sqlite", feature = "network-storage", test))]
     pub(crate) async fn model_targets(&self) -> Result<Vec<ModelReconciliationTarget>, Error> {
         let mut targets: Vec<_> = self
             .load_evidence()
@@ -261,7 +261,7 @@ impl ModelRecovery {
     ) -> Result<(), Error> {
         self.accept_model_command(receipt, allow_new, None).await
     }
-    #[cfg(feature = "sqlite")]
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
     pub(crate) async fn model_command_accepted(
         &self,
         id: &str,
@@ -279,7 +279,7 @@ impl ModelRecovery {
         Ok(serde_json::to_value(old).map_err(invalid)?
             == serde_json::to_value(receipt).map_err(invalid)?)
     }
-    #[cfg(any(feature = "sqlite", test))]
+    #[cfg(any(feature = "sqlite", feature = "network-storage", test))]
     pub(crate) async fn accept_model_command(
         &self,
         receipt: ModelReconciliation,

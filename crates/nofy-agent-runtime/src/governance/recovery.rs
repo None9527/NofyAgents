@@ -187,7 +187,7 @@ impl ModelRecovery {
     pub(crate) async fn failure_ticket(&self) -> Result<Option<ModelRetryTicket>, Error> {
         Ok(self.load().await?.1.failure)
     }
-    #[cfg(feature = "sqlite")]
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
     pub(crate) async fn command_seen(&self, id: &str) -> Result<bool, Error> {
         Ok(self.load().await?.1.commands.contains_key(id))
     }

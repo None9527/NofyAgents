@@ -1,7 +1,7 @@
 //! Root evidence uses the same immutable receipt journal and native primitive
 //! boundary as descendant evidence. It never dispatches the external effect.
 use super::*;
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests;
 
 pub use crate::runtime_contract::{RootRecoveryTarget, RootToolReconciliation};
@@ -24,6 +24,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl SqliteStore {
     /// Advisory root call only. The action rechecks owner, snapshot and complete
     /// operation under the root lease; resumable controllers reject evidence.

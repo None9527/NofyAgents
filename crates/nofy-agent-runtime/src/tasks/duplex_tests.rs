@@ -11,18 +11,21 @@ async fn idle_preflight_observes_failure_committed_while_waiting_for_task_journa
     // A child settles under the journal lock, but its terminal save fails.
     // An idle check must not use the earlier clean failure view with this
     // later speculative outcome and then start another parent model turn.
-    journal.value.tasks.insert(
-        "worker".into(),
-        Task {
-            tool: "child".into(),
-            arguments: json!({}),
-            call_id: "spawn".into(),
-            state: RunState::default(),
-            identity: "fixture".into(),
-            outcome: Some(TaskOutcome::Completed(json!({"result":1}))),
-        },
-    );
-    journal.value.failure = Some("terminal save failed".into());
+    journal
+        .admit(
+            "worker",
+            &LaunchTask {
+                tool: "child".into(),
+                arguments: json!({}),
+                call_id: "spawn".into(),
+                state: Arc::new(RunState::default()),
+                identity: "fixture".into(),
+            },
+            &scope.shared.notify,
+        )
+        .await
+        .unwrap();
+    journal.poison("terminal save failed".into());
     drop(journal);
     assert!(
         matches!(idle.await, Err(Error::Checkpoint(reason)) if reason == "terminal save failed")
@@ -42,17 +45,24 @@ async fn idle_preflight_and_join_do_not_complete_after_last_child_is_cancelled()
     assert!(futures::poll!(&mut finish).is_pending());
     // Reproduce a root cancellation during the locked last-child settlement.
     context.cancel.cancel();
-    journal.value.tasks.insert(
-        "worker".into(),
-        Task {
-            tool: "child".into(),
-            arguments: json!({}),
-            call_id: "spawn".into(),
-            state: RunState::default(),
-            identity: "fixture".into(),
-            outcome: Some(TaskOutcome::Cancelled),
-        },
-    );
+    journal
+        .admit(
+            "worker",
+            &LaunchTask {
+                tool: "child".into(),
+                arguments: json!({}),
+                call_id: "spawn".into(),
+                state: Arc::new(RunState::default()),
+                identity: "fixture".into(),
+            },
+            &scope.shared.notify,
+        )
+        .await
+        .unwrap();
+    journal
+        .settle("worker", TaskOutcome::Cancelled, &scope.shared.notify)
+        .await
+        .unwrap();
     drop(journal);
     assert!(matches!(idle.await, Err(Error::Cancelled)));
     assert!(matches!(finish.await, Err(Error::Cancelled)));

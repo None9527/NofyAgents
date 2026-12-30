@@ -376,7 +376,7 @@ pub const OPERATIONS: &[OperationSpec] = &[
         positional_args: &[],
         http_method: "GET",
         http_route: "/api/v1/runs",
-        summary: "List managed runs, work tree nodes, or authorized child/background targets.",
+        summary: "List managed runs, work tree nodes, or authorized child/background targets. For further attached tasks, pass the returned attached_next_cursor as after; inspect a task ID for its exact result.",
         input_schema_fn: compact_schema::<RunListInput>,
     },
     OperationSpec {

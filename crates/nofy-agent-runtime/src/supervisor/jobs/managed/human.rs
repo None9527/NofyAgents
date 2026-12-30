@@ -12,7 +12,7 @@ use crate::{
     },
 };
 pub use targets::{HumanRecoveryPage, HumanRecoveryTarget};
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests;
 
 pub(super) async fn prepare(
@@ -179,7 +179,7 @@ pub(super) async fn respond<A: RuntimeAuthority>(
         .as_deref()
         .ok_or_else(|| Error::Checkpoint("human graph checkpoint missing".into()))?;
     let (namespace, thread, run, reference): (String, String, String, ModuleRef) =
-        serde_json::from_str(key).map_err(db_error)?;
+        serde_json::from_str(key).map_err(receipt_error)?;
     let node = child
         .node_id
         .as_deref()
@@ -206,7 +206,7 @@ pub(super) async fn respond<A: RuntimeAuthority>(
     };
     let target = format!(
         "workflow-node:{:x}",
-        Sha256::digest(serde_json::to_vec(&(&thread, &run, node, attempt)).map_err(db_error)?)
+        Sha256::digest(serde_json::to_vec(&(&thread, &run, node, attempt)).map_err(receipt_error)?)
     );
     if target != child.run_id {
         return Err(Error::Checkpoint("human node attempt changed".into()));

@@ -167,7 +167,7 @@ impl Agent {
 }
 
 impl Agent {
-    #[cfg(feature = "sqlite")]
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
     pub(crate) fn execution_kind(&self) -> &'static str {
         if self.model.is_some() {
             "agent"

@@ -1,10 +1,15 @@
 //! Unified idempotent `RunCommand` execution over `agent_runtime_commands`.
 use super::*;
-use crate::runtime_contract::{BudgetAmendTarget, BudgetAmendment, BudgetLifecycle};
+#[cfg(feature = "sqlite")]
+use crate::runtime_contract::BudgetLifecycle;
+use crate::runtime_contract::{BudgetAmendTarget, BudgetAmendment};
 
+#[cfg(feature = "sqlite")]
 const MANAGED_ACTION_CAPACITY: u64 = 32_768;
+#[cfg(feature = "sqlite")]
 const MANAGED_ACTION_PRUNE_BATCH: i64 = 512;
 
+#[cfg(feature = "sqlite")]
 const PRUNE_SETTLED_MANAGED_ACTIONS_SQL: &str = "DELETE FROM agent_runtime_commands
 WHERE sequence IN (
     SELECT a.sequence
@@ -16,6 +21,7 @@ WHERE sequence IN (
     LIMIT ?1
 )";
 
+#[cfg(feature = "sqlite")]
 const READY_ACTION: &str = "a.scope = ''
     AND a.kind != 'cancel'
     AND a.result IS NULL
@@ -33,6 +39,7 @@ pub(super) fn action_digest(action: &ManagedAction) -> Result<String, Error> {
     crate::runtime_contract::managed_action_digest(action)
 }
 
+#[cfg(feature = "sqlite")]
 pub(super) fn read(
     tx: &rusqlite::Transaction<'_>,
     id: &str,
@@ -70,6 +77,7 @@ pub(super) fn read(
     .transpose()
 }
 
+#[cfg(feature = "sqlite")]
 impl SqliteStore {
     pub async fn managed_action_heads(
         &self,
@@ -144,6 +152,7 @@ impl SqliteStore {
     }
 }
 
+#[cfg(feature = "sqlite")]
 pub(in crate::supervisor) fn enqueue(
     tx: &rusqlite::Transaction<'_>,
     action: &ManagedAction,
@@ -222,6 +231,7 @@ pub(in crate::supervisor) fn enqueue(
         .ok_or_else(|| Error::Checkpoint("management command disappeared".into()))
 }
 
+#[cfg(feature = "sqlite")]
 const EARLIER_PENDING_ACTION_SQL: &str = "SELECT EXISTS(
     SELECT 1 FROM agent_runtime_commands
     WHERE scope = '' AND kind != 'cancel'
@@ -230,6 +240,7 @@ const EARLIER_PENDING_ACTION_SQL: &str = "SELECT EXISTS(
       AND result IS NULL
 )";
 
+#[cfg(feature = "sqlite")]
 const SETTLE_ACTION_SQL: &str = "UPDATE agent_runtime_commands
 SET result = ?1
 WHERE scope = '' AND command_id = ?2 AND digest = ?3 AND result IS NULL
@@ -238,6 +249,7 @@ WHERE scope = '' AND command_id = ?2 AND digest = ?3 AND result IS NULL
       WHERE run_id = ?4 AND thread_key = ?5
   )";
 
+#[cfg(feature = "sqlite")]
 pub(in crate::supervisor) fn settle_in_tx(
     tx: &rusqlite::Transaction<'_>,
     action: &crate::runtime_contract::ActionReceiptIdentity,
@@ -586,6 +598,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl SqliteStore {
     pub(in crate::supervisor) fn claim_action_in_tx(
         tx: &rusqlite::Transaction<'_>,
@@ -663,6 +676,7 @@ impl SqliteStore {
 }
 
 #[async_trait::async_trait]
+#[cfg(feature = "sqlite")]
 impl BudgetLifecycle for SqliteStore {
     async fn amend_managed_budget(
         &self,

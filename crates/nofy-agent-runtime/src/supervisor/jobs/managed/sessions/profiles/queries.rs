@@ -45,8 +45,8 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
                     && !s.archived
                 {
                     let summary = s.summary();
-                    bytes =
-                        bytes.saturating_add(serde_json::to_vec(&summary).map_err(db_error)?.len());
+                    bytes = bytes
+                        .saturating_add(serde_json::to_vec(&summary).map_err(receipt_error)?.len());
                     if bytes > 16 * 1024 * 1024 {
                         return Err(Error::Composition("session route candidates exceed execution input boundary; select an explicit session".into()));
                     }
@@ -91,6 +91,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
         })
     }
 }
+#[cfg(feature = "sqlite")]
 impl SqliteStore {
     pub async fn session_policy_view(&self, id: &str) -> Result<Option<serde_json::Value>, Error> {
         let Some(s) = self.session_state(id).await? else {

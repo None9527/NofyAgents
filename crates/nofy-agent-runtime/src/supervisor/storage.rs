@@ -980,3 +980,56 @@ impl RunLifecycle for SqliteStore {
         .await
     }
 }
+
+impl SqliteStore {
+    pub(super) async fn append_stable_event_native(
+        &self,
+        proof: &Lease,
+        root: &str,
+        mut scope: crate::events::EventScope,
+        event: crate::agent::RunEvent,
+        key: String,
+        timestamp_ms: u64,
+    ) -> Result<(), Error> {
+        let lease = proof.clone();
+        let root = root.to_owned();
+        if key.is_empty() || key.len() > 16384 {
+            return Err(Error::Checkpoint("stable event key must fit 16 KiB".into()));
+        }
+        let clock = self.clock.clone();
+        scope.root_run_id = root.clone();
+        use sha2::{Digest, Sha256};
+        let bytes = serde_json::to_vec(&(&scope, &event)).map_err(db_error)?;
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        self.transaction(move |tx| {
+            check_supervised_root(tx, &lease, &root, clock.now_ms())?;
+            let previous: Option<String> = tx
+                .query_row(
+                    "SELECT digest FROM agent_runtime_events WHERE root_id = ?1 AND event_key = ?2",
+                    params![root, key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_error)?;
+            if let Some(previous) = previous {
+                return if previous == digest {
+                    Ok(())
+                } else {
+                    Err(Error::Checkpoint(
+                        "stable event key reused with changed scope/payload".into(),
+                    ))
+                };
+            }
+            let envelope = crate::events::EventEnvelope {
+                version: 1,
+                cursor: 0,
+                timestamp_ms,
+                scope,
+                event,
+            };
+            append_unique_event(tx, &root, &key, &digest, envelope)?;
+            Ok(())
+        })
+        .await
+    }
+}

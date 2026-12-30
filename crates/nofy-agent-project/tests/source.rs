@@ -352,7 +352,7 @@ fn omni_template_renders_in_rust_from_modules_repository_without_checked_in_froz
     assert_eq!(index["presets"].as_array().unwrap().len(), 1);
     assert_eq!(
         index["default"],
-        json!({"id":"main-agent","version":"0.3.19"})
+        json!({"id":"main-agent","version":"0.3.20"})
     );
     assert!(registry.get("omni", Some("0.1.0"), None).is_err());
     assert!(registry.get("main-agent", Some("0.2.0"), None).is_err());
@@ -363,7 +363,8 @@ fn omni_template_renders_in_rust_from_modules_repository_without_checked_in_froz
     assert!(registry.get("main-agent", Some("0.3.16"), None).is_err());
     assert!(registry.get("main-agent", Some("0.3.17"), None).is_err());
     assert!(registry.get("main-agent", Some("0.3.18"), None).is_err());
-    let canonical = registry.get("main-agent", Some("0.3.19"), None).unwrap();
+    assert!(registry.get("main-agent", Some("0.3.19"), None).is_err());
+    let canonical = registry.get("main-agent", Some("0.3.20"), None).unwrap();
     let declaration = canonical.json(&canonical.declaration).unwrap();
     assert_eq!(
         declaration["system"]["programs"]["main"]["definition"]["settings"]["recover_confirmed_length"],
@@ -378,7 +379,7 @@ fn omni_template_renders_in_rust_from_modules_repository_without_checked_in_froz
         "main-agent"
     );
     let mut source = registry
-        .get("main-agent", Some("0.3.19"), Some("assistant"))
+        .get("main-agent", Some("0.3.20"), Some("assistant"))
         .unwrap();
     nofy_agent_project::repository::verify_package_sources(&source).unwrap();
     source.settings_json = Some(
@@ -584,7 +585,7 @@ fn fresh_omni_preset() -> Source {
         .unwrap();
     TemplateRegistry::open(&root)
         .unwrap()
-        .get("main-agent", Some("0.3.19"), Some("assistant"))
+        .get("main-agent", Some("0.3.20"), Some("assistant"))
         .unwrap()
 }
 fn missing_paths(source: &Source) -> Vec<String> {

@@ -1,7 +1,7 @@
 use super::*;
 use crate::hooks::HookEvent;
 
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
 pub(crate) fn parent_pending(state: &RunState, route: &HookRoute) -> bool {
     if route.checkpoint_run_id.is_some() {
         state.has_pending_work()
@@ -54,7 +54,7 @@ impl ControllerBinding {
         saved.hook_routes.insert(route.run_id.clone(), route);
         self.write(revision, saved).await
     }
-    #[cfg(feature = "sqlite")]
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
     pub async fn hook_route(&self, run: &str) -> Result<Option<HookRoute>, Error> {
         Ok(self.load().await?.1.hook_routes.get(run).cloned())
     }

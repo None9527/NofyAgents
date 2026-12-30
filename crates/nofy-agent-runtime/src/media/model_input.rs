@@ -1,7 +1,7 @@
 //! Live original-job source binding. Never serialize a resolved byte buffer or
 //! grant in a ModelRequest/checkpoint. A trusted adapter resolves a reference
 //! only at its actual model transport boundary.
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
 use super::MediaStoreResolver;
 use super::{MediaRangeObservation, MediaRangeSink, MediaReference};
 use crate::{Error, InputPart, Message, ModelRequest, RunContext};
@@ -286,5 +286,5 @@ pub fn model_media_references(request: &ModelRequest) -> Result<Vec<MediaReferen
     Ok(refs)
 }
 
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
 pub(crate) type ResolverHandle = Arc<dyn MediaStoreResolver>;

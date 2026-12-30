@@ -1,8 +1,8 @@
 {
   "format": "nofy.module-package/v1",
   "name": "agent-collaboration",
-  "version": "0.1.1",
-  "description": "Root-scoped asynchronous messages and explicit native media handoffs between attached Agents.",
+  "version": "0.1.2",
+  "description": "Root-scoped asynchronous messages, bounded peer history reads and explicit native media handoffs between attached Agents.",
   "parameters_schema": {
     "type": "object",
     "additionalProperties": false
@@ -15,7 +15,8 @@
       },
       "factory": "tool.agent_messages",
       "config": {
-        "media_handoff": true
+        "media_handoff": true,
+        "paged_reads": true
       }
     }
   ],

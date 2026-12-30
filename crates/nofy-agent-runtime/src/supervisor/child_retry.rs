@@ -446,7 +446,7 @@ pub(super) async fn recovery_path(
                             Some(parent_cp.state.model_sequence),
                             &call.id
                         ))
-                        .map_err(db_error)?
+                        .map_err(receipt_error)?
                     )
                 );
                 let host_cp = checkpoint(store.as_ref(), current).await?;

@@ -1,5 +1,7 @@
 //! The prepare record survives a lost connection; dispatch waits for one commit.
-use super::commands::{Operation, SessionError, operation, previous, save_operation};
+use super::commands::Operation;
+#[cfg(feature = "sqlite")]
+use super::commands::{SessionError, operation, previous, save_operation};
 use super::*;
 
 pub use crate::runtime_contract::SessionStart;
@@ -10,7 +12,7 @@ fn start_hash(command: &SessionStart) -> Result<(serde_json::Value, String), Err
     bounded_name(&command.session_id)?;
     bounded_name(&command.command_id)?;
     labels(&command.labels)?;
-    let value = serde_json::to_value(command).map_err(db_error)?;
+    let value = serde_json::to_value(command).map_err(receipt_error)?;
     let hash = content_digest(&("session.start", &value))?;
     Ok((value, hash))
 }
@@ -250,6 +252,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl SqliteStore {
     pub(in crate::supervisor::jobs::managed::sessions) async fn prepare_session_start_native(
         &self,

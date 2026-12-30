@@ -58,29 +58,11 @@ pub(crate) async fn settle_cancelled_attached_models<
         };
         let key = serde_json::to_string(&("agent-tasks/v1", thread, &child.parent_run_id))
             .map_err(|e| Error::Checkpoint(e.to_string()))?;
-        let mut tasks =
-            Journal::<Ledger>::open(Some(store.clone()), key, composition.clone()).await?;
+        let mut tasks = TaskStorage::open(Some(store.clone()), key, composition.clone()).await?;
         let parent = RunContext::new(thread, &child.parent_run_id);
-        let Some(task) = tasks.value.tasks.values_mut().find(|task| {
-            Some(&task.call_id) == child.node_id.as_ref()
-                && crate::identity::child_id(
-                    &parent,
-                    thread,
-                    &child.parent_run_id,
-                    Some(task.state.model_sequence),
-                    &task.call_id,
-                ) == child.run_id
-        }) else {
+        let Some((task_id, already_cancelled)) = tasks.find_cancelled(&parent, child).await? else {
             continue;
         };
-        if !matches!(
-            task.outcome,
-            None | Some(
-                TaskOutcome::Paused(_) | TaskOutcome::Checkpoint(_) | TaskOutcome::Cancelled
-            )
-        ) {
-            continue;
-        }
         let receipt = ModelReconciliation {
             ticket: target.ticket.clone(),
             result: recovery
@@ -102,9 +84,10 @@ pub(crate) async fn settle_cancelled_attached_models<
                 },
             )
             .await?;
-        if !matches!(task.outcome, Some(TaskOutcome::Cancelled)) {
-            task.outcome = Some(TaskOutcome::Cancelled);
-            tasks.commit().await?;
+        if !already_cancelled {
+            tasks
+                .settle_dormant_cancel(&task_id, &Notify::new())
+                .await?;
         }
         // A crash before this final acknowledgement replays the same immutable receipts.
         recovery.finish_model_attempt(&target.ticket).await?;

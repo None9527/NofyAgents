@@ -11,7 +11,7 @@ pub(crate) struct ResolvedGovernanceBinding {
 }
 
 impl Agent {
-    #[cfg(feature = "sqlite")]
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
     pub(crate) fn governance_profiles(&self) -> &[Arc<crate::governance::GovernanceProfile>] {
         &self.governance
     }

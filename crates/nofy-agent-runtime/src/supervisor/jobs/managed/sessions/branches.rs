@@ -4,8 +4,10 @@ use super::*;
 
 pub use crate::runtime_contract::{ForkSource, SessionBranch, SessionFork};
 
+#[cfg(feature = "sqlite")]
 pub(in crate::supervisor::jobs::managed::sessions) use crate::runtime_contract::SessionBranchSeed as BranchSeed;
 
+#[cfg(feature = "sqlite")]
 fn source_record(
     tx: &rusqlite::Transaction<'_>,
     source: &ForkSource,
@@ -22,6 +24,7 @@ fn source_record(
     source_record_for_binding(tx, source, binding)
 }
 
+#[cfg(feature = "sqlite")]
 fn source_record_for_binding(
     tx: &rusqlite::Transaction<'_>,
     source: &ForkSource,
@@ -72,6 +75,7 @@ fn source_record_for_binding(
     Ok((record, binding))
 }
 
+#[cfg(feature = "sqlite")]
 fn verify_media_session_member(
     tx: &rusqlite::Transaction<'_>,
     binding: &Binding,
@@ -94,6 +98,7 @@ fn verify_media_session_member(
 /// Only the catalog's already-fenced native reader transaction may use this.
 /// Follow every immutable branch command to the exact original source, never
 /// treating an arbitrary identical reference or a descendant as a grant.
+#[cfg(feature = "sqlite")]
 pub(crate) fn verify_inherited_media(
     tx: &rusqlite::Transaction<'_>,
     reader: &ProgramJobRecord,
@@ -109,6 +114,7 @@ pub(crate) fn verify_inherited_media(
     }
 }
 
+#[cfg(feature = "sqlite")]
 pub(crate) fn inherited_media_candidate(
     tx: &rusqlite::Transaction<'_>,
     reader: &ProgramJobRecord,
@@ -185,6 +191,7 @@ pub(crate) fn inherited_media_candidate(
     Err(invalid())
 }
 
+#[cfg(feature = "sqlite")]
 pub(super) async fn prepare(
     store: &SqliteStore,
     source: ForkSource,
@@ -218,6 +225,7 @@ pub(super) async fn prepare(
         .await
 }
 
+#[cfg(feature = "sqlite")]
 pub(super) fn install(
     tx: &rusqlite::Transaction<'_>,
     seed: &BranchSeed,
@@ -382,11 +390,12 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl SqliteStore {
     pub async fn session_tree(&self, session: &str) -> Result<serde_json::Value, Error> {
         bounded_name(session)?;
         let session = session.to_owned();
-        self.transaction(move |tx| {
+        self.read_transaction(move |tx| {
             if read(tx, &session)?.is_none() {
                 return Err(Error::Checkpoint("session not found".into()));
             }
@@ -446,6 +455,7 @@ impl SqliteStore {
     }
 }
 
+#[cfg(feature = "sqlite")]
 fn lineage_root(tx: &rusqlite::Transaction<'_>, session: &str) -> Result<(String, usize), Error> {
     let mut current = session.to_owned();
     let mut visited = std::collections::BTreeSet::new();

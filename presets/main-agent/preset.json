@@ -156,7 +156,7 @@
       },
       "coordination": {
         "bindings": {},
-        "digest": "18ca2cfc880cc94d559b0e92700a702e165f968d4d4c5701de3a54c51e0ca33b",
+        "digest": "d2d1aea3a1cdd83f43024882fb0252202b8093bd0a96a4bde38f81851942a029",
         "exports": {
           "messages": "messages"
         },
@@ -166,7 +166,7 @@
         "name": "agent-collaboration",
         "parameters": {},
         "repository": "nofy",
-        "version": "0.1.1"
+        "version": "0.1.2"
       },
       "delegate": {
         "bindings": {

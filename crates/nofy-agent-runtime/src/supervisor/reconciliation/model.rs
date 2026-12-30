@@ -2,7 +2,7 @@
 //! The root lease protects admission; the native sampler consumes the receipt.
 use super::*;
 use crate::governance::{ModelReconciliation, ModelReconciliationTarget, ModelRecovery};
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests;
 
 struct Target {
@@ -189,8 +189,8 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
             .ok_or_else(|| Error::Checkpoint("root run not found".into()))?;
         if root.thread_id != context.thread_id
             || root.composition != compiled.agent.composition_identity()
-            || serde_json::to_value(&root.snapshot).map_err(db_error)?
-                != serde_json::to_value(&compiled.snapshot).map_err(db_error)?
+            || serde_json::to_value(&root.snapshot).map_err(receipt_error)?
+                != serde_json::to_value(&compiled.snapshot).map_err(receipt_error)?
         {
             return Err(Error::Checkpoint(
                 "model evidence root identity/composition changed".into(),

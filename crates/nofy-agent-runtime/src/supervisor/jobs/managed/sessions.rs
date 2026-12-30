@@ -1,14 +1,14 @@
 //! Consolidated 3-table Session authority with Turn-Boundary Immutable Pinning
 //! and Next-Turn Adoption (`follow_active` / `pinned(release)`).
 use super::*;
-use crate::runtime_contract::{
-    PreparedSessionEnrollment, PreparedSessionTurn, SessionLifecycle, SessionOperation,
-    SessionTurnBasis,
-};
+use crate::runtime_contract::{PreparedSessionEnrollment, PreparedSessionTurn, SessionTurnBasis};
+#[cfg(feature = "sqlite")]
+use crate::runtime_contract::{SessionLifecycle, SessionOperation};
 pub(super) mod branches;
 pub(in crate::supervisor) mod profiles;
 mod titles;
 pub use branches::{ForkSource, SessionBranch, SessionFork};
+#[cfg(feature = "sqlite")]
 pub(crate) use branches::{inherited_media_candidate, verify_inherited_media};
 pub use profiles::admission::SessionPolicyEpoch;
 pub use profiles::{
@@ -26,6 +26,7 @@ pub use crate::runtime_contract::{
     SessionRecord, SessionRequest, SessionTurn, SessionTurnInput, SessionTurnRequest, SessionView,
 };
 
+#[cfg(feature = "sqlite")]
 use crate::runtime_contract::SessionBinding as Binding;
 
 /// Pure turn-boundary compatibility check run before adopting a target release.
@@ -69,6 +70,7 @@ pub async fn check_program_history_compatibility(
     check_agent_history_compatibility(messages, &target.agent).await
 }
 
+#[cfg(feature = "sqlite")]
 fn page(limit: usize) -> Result<(), Error> {
     if !(1..=256).contains(&limit) {
         return Err(Error::Composition(
@@ -78,6 +80,7 @@ fn page(limit: usize) -> Result<(), Error> {
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 fn policy_json_column(profile: &profiles::Profile) -> Result<Option<String>, Error> {
     profile
         .policy
@@ -86,6 +89,7 @@ fn policy_json_column(profile: &profiles::Profile) -> Result<Option<String>, Err
         .transpose()
 }
 
+#[cfg(feature = "sqlite")]
 fn read(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<Option<Binding>, Error> {
     type Row = (
         String,
@@ -201,6 +205,7 @@ fn read(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<Option<Binding>, Err
     .transpose()
 }
 
+#[cfg(feature = "sqlite")]
 fn insert_binding(tx: &rusqlite::Transaction<'_>, binding: &Binding) -> Result<(), Error> {
     let hash = content_digest(binding)?;
     let payload = serde_json::to_string(binding).map_err(db_error)?;
@@ -240,6 +245,7 @@ fn insert_binding(tx: &rusqlite::Transaction<'_>, binding: &Binding) -> Result<(
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 fn update_binding(tx: &rusqlite::Transaction<'_>, binding: &Binding) -> Result<(), Error> {
     let hash = content_digest(binding)?;
     let payload = serde_json::to_string(binding).map_err(db_error)?;
@@ -280,6 +286,7 @@ fn update_binding(tx: &rusqlite::Transaction<'_>, binding: &Binding) -> Result<(
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 fn view(tx: &rusqlite::Transaction<'_>, binding: Binding) -> Result<SessionView, Error> {
     let active_run_id: Option<String> = tx
         .query_row(
@@ -295,6 +302,7 @@ fn view(tx: &rusqlite::Transaction<'_>, binding: Binding) -> Result<SessionView,
     })
 }
 
+#[cfg(feature = "sqlite")]
 fn turn_authorized(
     tx: &rusqlite::Transaction<'_>,
     binding: &Binding,
@@ -339,6 +347,7 @@ fn turn_authorized(
     ))
 }
 
+#[cfg(feature = "sqlite")]
 fn member(
     tx: &rusqlite::Transaction<'_>,
     binding: &Binding,
@@ -374,6 +383,7 @@ fn member(
 
 /// Returns `true` when `begin_run` may advance the thread checkpoint's
 /// composition at a clean turn boundary for an authorized Session Turn.
+#[cfg(feature = "sqlite")]
 pub(in crate::supervisor) fn can_adopt_turn_composition(
     tx: &rusqlite::Transaction<'_>,
     thread_key: &str,
@@ -410,6 +420,7 @@ pub(in crate::supervisor) fn can_adopt_turn_composition(
         && checkpoint.state.execution_run_id.as_deref() != Some(&record.run_id))
 }
 
+#[cfg(feature = "sqlite")]
 fn latest_session_job(
     tx: &rusqlite::Transaction<'_>,
     binding: &Binding,
@@ -436,6 +447,7 @@ fn latest_session_job(
 
 /// Use the original accepted job anchor, falling back only for historical
 /// session admissions; callers verify exact job identity and membership.
+#[cfg(feature = "sqlite")]
 fn admitted_resource_root(binding: &Binding, saved: &Saved) -> String {
     saved
         .submission
@@ -446,6 +458,7 @@ fn admitted_resource_root(binding: &Binding, saved: &Saved) -> String {
 
 /// Read-only lookup of the immutable task anchor for an exact run. Historical
 /// non-session roots retain their own ledger; callers check execution identity.
+#[cfg(feature = "sqlite")]
 pub(crate) fn resource_root_for_run(
     tx: &rusqlite::Transaction<'_>,
     run: &str,
@@ -473,6 +486,7 @@ pub(crate) fn resource_root_for_run(
 }
 
 /// Called in begin_run's root-lease transaction, before any runtime dispatch.
+#[cfg(feature = "sqlite")]
 pub(in crate::supervisor) fn bind_session(
     tx: &rusqlite::Transaction<'_>,
     lease: &Lease,
@@ -514,6 +528,7 @@ pub(in crate::supervisor) fn bind_session(
     Ok(admitted_resource_root(&binding, &saved))
 }
 
+#[cfg(feature = "sqlite")]
 pub(in crate::supervisor) fn budget_root(
     tx: &rusqlite::Transaction<'_>,
     run: &str,
@@ -553,6 +568,7 @@ pub(in crate::supervisor) fn budget_root(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "sqlite")]
 fn enroll(
     tx: &rusqlite::Transaction<'_>,
     request: SessionRequest,
@@ -727,7 +743,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
         bounded_name(run_id)?;
         crate::mailbox::validate_message(input)?;
 
-        let body = serde_json::to_value(&request).map_err(db_error)?;
+        let body = serde_json::to_value(&request).map_err(receipt_error)?;
         let hash = content_digest(&("session.turn", session_id, &body))?;
         if let Some(existing) = self
             .store
@@ -850,11 +866,12 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl SqliteStore {
     pub async fn session(&self, id: &str) -> Result<Option<SessionView>, Error> {
         bounded_name(id)?;
         let id = id.to_owned();
-        self.transaction(move |tx| read(tx, &id)?.map(|s| view(tx, s)).transpose())
+        self.read_transaction(move |tx| read(tx, &id)?.map(|s| view(tx, s)).transpose())
             .await
     }
 
@@ -877,7 +894,7 @@ impl SqliteStore {
         }
         page(limit)?;
         let after = after.to_owned();
-        self.transaction(move |tx| {
+        self.read_transaction(move |tx| {
             let mut q = tx
                 .prepare(
                     "SELECT id FROM agent_runtime_sessions
@@ -911,7 +928,7 @@ impl SqliteStore {
         page(limit)?;
         let after = i64::try_from(after).map_err(db_error)?;
         let id = id.to_owned();
-        self.transaction(move |tx| {
+        self.read_transaction(move |tx| {
             let binding =
                 read(tx, &id)?.ok_or_else(|| Error::Checkpoint("session not found".into()))?;
             let mut q = tx
@@ -977,7 +994,7 @@ impl SqliteStore {
         bounded_name(run)?;
         let session = session.to_owned();
         let run = run.to_owned();
-        self.transaction(move |tx| {
+        self.read_transaction(move |tx| {
             let command_id: Option<String> = tx
                 .query_row(
                     "SELECT command_id FROM agent_runtime_session_ops
@@ -1000,6 +1017,7 @@ impl SqliteStore {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl SqliteStore {
     async fn enroll_existing_session_native(
         &self,
@@ -1146,7 +1164,7 @@ impl SqliteStore {
                 "prepared session turn identity changed".into(),
             ));
         }
-        let body = serde_json::to_value(&request).map_err(db_error)?;
+        let body = serde_json::to_value(&request).map_err(receipt_error)?;
         let hash = content_digest(&("session.turn", &session_key, &body))?;
         let clock = self.clock.clone();
         let command_id = request.command_id.clone();
@@ -1277,6 +1295,7 @@ impl SqliteStore {
 }
 
 #[async_trait::async_trait]
+#[cfg(feature = "sqlite")]
 impl SessionLifecycle for SqliteStore {
     async fn prepare_session_admission(
         &self,
@@ -1315,7 +1334,7 @@ impl SessionLifecycle for SqliteStore {
     ) -> Result<Option<SessionReceipt>, Error> {
         let id = command_id.to_owned();
         let digest = digest.to_owned();
-        self.transaction(move |tx| {
+        self.read_transaction(move |tx| {
             Ok(profiles::commands::previous(tx, &id, &digest)?
                 .filter(|r| !terminal_only || r.phase != "prepared"))
         })

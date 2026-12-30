@@ -1,0 +1,263 @@
+//! SQLite job admission and native lifecycle transactions.
+use super::*;
+
+pub(super) fn status(value: &str) -> Result<JobStatus, Error> {
+    JobStatus::from_storage(value)
+}
+
+pub(super) fn insert(
+    tx: &rusqlite::Transaction<'_>,
+    saved: Saved,
+    now: u64,
+    allow_session_adoption: bool,
+) -> Result<ProgramJobRecord, Error> {
+    saved.submission.validate()?;
+    let hash = saved.digest()?;
+    let submission = &saved.submission;
+    let thread = submission.thread_key();
+    let previous: Option<(u64, String, String)> = tx
+        .query_row(
+            "SELECT sequence, digest, status FROM agent_runtime_jobs WHERE run_id = ?1",
+            [&submission.run_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(db_error)?;
+    if let Some((sequence, old, state)) = previous {
+        if old != hash {
+            return Err(Error::Checkpoint(
+                "job run ID reused with different submission".into(),
+            ));
+        }
+        crate::durable::media_stage::publish_job_media(tx, submission, false)?;
+        return Ok(ProgramJobRecord {
+            sequence,
+            digest: hash,
+            submission: saved.submission,
+            status: status(&state)?,
+        });
+    }
+    ensure_thread_open(tx, &thread)?;
+    let exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_runtime_runs WHERE id = ?1)",
+            [&submission.run_id],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    if exists {
+        return Err(Error::Checkpoint(
+            "job run ID already belongs to a run".into(),
+        ));
+    }
+    if !allow_session_adoption {
+        let checkpoint: Option<String> = tx
+            .query_row(
+                "SELECT payload FROM agent_runtime_checkpoints WHERE key = ?1",
+                [&thread],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if let Some(checkpoint) = checkpoint {
+            let checkpoint = crate::durable::decode_checkpoint_payload(tx, &thread, &checkpoint)?;
+            if digest(checkpoint.composition.as_bytes()) != submission.composition_digest {
+                return Err(Error::Composition(
+                    "runtime thread composition changed; start a new thread".into(),
+                ));
+            }
+        }
+        let queued: Option<String> = tx
+            .query_row(
+                "SELECT payload FROM agent_runtime_jobs
+                 WHERE thread_key = ?1 AND status != 'cancelled'
+                 ORDER BY sequence LIMIT 1",
+                [&thread],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if let Some(queued) = queued {
+            let queued: Saved = serde_json::from_str(&queued).map_err(db_error)?;
+            if queued.submission.composition_digest != submission.composition_digest {
+                return Err(Error::Composition(
+                    "thread already has a different submitted composition".into(),
+                ));
+            }
+        }
+    }
+    let (pending, bytes): (u64, u64) = tx
+        .query_row(
+            "SELECT COUNT(*), COALESCE(SUM(length(CAST(payload AS BLOB))), 0)
+             FROM agent_runtime_jobs
+             WHERE thread_key = ?1 AND status NOT IN ('closed', 'cancelled', 'abandoned')",
+            [&thread],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(db_error)?;
+    let payload = serde_json::to_string(&saved).map_err(db_error)?;
+    if pending >= 1024 || bytes.saturating_add(payload.len() as u64) > 32 * 1024 * 1024 {
+        return Err(Error::Checkpoint(
+            "thread job queue capacity exceeded".into(),
+        ));
+    }
+    tx.execute(
+        "INSERT INTO agent_runtime_jobs(run_id, thread_key, digest, payload, status)
+         VALUES(?1, ?2, ?3, ?4, 'queued')",
+        params![submission.run_id, thread, hash, payload],
+    )
+    .map_err(db_error)?;
+    let sequence = u64::try_from(tx.last_insert_rowid()).map_err(db_error)?;
+    crate::durable::media_stage::publish_job_media(tx, submission, true)?;
+    managed::sessions::profiles::admission::enqueue(tx, &saved, sequence, now)?;
+    Ok(ProgramJobRecord {
+        sequence,
+        digest: hash,
+        submission: saved.submission,
+        status: JobStatus::Queued,
+    })
+}
+
+impl SqliteStore {
+    pub async fn program_job(&self, run_id: &str) -> Result<Option<ProgramJobRecord>, Error> {
+        self.execution_job(run_id).await
+    }
+
+    pub async fn execution_job(&self, run_id: &str) -> Result<Option<ExecutionJobRecord>, Error> {
+        let run_id = run_id.to_string();
+        self.read_transaction(move |tx| {
+            let row: Option<(u64, String, String, String)> = tx
+                .query_row(
+                    "SELECT sequence, digest, payload, status
+                     FROM agent_runtime_jobs WHERE run_id = ?1",
+                    [run_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()
+                .map_err(db_error)?;
+            row.map(|(sequence, hash, payload, state)| {
+                let saved: Saved = serde_json::from_str(&payload).map_err(db_error)?;
+                if saved.digest()? != hash {
+                    return Err(Error::Checkpoint("job submission digest mismatch".into()));
+                }
+                saved.submission.validate()?;
+                Ok(ProgramJobRecord {
+                    sequence,
+                    digest: hash,
+                    submission: saved.submission,
+                    status: status(&state)?,
+                })
+            })
+            .transpose()
+        })
+        .await
+    }
+}
+
+pub(super) fn load(
+    tx: &rusqlite::Transaction<'_>,
+    run_id: &str,
+) -> Result<Option<(u64, String, Saved, String)>, Error> {
+    let row: Option<(u64, String, String, String)> = tx
+        .query_row(
+            "SELECT sequence, digest, payload, status FROM agent_runtime_jobs WHERE run_id = ?1",
+            [run_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(db_error)?;
+    row.map(|(sequence, hash, payload, state)| {
+        let saved: Saved = serde_json::from_str(&payload).map_err(db_error)?;
+        if saved.digest()? != hash {
+            return Err(Error::Checkpoint("job submission digest mismatch".into()));
+        }
+        saved.submission.validate()?;
+        Ok((sequence, hash, saved, state))
+    })
+    .transpose()
+}
+
+#[async_trait::async_trait]
+impl JobLifecycle for SqliteStore {
+    async fn enqueue_program_job(
+        &self,
+        submission: ProgramSubmission,
+    ) -> Result<ProgramJobRecord, Error> {
+        submission.validate()?;
+        submission.require_unbound_resource_root()?;
+        let now = self.clock.now_ms();
+        self.transaction(move |tx| insert(tx, Saved { submission }, now, false))
+            .await
+    }
+    async fn enqueue_managed_job(
+        &self,
+        request: ManagedRunRequest,
+        submission: ProgramSubmission,
+        ownership: Option<OwnedWorkAdmission<Lease>>,
+    ) -> Result<ManagedAdmission, Error> {
+        self.enqueue_managed_job_native(request, submission, ownership)
+            .await
+    }
+    async fn next_queued_job(&self, thread_key: &str) -> Result<Option<String>, Error> {
+        self.next_queued_job_native(thread_key).await
+    }
+    async fn claim_queued_job(
+        &self,
+        proof: &Lease,
+        run_id: &str,
+        expected_digest: &str,
+        require_runnable: bool,
+    ) -> Result<Option<ClaimedJob>, Error> {
+        self.claim_queued_job_native(proof, run_id, expected_digest, require_runnable)
+            .await
+    }
+    async fn load_fenced_job(
+        &self,
+        proof: &Lease,
+        run_id: &str,
+    ) -> Result<Option<ProgramJobRecord>, Error> {
+        let lease = proof.clone();
+        let root = run_id.to_owned();
+        let clock = self.clock.clone();
+        self.transaction(move |tx| {
+            check_lease(tx, &lease, clock.now_ms())?;
+            load(tx, &root)?
+                .map(|(sequence, digest, saved, state)| {
+                    if saved.submission.thread_key() != lease.key {
+                        return Err(Error::Checkpoint(
+                            "job lease belongs to another thread".into(),
+                        ));
+                    }
+                    Ok(ProgramJobRecord {
+                        sequence,
+                        digest,
+                        submission: saved.submission,
+                        status: status(&state)?,
+                    })
+                })
+                .transpose()
+        })
+        .await
+    }
+    async fn acknowledge_initial_job_input(
+        &self,
+        proof: &Lease,
+        saved: &Saved,
+    ) -> Result<(), Error> {
+        self.acknowledge_initial_job_input_native(proof, saved)
+            .await
+    }
+    async fn closed_job_outcome(
+        &self,
+        proof: &Lease,
+        identity: ClosedJobIdentity,
+    ) -> Result<Option<RunOutcome>, Error> {
+        self.closed_job_outcome_native(proof, identity).await
+    }
+    async fn cancel_queued_job(&self, run_id: &str) -> Result<(), Error> {
+        let run = run_id.to_owned();
+        let clock = self.clock.clone();
+        self.transaction(move |tx| cancel_queued(tx, &run, clock.now_ms()))
+            .await
+    }
+}

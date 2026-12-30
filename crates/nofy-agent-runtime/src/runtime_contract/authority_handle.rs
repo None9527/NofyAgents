@@ -217,6 +217,15 @@ impl $($generics)* Checkpointer for $target {
     async fn load(&self, key: &str) -> Result<Option<Checkpoint>, Error> {
         Checkpointer::load(self.0.as_ref(), key).await
     }
+    fn supports_atomic_batch(&self) -> bool {
+        Checkpointer::supports_atomic_batch(self.0.as_ref())
+    }
+    async fn load_batch(&self, keys:&[String]) -> Result<Vec<Option<Checkpoint>>,Error> {
+        Checkpointer::load_batch(self.0.as_ref(),keys).await
+    }
+    async fn save_batch(&self,writes:Vec<crate::state::CheckpointWrite>)->Result<(),Error> {
+        Checkpointer::save_batch(self.0.as_ref(),writes).await
+    }
     async fn save(
         &self,
         key: &str,

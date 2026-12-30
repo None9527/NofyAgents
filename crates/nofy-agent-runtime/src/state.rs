@@ -174,6 +174,36 @@ pub struct CheckpointEpoch {
     pub generation: i64,
 }
 
+/// One checkpoint compare-and-swap in an atomic group. Every entry must
+/// name a distinct logical key and advance its expected revision exactly once.
+#[derive(Debug)]
+pub struct CheckpointWrite {
+    pub key: String,
+    pub expected: Option<u64>,
+    pub checkpoint: Checkpoint,
+}
+
+pub(crate) fn prepare_checkpoint_batch(
+    mut writes: Vec<CheckpointWrite>,
+) -> Result<Vec<CheckpointWrite>, Error> {
+    // Canonical lock order across writers. A repeated key could otherwise
+    // silently turn a batch into an ordered series of speculative mutations.
+    writes.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+    if writes.is_empty()
+        || writes
+            .windows(2)
+            .any(|pair| matches!(pair, [a, b] if a.key == b.key))
+        || writes.iter().any(|entry| {
+            entry.key.is_empty()
+                || entry.key.starts_with("history-segment-v1:")
+                || entry.expected.unwrap_or(0).checked_add(1) != Some(entry.checkpoint.revision)
+        })
+    {
+        return Err(Error::Checkpoint("invalid atomic checkpoint batch".into()));
+    }
+    Ok(writes)
+}
+
 #[async_trait]
 pub trait Checkpointer: Send + Sync {
     /// Only actual lease-fenced authorities should expose an epoch.
@@ -185,6 +215,27 @@ pub trait Checkpointer: Send + Sync {
         false
     }
     async fn load(&self, key: &str) -> Result<Option<Checkpoint>, Error>;
+    /// Atomic groups let a logical journal publish a marker, immutable
+    /// records and references together, under the same existing authority.
+    /// Legacy adapters default to unsupported rather than simulating
+    /// atomicity with multiple independent saves.
+    fn supports_atomic_batch(&self) -> bool {
+        false
+    }
+    /// Ordered, position-preserving committed reads. Callers may validate
+    /// a journal marker/lease across the page to bind a consistent view.
+    async fn load_batch(&self, keys: &[String]) -> Result<Vec<Option<Checkpoint>>, Error> {
+        let mut rows = Vec::with_capacity(keys.len());
+        for key in keys {
+            rows.push(self.load(key).await?);
+        }
+        Ok(rows)
+    }
+    async fn save_batch(&self, _writes: Vec<CheckpointWrite>) -> Result<(), Error> {
+        Err(Error::Checkpoint(
+            "checkpoint store does not support atomic groups".into(),
+        ))
+    }
     /// Compare-and-swap. `expected=None` creates a previously absent thread.
     async fn save(
         &self,
@@ -235,6 +286,33 @@ pub struct InMemoryCheckpointer(Mutex<BTreeMap<String, Checkpoint>>);
 
 #[async_trait]
 impl Checkpointer for InMemoryCheckpointer {
+    fn supports_atomic_batch(&self) -> bool {
+        true
+    }
+    async fn load_batch(&self, keys: &[String]) -> Result<Vec<Option<Checkpoint>>, Error> {
+        let rows = self
+            .0
+            .lock()
+            .map_err(|_| Error::Checkpoint("store poisoned".into()))?;
+        Ok(keys.iter().map(|key| rows.get(key).cloned()).collect())
+    }
+    async fn save_batch(&self, writes: Vec<CheckpointWrite>) -> Result<(), Error> {
+        let writes = prepare_checkpoint_batch(writes)?;
+        let mut rows = self
+            .0
+            .lock()
+            .map_err(|_| Error::Checkpoint("store poisoned".into()))?;
+        if writes
+            .iter()
+            .any(|write| rows.get(&write.key).map(|cp| cp.revision) != write.expected)
+        {
+            return Err(Error::Checkpoint("concurrent thread update".into()));
+        }
+        for write in writes {
+            rows.insert(write.key, write.checkpoint);
+        }
+        Ok(())
+    }
     async fn load(&self, key: &str) -> Result<Option<Checkpoint>, Error> {
         Ok(self
             .0

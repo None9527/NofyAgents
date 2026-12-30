@@ -22,7 +22,7 @@ pub use inventory::{
 };
 pub use local::LocalMediaBlobStore;
 pub(crate) use model_input::OriginalMediaReader;
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
 pub(crate) use model_input::ResolverHandle;
 #[cfg(any(feature = "sqlite", feature = "network-storage"))]
 pub(crate) use model_input::message_media_references;

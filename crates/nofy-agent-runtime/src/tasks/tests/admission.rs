@@ -31,7 +31,7 @@ impl Checkpointer for InterruptedSave {
     }
 }
 
-struct CountingChild(Arc<AtomicUsize>);
+pub(super) struct CountingChild(Arc<AtomicUsize>);
 #[async_trait::async_trait]
 impl ToolDispatch for CountingChild {
     fn is_resumable(&self) -> bool {
@@ -51,7 +51,7 @@ impl ToolDispatch for CountingChild {
     }
 }
 
-fn context(count: Arc<AtomicUsize>) -> RunContext {
+pub(super) fn context(count: Arc<AtomicUsize>) -> RunContext {
     let mut context = RunContext::new("parent-thread", "root");
     let mut drivers = ToolCatalog::new();
     drivers
@@ -318,4 +318,605 @@ async fn interrupted_admission_wakes_join_and_blocks_later_child_settlement() {
     assert!(persisted.tasks.contains_key("admitted"));
     assert!(!persisted.tasks.contains_key("speculative"));
     owner.shutdown().await;
+}
+
+#[cfg(feature = "sqlite")]
+struct InterruptedBatch {
+    store: Arc<dyn Checkpointer>,
+    entered: Arc<Notify>,
+    commit_first: bool,
+    interrupt_at: usize,
+    writes: Arc<AtomicUsize>,
+}
+#[cfg(feature = "sqlite")]
+#[async_trait::async_trait]
+impl Checkpointer for InterruptedBatch {
+    fn is_durable(&self) -> bool {
+        self.store.is_durable()
+    }
+    fn supports_atomic_batch(&self) -> bool {
+        true
+    }
+    async fn load(&self, key: &str) -> Result<Option<Checkpoint>, Error> {
+        self.store.load(key).await
+    }
+    async fn load_batch(&self, keys: &[String]) -> Result<Vec<Option<Checkpoint>>, Error> {
+        self.store.load_batch(keys).await
+    }
+    async fn save(&self, key: &str, expected: Option<u64>, value: Checkpoint) -> Result<(), Error> {
+        self.store.save(key, expected, value).await
+    }
+    async fn save_batch(&self, writes: Vec<crate::state::CheckpointWrite>) -> Result<(), Error> {
+        let ordinal = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
+        if ordinal != self.interrupt_at {
+            return self.store.save_batch(writes).await;
+        }
+        if self.commit_first {
+            self.store.save_batch(writes).await?;
+        }
+        self.entered.notify_one();
+        std::future::pending().await
+    }
+}
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn native_atomic_admission_cut_recovers_original_snapshot_and_no_duplicate_launch() {
+    for commit_first in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("native.sqlite");
+        let store = crate::durable::SqliteStore::open(&path).unwrap();
+        // Use the actual deterministic child counter from a shared context.
+        let count = Arc::new(AtomicUsize::new(0));
+        let root = context(count.clone());
+        let entered = Arc::new(Notify::new());
+        let (scope, owner) = Scope::open(
+            &root,
+            Some(Arc::new(InterruptedBatch {
+                store: Arc::new(store),
+                entered: entered.clone(),
+                commit_first,
+                interrupt_at: 1,
+                writes: Arc::new(AtomicUsize::new(0)),
+            })),
+            "fixture",
+            None,
+        )
+        .await
+        .unwrap();
+        let mut call = crate::tools::call_context("spawn", &root).unwrap();
+        let mut original = RunState {
+            model_sequence: 37,
+            ..Default::default()
+        };
+        original.messages.push(Message::User {
+            content: "original snapshot".into(),
+        });
+        call.insert(crate::context::ToolInvocationState(Arc::new(original)));
+        let sender_scope = scope.clone();
+        let sender_call = call.clone();
+        let sender = tokio::spawn(async move {
+            sender_scope
+                .spawn("cut", "child", json!({}), &sender_call)
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        sender.abort();
+        assert!(sender.await.unwrap_err().is_cancelled());
+        assert!(scope.contains("cut").await.is_err());
+        assert!(scope.read(Some("cut"), 0).await.is_err());
+        assert!(scope.spawn("cut", "child", json!({}), &call).await.is_err());
+        assert!(scope.finish().await.is_err());
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        owner.shutdown().await;
+        drop(scope);
+        drop(owner);
+        let reopened_store = crate::durable::SqliteStore::open(&path).unwrap();
+        let (reopened, owner) = Scope::open(&root, Some(Arc::new(reopened_store)), "fixture", None)
+            .await
+            .unwrap();
+        assert_eq!(reopened.contains("cut").await.unwrap(), commit_first);
+        reopened.recover().await.unwrap();
+        if !commit_first {
+            reopened
+                .spawn("cut", "child", json!({}), &call)
+                .await
+                .unwrap();
+        }
+        // Multiple recovery calls while owner remains alive must not launch again.
+        reopened.recover().await.unwrap();
+        assert_eq!(
+            reopened.read(Some("cut"), 60000).await.unwrap()["status"],
+            "completed"
+        );
+        reopened.finish().await.unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        owner.shutdown().await;
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn migrated_task_snapshot_retains_exact_original_media_and_result_separately() {
+    use crate::media::MediaStageCatalog;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("media.sqlite");
+    let store = crate::durable::SqliteStore::open(&path).unwrap();
+    let source = crate::media::checkpoint_evidence_contract(&store, store.logical_identity()).await;
+    let source_cp = store.load(&source).await.unwrap().unwrap();
+    let original = source_cp.state;
+    let evidence = store
+        .checkpoint_media_evidence(&source)
+        .await
+        .unwrap()
+        .unwrap();
+    let reference = evidence
+        .references
+        .first()
+        .expect("fixture media reference")
+        .reference
+        .clone();
+    let context = RunContext::new("snapshot-parent", "snapshot-root");
+    let key =
+        serde_json::to_string(&("agent-tasks/v1", &context.thread_id, &context.run_id)).unwrap();
+    let mut ledger = Ledger::default();
+    ledger.tasks.insert(
+        "frozen".into(),
+        Task {
+            tool: "child".into(),
+            call_id: "call".into(),
+            arguments: json!({}),
+            identity: "fixture".into(),
+            state: original.clone(),
+            outcome: Some(TaskOutcome::Paused(json!({"kind":"test"}))),
+        },
+    );
+    store
+        .save(
+            &key,
+            None,
+            Checkpoint {
+                version: 1,
+                revision: 1,
+                composition: "fixture".into(),
+                state: RunState {
+                    data: serde_json::to_value(ledger).unwrap(),
+                    complete: true,
+                    ..Default::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let mut migrated =
+        TaskStorage::open(Some(Arc::new(store.clone())), key.clone(), "fixture".into())
+            .await
+            .unwrap();
+    let pending = migrated.recoverable().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        serde_json::to_value(&*pending[0].1.state).unwrap(),
+        serde_json::to_value(&original).unwrap()
+    );
+    let audit = store.audit_media_history(reference.id()).await.unwrap();
+    let snapshot_key = audit
+        .matching_checkpoints
+        .iter()
+        .find(|candidate| *candidate != &source)
+        .expect("snapshot independent pin")
+        .clone();
+    assert_eq!(
+        store
+            .checkpoint_media_evidence(&snapshot_key)
+            .await
+            .unwrap()
+            .unwrap()
+            .references
+            .first()
+            .unwrap()
+            .reference,
+        reference
+    );
+    migrated
+        .reset(&["frozen".into()], &Notify::new())
+        .await
+        .unwrap();
+    migrated
+        .settle(
+            "frozen",
+            TaskOutcome::Completed(json!({"artifact":"exact"})),
+            &Notify::new(),
+        )
+        .await
+        .unwrap();
+    drop(migrated);
+    drop(store);
+    let reopened = crate::durable::SqliteStore::open(&path).unwrap();
+    let tasks = TaskStorage::open(Some(Arc::new(reopened.clone())), key, "fixture".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        tasks.view(Some("frozen")).await.unwrap()["result"],
+        json!({"artifact":"exact"})
+    );
+    assert!(
+        reopened
+            .audit_media_history(reference.id())
+            .await
+            .unwrap()
+            .matching_checkpoints
+            .contains(&snapshot_key)
+    );
+}
+
+#[cfg(feature = "network-storage")]
+async fn native_network_collaboration_contract(variable: &str) {
+    use crate::network_storage::NetworkRuntimeCore;
+    let url = std::env::var(variable).expect("dedicated native runtime test database");
+    let core = NetworkRuntimeCore::connect(&url).await.unwrap();
+    let suffix = uuid::Uuid::new_v4();
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut root = context(count.clone());
+    root.thread_id = format!("collaboration-thread-{suffix}");
+    root.run_id = format!("collaboration-root-{suffix}");
+    let lease = core
+        .acquire_lease(
+            root.thread_id.clone(),
+            "worker".into(),
+            std::time::Duration::from_secs(180),
+        )
+        .await
+        .unwrap();
+    let fenced: Arc<dyn Checkpointer> = Arc::new(core.fenced_state(&lease).unwrap());
+    let (scope, owner) = Scope::open(&root, Some(fenced.clone()), "fixture", None)
+        .await
+        .unwrap();
+    for i in 0..65 {
+        let id = format!("task-{i}");
+        let call = crate::tools::call_context(&format!("call-{i}"), &root).unwrap();
+        scope.spawn(&id, "child", json!({}), &call).await.unwrap();
+        assert_eq!(
+            scope.read(Some(&id), 60000).await.unwrap()["result"]["count"],
+            i + 1
+        );
+    }
+    scope.finish().await.unwrap();
+    assert_eq!(
+        scope.list_page(64, 2).await.unwrap()["tasks"][0]["task_id"],
+        "task-64"
+    );
+    let board = Board::open(&root, Some(fenced.clone()), "fixture")
+        .await
+        .unwrap();
+    let sender = RunContext::new("sender-thread", "sender");
+    for i in 0..1025 {
+        let to = if i % 2 == 0 {
+            root.run_id.as_str()
+        } else {
+            "*"
+        };
+        assert_eq!(
+            board
+                .send(&sender, &format!("message-{i}"), to, json!(i))
+                .await
+                .unwrap()["cursor"],
+            i + 1
+        );
+    }
+    let first = board.incoming_batch(&root, 1022, 0, 32).await.unwrap();
+    assert_eq!(
+        first.iter().map(|(c, _)| *c).collect::<Vec<_>>(),
+        vec![1023, 1024, 1025]
+    );
+    owner.shutdown().await;
+    core.release_lease(&lease).await.unwrap();
+    assert!(scope.contains("task-64").await.is_err());
+    assert!(board.send(&sender, "fenced", "*", json!(0)).await.is_err());
+    drop(board);
+    drop(scope);
+    drop(owner);
+    drop(fenced);
+    let reopened = NetworkRuntimeCore::connect(&url).await.unwrap();
+    let lease = reopened
+        .acquire_lease(
+            root.thread_id.clone(),
+            "new-worker".into(),
+            std::time::Duration::from_secs(180),
+        )
+        .await
+        .unwrap();
+    let fenced = Arc::new(reopened.fenced_state(&lease).unwrap());
+    let (scope, owner) = Scope::open(&root, Some(fenced.clone()), "fixture", None)
+        .await
+        .unwrap();
+    scope.recover().await.unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 65);
+    assert_eq!(
+        scope.read(Some("task-64"), 0).await.unwrap()["result"]["count"],
+        65
+    );
+    let board = Board::open(&root, Some(fenced), "fixture").await.unwrap();
+    assert_eq!(
+        board.incoming_batch(&root, 1022, 0, 32).await.unwrap(),
+        first
+    );
+    assert_eq!(
+        board
+            .send(&sender, "message-1024", &root.run_id, json!(1024))
+            .await
+            .unwrap()["cursor"],
+        1025
+    );
+    assert!(
+        board
+            .send(&sender, "message-1024", "*", json!(0))
+            .await
+            .is_err()
+    );
+    owner.shutdown().await;
+    reopened.release_lease(&lease).await.unwrap();
+}
+#[cfg(feature = "network-storage")]
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL runtime test database"]
+async fn postgres_native_task_and_message_scale() {
+    native_network_collaboration_contract("NOFY_TEST_RUNTIME_POSTGRES_URL").await;
+}
+#[cfg(feature = "network-storage")]
+#[tokio::test]
+#[ignore = "requires dedicated MySQL runtime test database"]
+async fn mysql_native_task_and_message_scale() {
+    native_network_collaboration_contract("NOFY_TEST_RUNTIME_MYSQL_URL").await;
+}
+
+#[cfg(feature = "sqlite")]
+struct SnapshotChild {
+    observed: Arc<Mutex<Vec<Arc<RunState>>>>,
+    count: Arc<AtomicUsize>,
+}
+#[cfg(feature = "sqlite")]
+#[async_trait::async_trait]
+impl ToolDispatch for SnapshotChild {
+    fn is_resumable(&self) -> bool {
+        true
+    }
+    fn recovery_identity(&self) -> Option<String> {
+        Some("snapshot-child/v1".into())
+    }
+    async fn call(
+        &self,
+        id: nofy_tool::protocol::ToolId,
+        _args: Value,
+        ctx: ToolCallContext,
+    ) -> ToolStream<TypedToolOutput> {
+        let frozen = ctx
+            .get::<crate::context::ToolInvocationState>()
+            .expect("attached snapshot")
+            .0
+            .clone();
+        self.observed.lock().unwrap().push(frozen);
+        let count = self.count.fetch_add(1, Ordering::SeqCst) + 1;
+        terminal_only(Ok(TypedToolOutput::from_value(id, json!({"count":count}))))
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn native_same_snapshot_recovery_cut_reuses_exact_arc_across_distinct_tasks() {
+    for commit_first in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("tasks.sqlite");
+        let raw = crate::durable::SqliteStore::open(&path).unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let mut root = RunContext::new("snapshot-thread", "snapshot-run");
+        let mut drivers = ToolCatalog::new();
+        drivers
+            .insert(ToolEntry {
+                definition: nofy_tool::types::ToolDefinition::function(
+                    "child",
+                    Some("snapshot fixture"),
+                    json!({"type":"object"}),
+                ),
+                dispatch: Arc::new(SnapshotChild {
+                    observed: observed.clone(),
+                    count: count.clone(),
+                }),
+            })
+            .unwrap();
+        root.capabilities.insert(Drivers(drivers));
+        let key =
+            serde_json::to_string(&("agent-tasks/v1", &root.thread_id, &root.run_id)).unwrap();
+        let snapshot = Arc::new(RunState {
+            model_sequence: 123,
+            messages: vec![Message::User {
+                content: "snapshot".repeat(128 * 1024),
+            }],
+            ..Default::default()
+        });
+        // Real durable pending admissions, without any launch/physical dispatch.
+        let mut data = TaskStorage::open(Some(Arc::new(raw.clone())), key, "fixture".into())
+            .await
+            .unwrap();
+        for task in ["a", "b"] {
+            data.admit(
+                task,
+                &LaunchTask {
+                    tool: "child".into(),
+                    arguments: json!({}),
+                    call_id: format!("call-{task}"),
+                    state: snapshot.clone(),
+                    identity: "snapshot-child/v1".into(),
+                },
+                &Notify::new(),
+            )
+            .await
+            .unwrap();
+            data.settle(
+                task,
+                TaskOutcome::Paused(json!({"kind":"fixture"})),
+                &Notify::new(),
+            )
+            .await
+            .unwrap();
+        }
+        drop(data);
+        let entered = Arc::new(Notify::new());
+        let (scope, owner) = Scope::open(
+            &root,
+            Some(Arc::new(InterruptedBatch {
+                store: Arc::new(raw),
+                entered: entered.clone(),
+                commit_first,
+                interrupt_at: 1,
+                writes: Arc::new(AtomicUsize::new(0)),
+            })),
+            "fixture",
+            None,
+        )
+        .await
+        .unwrap();
+        let recovering = scope.clone();
+        let attempt = tokio::spawn(async move { recovering.recover().await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        attempt.abort();
+        assert!(attempt.await.unwrap_err().is_cancelled());
+        assert!(scope.read(Some("a"), 0).await.is_err());
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        owner.shutdown().await;
+        drop(scope);
+        drop(owner);
+        let reopened = crate::durable::SqliteStore::open(&path).unwrap();
+        let (scope, owner) = Scope::open(&root, Some(Arc::new(reopened)), "fixture", None)
+            .await
+            .unwrap();
+        let status = if commit_first { "running" } else { "paused" };
+        assert_eq!(scope.read(Some("a"), 0).await.unwrap()["status"], status);
+        assert_eq!(scope.read(Some("b"), 0).await.unwrap()["status"], status);
+        scope.recover().await.unwrap();
+        scope.finish().await.unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        {
+            let observed = observed.lock().unwrap();
+            let [a, b] = observed.as_slice() else {
+                panic!("two distinct dispatches")
+            };
+            assert!(
+                Arc::ptr_eq(a, b),
+                "one recovery pass must share exact decoded immutable snapshot"
+            );
+            assert_eq!(
+                serde_json::to_value(a.as_ref()).unwrap(),
+                serde_json::to_value(snapshot.as_ref()).unwrap()
+            );
+        }
+        assert_eq!(
+            scope.read(Some("a"), 0).await.unwrap()["status"],
+            "completed"
+        );
+        assert_eq!(
+            scope.read(Some("b"), 0).await.unwrap()["status"],
+            "completed"
+        );
+        owner.shutdown().await;
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn native_sqlite_sequential_attached_tasks_are_not_cumulative_capacity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("tasks.sqlite");
+    let store: Arc<dyn Checkpointer> = Arc::new(crate::durable::SqliteStore::open(&path).unwrap());
+    let count = Arc::new(AtomicUsize::new(0));
+    let root = context(count.clone());
+    let (scope, owner) = Scope::open(&root, Some(store), "fixture", None)
+        .await
+        .unwrap();
+    for i in 0..70 {
+        let id = format!("task-{i}");
+        let call = crate::tools::call_context(&format!("call-{i}"), &root).unwrap();
+        scope.spawn(&id, "child", json!({}), &call).await.unwrap();
+        assert_eq!(
+            scope.read(Some(&id), 60000).await.unwrap()["result"]["count"],
+            i + 1
+        );
+    }
+    let page = scope.list_page(64, 3).await.unwrap();
+    assert_eq!(page["next_cursor"], 67);
+    assert_eq!(page["tasks"][0]["task_id"], "task-64");
+    assert!(page["tasks"][0].get("result").is_none());
+    let page = scope.list_page(67, 3).await.unwrap();
+    assert!(page["next_cursor"].is_null());
+    assert_eq!(page["tasks"][2]["task_id"], "task-69");
+    scope.finish().await.unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 70);
+    owner.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_settled_outcome_is_immutable_and_exact_replay_is_noop() {
+    let store = Arc::new(InMemoryCheckpointer::default());
+    let key = serde_json::to_string(&("agent-tasks/v1", "thread", "root")).unwrap();
+    let mut tasks = TaskStorage::open(Some(store.clone()), key.clone(), "fixture".into())
+        .await
+        .unwrap();
+    let task = LaunchTask {
+        tool: "child".into(),
+        arguments: json!({}),
+        call_id: "call".into(),
+        state: Arc::new(RunState::default()),
+        identity: "identity".into(),
+    };
+    let notify = Notify::new();
+    tasks.admit("one", &task, &notify).await.unwrap();
+    let outcome = TaskOutcome::Completed(json!({"value":7}));
+    tasks.settle("one", outcome.clone(), &notify).await.unwrap();
+    let before = store.load(&key).await.unwrap().unwrap();
+    tasks.settle("one", outcome, &notify).await.unwrap();
+    assert!(
+        tasks
+            .settle("one", TaskOutcome::Completed(json!({"value":9})), &notify)
+            .await
+            .is_err()
+    );
+    assert!(tasks.reset(&["one".into()], &notify).await.is_err());
+    let after = store.load(&key).await.unwrap().unwrap();
+    assert_eq!(before.revision, after.revision);
+    assert_eq!(tasks.view(Some("one")).await.unwrap()["result"]["value"], 7);
+    let other = LaunchTask {
+        call_id: "other".into(),
+        ..task
+    };
+    tasks.admit("two", &other, &notify).await.unwrap();
+    tasks
+        .settle(
+            "two",
+            TaskOutcome::Paused(json!({"kind":"fixture"})),
+            &notify,
+        )
+        .await
+        .unwrap();
+    assert!(
+        tasks
+            .settle("two", TaskOutcome::Completed(json!({})), &notify)
+            .await
+            .is_err()
+    );
+    tasks.reset(&["two".into()], &notify).await.unwrap();
+    tasks
+        .settle(
+            "two",
+            TaskOutcome::Completed(json!({"after":true})),
+            &notify,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        tasks.view(Some("two")).await.unwrap()["result"]["after"],
+        true
+    );
 }

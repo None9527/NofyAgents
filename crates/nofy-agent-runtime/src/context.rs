@@ -49,9 +49,9 @@ pub(crate) struct RunServices {
     observer: Option<std::sync::Arc<crate::composition::ChildObserverBinding>>,
     controllers: Option<std::sync::Arc<crate::controllers::ControllerBinding>>,
     program: Option<std::sync::Arc<crate::program::ProgramRoot>>,
-    #[cfg(feature = "sqlite")]
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
     supervisor: Option<std::sync::Arc<crate::supervisor::SupervisedIdentity>>,
-    #[cfg(feature = "sqlite")]
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
     turn_approval: Option<std::sync::Arc<crate::supervisor::TurnApprovalPolicy>>,
     hook_effects: Option<std::sync::Arc<crate::hooks::primitive::NativeControl>>,
     original_media: Option<std::sync::Arc<crate::media::OriginalMediaBinding>>,
@@ -66,9 +66,9 @@ impl RunServices {
             observer: context.capabilities.get(),
             controllers: context.capabilities.get(),
             program: context.capabilities.get(),
-            #[cfg(feature = "sqlite")]
+            #[cfg(any(feature = "sqlite", feature = "network-storage"))]
             supervisor: context.capabilities.get(),
-            #[cfg(feature = "sqlite")]
+            #[cfg(any(feature = "sqlite", feature = "network-storage"))]
             turn_approval: context.capabilities.get(),
             hook_effects: context.capabilities.get(),
             original_media: context.capabilities.get(),
@@ -79,7 +79,7 @@ impl RunServices {
         context.thread_id = self.thread_id;
         context.run_id = self.run_id;
         context.cancel = self.cancel;
-        #[cfg(feature = "sqlite")]
+        #[cfg(any(feature = "sqlite", feature = "network-storage"))]
         if let Some(policy) = self.turn_approval {
             context.capabilities.insert_arc(policy);
         }
@@ -95,7 +95,7 @@ impl RunServices {
         if let Some(program) = self.program {
             context.capabilities.insert_arc(program);
         }
-        #[cfg(feature = "sqlite")]
+        #[cfg(any(feature = "sqlite", feature = "network-storage"))]
         if let Some(supervisor) = self.supervisor {
             context.capabilities.insert_arc(supervisor);
         }

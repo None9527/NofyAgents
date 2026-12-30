@@ -2,11 +2,12 @@
 //! namespace. It never restores a factory or manufactures a business outcome.
 use super::*;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests;
 
 pub use crate::runtime_contract::Abandonment;
 
+#[cfg(feature = "sqlite")]
 pub(in crate::supervisor) fn ensure_thread_open(
     tx: &rusqlite::Transaction<'_>,
     key: &str,
@@ -29,6 +30,7 @@ pub(in crate::supervisor) fn ensure_thread_open(
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 fn read(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<Option<Abandonment>, Error> {
     let payload: Option<String> = tx
         .query_row(
@@ -52,6 +54,7 @@ fn read(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<Option<Abandonment>,
         .transpose()
 }
 
+#[cfg(feature = "sqlite")]
 impl SqliteStore {
     pub async fn abandonment(&self, run_id: &str) -> Result<Option<Abandonment>, Error> {
         let id = run_id.to_owned();
@@ -88,6 +91,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
     }
 }
 
+#[cfg(feature = "sqlite")]
 fn apply(
     tx: &rusqlite::Transaction<'_>,
     lease: &Lease,
@@ -292,6 +296,7 @@ fn apply(
     })
 }
 
+#[cfg(feature = "sqlite")]
 impl SqliteStore {
     pub(in crate::supervisor) async fn apply_administrative_action_native(
         &self,

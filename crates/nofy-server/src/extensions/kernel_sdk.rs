@@ -34,7 +34,7 @@ use nofy_agent_runtime::{
     tasks::Scope as TaskScope,
 };
 use nofy_protocol::{
-    ErrorCode, OperationSpec, PackageInitInput, PackageInspectInput, PackageListInput,
+    ErrorCode, ExactU64, OperationSpec, PackageInitInput, PackageInspectInput, PackageListInput,
     PackageReposInput, ProjectCreateInput, ProjectDeleteInput, ProjectExportInput,
     ProjectInspectInput, ProjectListInput, ProjectPatchInput, RunControlAction, RunControlInput,
     RunInputKind, RunInputRequest, RunInspectInput, RunListInput, RunScope, RunStartInput,
@@ -687,6 +687,45 @@ fn host_error_to_tool_error(error: HostError) -> ToolError {
     }
 }
 
+fn append_attached_page(listed: &mut Value, mut page: Value) -> Result<()> {
+    let object = listed
+        .as_object_mut()
+        .ok_or_else(|| HostError::Unavailable("run list must be an object".into()))?;
+    let fields = page
+        .as_object_mut()
+        .ok_or_else(|| HostError::Unavailable("attached task page must be an object".into()))?;
+    let tasks = fields
+        .remove("tasks")
+        .filter(Value::is_array)
+        .ok_or_else(|| HostError::Unavailable("attached task page missing descriptors".into()))?;
+    let more = fields
+        .get("has_more")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| {
+            HostError::Unavailable("attached task page missing continuation status".into())
+        })?;
+    let next = match (more, fields.get("next_cursor")) {
+        (true, Some(cursor)) => Some(cursor.as_u64().filter(|cursor| *cursor != 0).ok_or_else(
+            || HostError::Unavailable("attached task page missing continuation cursor".into()),
+        )?),
+        (false, Some(Value::Null) | None) => None,
+        _ => {
+            return Err(HostError::Unavailable(
+                "attached task page continuation disagrees".into(),
+            ));
+        }
+    };
+    object.insert("attached_tasks".into(), tasks);
+    object.insert("attached_has_more".into(), json!(more));
+    if let Some(cursor) = next {
+        object.insert(
+            "attached_next_cursor".into(),
+            json!(format!("attached-v1:{cursor}")),
+        );
+    }
+    Ok(())
+}
+
 fn parse_dto<T: serde::de::DeserializeOwned>(value: Value) -> Result<T> {
     serde_json::from_value(value).map_err(|err| HostError::Invalid(err.to_string()))
 }
@@ -1291,14 +1330,30 @@ impl KernelSdkDispatch {
                 input.run_id = Some(caller.run_id().to_owned());
             }
         }
+        // Reuse the existing opaque cursor field. Attached task pages are
+        // independent of the Host work-tree cursor and belong to this caller.
+        let attached_after = input
+            .after
+            .as_deref()
+            .and_then(|cursor| cursor.strip_prefix("attached-v1:"));
+        let attached_limit = usize::try_from(input.limit.unwrap_or(64))
+            .map_err(|_| HostError::Invalid("invalid attached task page limit".into()))?;
+        if let Some(cursor) = attached_after {
+            let after = ExactU64::parse_canonical(cursor)
+                .map(ExactU64::value)
+                .map_err(|_| HostError::Invalid("invalid attached task cursor".into()))?;
+            let scope = tool_ctx.get::<TaskScope>().ok_or_else(|| {
+                HostError::Invalid("attached task cursor requires the original task scope".into())
+            })?;
+            let mut listed = json!({});
+            let page = scope.list_page(after, attached_limit).await?;
+            append_attached_page(&mut listed, page)?;
+            return Ok(listed);
+        }
         let mut listed = ctx.list_runs_in_process(input).await?;
-        if let Some(task_scope) = tool_ctx.get::<TaskScope>()
-            && let Ok(attached) = task_scope.read(None, 0).await
-            && let Some(tasks) = attached.get("tasks").and_then(Value::as_array)
-            && !tasks.is_empty()
-            && let Some(obj) = listed.as_object_mut()
-        {
-            obj.insert("attached_tasks".into(), Value::Array(tasks.clone()));
+        if let Some(task_scope) = tool_ctx.get::<TaskScope>() {
+            let page = task_scope.list_page(0, attached_limit).await?;
+            append_attached_page(&mut listed, page)?;
         }
         Ok(listed)
     }
@@ -1401,9 +1456,9 @@ impl KernelSdkDispatch {
         ensure_root_run(run_ctx)?;
         let input: RunInspectInput = parse_dto(args)?;
         if let Some(task_scope) = tool_ctx.get::<TaskScope>()
-            && let Ok(attached) = task_scope.read(Some(&input.run_id), 0).await
+            && task_scope.contains(&input.run_id).await?
         {
-            return Ok(attached);
+            return Ok(task_scope.read(Some(&input.run_id), 0).await?);
         }
         let ctx = self.service.upgrade_context()?;
         let caller = WorkCaller::from_context(run_ctx).ok_or_else(|| {
@@ -1428,7 +1483,7 @@ impl KernelSdkDispatch {
         if let Some(target_run) = input.run_id.as_deref()
             && target_run != "_"
             && let Some(task_scope) = tool_ctx.get::<TaskScope>()
-            && task_scope.read(Some(target_run), 0).await.is_ok()
+            && task_scope.contains(target_run).await?
         {
             let waited = task_scope
                 .read(Some(target_run), input.timeout_ms.unwrap_or(0))
@@ -1572,7 +1627,7 @@ impl KernelSdkDispatch {
         }
         if input.action == RunControlAction::Cancel
             && let Some(task_scope) = tool_ctx.get::<TaskScope>()
-            && task_scope.read(Some(&input.run_id), 0).await.is_ok()
+            && task_scope.contains(&input.run_id).await?
         {
             let cancelled = task_scope.cancel(&input.run_id).await?;
             return Ok(cancelled);
@@ -1653,6 +1708,37 @@ impl KernelSdkDispatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn attached_page_keeps_host_cursor_and_exact_large_task_cursor_separate() {
+        let mut response = json!({"next_cursor":"host-cursor","runs":[]});
+        append_attached_page(&mut response, json!({"tasks":[{"task_id":"first","status":"running"}],"has_more":true,"next_cursor":9007199254740993u64})).unwrap();
+        assert_eq!(response.get("next_cursor"), Some(&json!("host-cursor")));
+        assert_eq!(
+            response.get("attached_next_cursor"),
+            Some(&json!("attached-v1:9007199254740993"))
+        );
+        assert_eq!(response.get("attached_has_more"), Some(&json!(true)));
+        let mut response = json!({});
+        append_attached_page(
+            &mut response,
+            json!({"tasks":[],"has_more":false,"next_cursor":null}),
+        )
+        .unwrap();
+        assert_eq!(response.get("attached_tasks"), Some(&json!([])));
+        assert!(
+            !response
+                .as_object()
+                .unwrap()
+                .contains_key("attached_next_cursor")
+        );
+        assert!(
+            append_attached_page(
+                &mut response,
+                json!({"tasks":[],"has_more":true,"next_cursor":null})
+            )
+            .is_err()
+        );
+    }
 
     fn test_factory() -> (tempfile::TempDir, KernelSdkFactory) {
         let dir = tempfile::tempdir().unwrap();

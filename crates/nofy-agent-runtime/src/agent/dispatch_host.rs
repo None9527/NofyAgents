@@ -194,7 +194,7 @@ impl AgentHost<'_> {
                     Default::default(),
                 ));
         }
-        #[cfg(feature = "sqlite")]
+        #[cfg(any(feature = "sqlite", feature = "network-storage"))]
         let policy_context = {
             let mut context = policy_context;
             if let Some(policy) = context
@@ -203,6 +203,14 @@ impl AgentHost<'_> {
             {
                 let session_control = match dispatch.recovery_identity().as_deref() {
                     Some("agent-messages/v1") => true,
+                    // The paginated contract is still root-local peer
+                    // coordination. Only its text/control actions bypass
+                    // interactive Build approval; a native media offer
+                    // preserves the existing approval and source authority.
+                    Some("agent-messages/v3" | "agent-messages/v3-text") => matches!(
+                        call.arguments.get("action").and_then(Value::as_str),
+                        Some("send" | "read" | "wait")
+                    ),
                     Some("agent-tasks/v1") => matches!(
                         call.arguments.get("action").and_then(Value::as_str),
                         Some("poll" | "list" | "wait" | "cancel")

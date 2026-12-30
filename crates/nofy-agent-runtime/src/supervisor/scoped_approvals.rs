@@ -267,7 +267,7 @@ impl SqliteStore {
             return Err(invalid("invalid grants cursor or limit"));
         }
         let after = after.to_owned();
-        self.transaction(move |tx| {
+        self.read_transaction(move |tx| {
             let mut query=tx.prepare("SELECT grant_id FROM agent_runtime_approval_grants WHERE grant_id>?1 AND (?3 OR active=1) ORDER BY grant_id LIMIT ?2").map_err(db_error)?;
             let ids=query.query_map(params![after,limit,include_revoked],|r|r.get::<_,String>(0)).map_err(db_error)?.collect::<Result<Vec<_>,_>>().map_err(db_error)?;
             ids.into_iter().map(|id|grant(tx,&id)?.ok_or_else(||invalid("grant disappeared"))).collect()

@@ -5,12 +5,15 @@ use crate::program::RunSnapshot;
 mod abandonment;
 pub(in crate::supervisor) mod actions;
 pub use abandonment::Abandonment;
+#[cfg(feature = "sqlite")]
 pub(in crate::supervisor) use abandonment::ensure_thread_open;
 #[cfg(feature = "workflow")]
 mod human;
 #[cfg(feature = "workflow")]
 pub use human::{HumanRecoveryPage, HumanRecoveryTarget};
+#[cfg(feature = "sqlite")]
 mod query;
+#[cfg(feature = "sqlite")]
 pub(in crate::supervisor) use query::RUNNABLE_JOB;
 pub(super) mod sessions;
 use crate::system::{CompiledSystem, bounded_name, content_digest};
@@ -65,15 +68,20 @@ struct PreparedAction {
 
 pub use crate::runtime_contract::{ManagedAction, ManagedActionRecord};
 
+#[cfg(feature = "sqlite")]
 use crate::runtime_contract::SavedActionResult as ActionResult;
 pub(super) fn request_digest(request: &ManagedRunRequest) -> Result<String, Error> {
     crate::runtime_contract::managed_request_digest(request)
 }
 
+#[cfg(feature = "sqlite")]
 const MANAGED_RUN_CAPACITY: u64 = 10_000;
+#[cfg(feature = "sqlite")]
 const MANAGED_RUN_PRUNE_BATCH: usize = 256;
+#[cfg(feature = "sqlite")]
 const MANAGED_RUN_PRUNE_SCAN_PAGE: i64 = 512;
 
+#[cfg(feature = "sqlite")]
 const PRUNABLE_MANAGED_RUNS_SQL: &str = "SELECT j.sequence, j.run_id, j.status,
     (
         SELECT p.payload
@@ -135,6 +143,7 @@ WHERE j.managed_payload IS NOT NULL
 ORDER BY j.sequence ASC
 LIMIT ?4";
 
+#[cfg(feature = "sqlite")]
 pub(in crate::supervisor::jobs::managed) fn ensure_managed_run_capacity(
     tx: &rusqlite::Transaction<'_>,
     now: u64,
@@ -225,6 +234,7 @@ pub(in crate::supervisor::jobs::managed) fn ensure_managed_run_capacity(
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 pub(in crate::supervisor) fn read_request(
     tx: &rusqlite::Transaction<'_>,
     run: &str,
@@ -254,6 +264,7 @@ pub(in crate::supervisor) fn read_request(
     }
 }
 
+#[cfg(feature = "sqlite")]
 pub(super) fn attach_managed_request(
     tx: &rusqlite::Transaction<'_>,
     request: &ManagedRunRequest,
@@ -342,6 +353,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl SqliteStore {
     pub(super) async fn enqueue_managed_job_native(
         &self,

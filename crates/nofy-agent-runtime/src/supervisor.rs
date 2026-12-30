@@ -5,19 +5,24 @@ mod child_retry;
 mod execution;
 mod media;
 mod permission_mode;
+#[cfg(feature = "sqlite")]
 mod scoped_approvals;
+#[cfg(feature = "sqlite")]
 mod storage;
+#[cfg(feature = "sqlite")]
 pub(crate) use storage::check_supervised_root;
 mod work;
+pub use crate::runtime_contract::{ApprovalGrant, ApprovalScope};
 pub use child_retry::{ChildCancelResumeCommand, RunControlCommand};
-pub use scoped_approvals::{ApprovalGrant, ApprovalScope};
 pub use work::*;
 #[cfg(feature = "workflow")]
 mod control_tree;
 mod durable_events;
 pub mod jobs;
 mod reconciliation;
-use crate::durable::{Lease, SqliteStore, check_lease, db_error};
+#[cfg(feature = "sqlite")]
+use crate::durable::{SqliteStore, check_lease, db_error};
+use crate::lease::Lease;
 use crate::runtime_contract::RuntimeAuthority;
 use crate::{
     Admission, Checkpointer, Error, Policy, RunContext, RunInput, RunOutcome, RunState, ToolCall,
@@ -25,12 +30,15 @@ use crate::{
 pub use reconciliation::{
     ChildRecoveryPage, ChildRecoveryTarget, RootRecoveryTarget, RootToolReconciliation,
 };
+#[cfg(feature = "sqlite")]
 use rusqlite::{OptionalExtension, params};
+#[cfg(feature = "sqlite")]
 use serde::Serialize;
 use std::{sync::Arc, time::Duration};
 
 pub use crate::history::{ChildRunRecord, ExecutionRecord, RunRecord};
 
+#[cfg(feature = "sqlite")]
 fn child_key(root: &str, child: &str) -> String {
     serde_json::json!([root, child]).to_string()
 }
@@ -119,7 +127,18 @@ pub(crate) struct SupervisedIdentity {
 
 use durable_events::DurableEventSink;
 
-pub struct DurableApprovalPolicy<A: RuntimeAuthority = SqliteStore> {
+/// The historical SQLite default remains when enabled; a network-only build
+/// selects its native authority without introducing the SQLite dependency.
+#[cfg(feature = "sqlite")]
+pub type DefaultRuntimeAuthority = SqliteStore;
+#[cfg(all(not(feature = "sqlite"), feature = "network-storage"))]
+pub type DefaultRuntimeAuthority = crate::network_storage::NetworkRuntimeCore;
+
+fn receipt_error(error: impl std::fmt::Display) -> Error {
+    Error::Checkpoint(error.to_string())
+}
+
+pub struct DurableApprovalPolicy<A: RuntimeAuthority = DefaultRuntimeAuthority> {
     store: A,
 }
 
@@ -253,7 +272,7 @@ impl<A: RuntimeAuthority> Policy for DurableApprovalPolicy<A> {
     }
 }
 
-pub struct RunSupervisor<A: RuntimeAuthority = SqliteStore> {
+pub struct RunSupervisor<A: RuntimeAuthority = DefaultRuntimeAuthority> {
     store: A,
     ttl: Duration,
     session_registry: Option<Arc<crate::registry::ModuleRegistry>>,

@@ -209,7 +209,6 @@ mod tests {
         contract(&std::env::var("NOFY_TEST_RUNTIME_MYSQL_URL").unwrap()).await;
     }
 
-    #[cfg(feature = "sqlite")]
     async fn shared_supervisor_contract(url: &str) {
         use crate::{
             Model, ModelRequest, ModelResponse, RunContext, RunInput,
@@ -256,13 +255,11 @@ mod tests {
                 .contains("native-supervisor-result")
         );
     }
-    #[cfg(feature = "sqlite")]
     #[tokio::test]
     #[ignore = "requires disposable PostgreSQL native database"]
     async fn postgres_shared_supervisor() {
         shared_supervisor_contract(&std::env::var("NOFY_TEST_RUNTIME_POSTGRES_URL").unwrap()).await;
     }
-    #[cfg(feature = "sqlite")]
     #[tokio::test]
     #[ignore = "requires disposable MySQL native database"]
     async fn mysql_shared_supervisor() {

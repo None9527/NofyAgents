@@ -4,23 +4,26 @@ use crate::{Checkpoint, Checkpointer, Error, RunContext, RunState, governance::M
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc};
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
 mod cancel;
 #[cfg(feature = "workflow")]
 mod hooks;
 #[cfg(feature = "workflow")]
 pub(crate) use hooks::parent_fingerprint;
-#[cfg(all(feature = "workflow", feature = "sqlite"))]
+#[cfg(all(
+    feature = "workflow",
+    any(feature = "sqlite", feature = "network-storage")
+))]
 pub(crate) use hooks::parent_pending;
 
 // Semantic rejection is proven; authority and indeterminate failures stay pending.
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
 #[derive(Debug)]
 pub(crate) enum ControlPreflightError {
     Rejected(Error),
     Pending(Error),
 }
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
 impl ControlPreflightError {
     pub(crate) fn rejected_checkpoint(message: String) -> Self {
         Self::Rejected(Error::Checkpoint(message))
@@ -34,7 +37,7 @@ impl ControlPreflightError {
         }
     }
 }
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
 impl From<Error> for ControlPreflightError {
     fn from(error: Error) -> Self {
         Self::Pending(error)
@@ -100,9 +103,9 @@ struct Saved {
     hook_routes: BTreeMap<String, HookRoute>,
     #[serde(default)]
     hook_retries: BTreeMap<String, HookRetry>,
-    #[cfg(feature = "sqlite")]
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
     #[serde(default)]
-    cancel_commands: BTreeMap<String, crate::supervisor::ChildCancelResumeCommand>,
+    cancel_commands: BTreeMap<String, crate::runtime_contract::ChildCancelResumeCommand>,
     #[serde(default)]
     cancels: BTreeMap<String, CancelResume>,
 }
@@ -150,7 +153,7 @@ impl ControllerBinding {
             composition: location.composition,
         }
     }
-    #[cfg(feature = "sqlite")]
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
     pub fn new(store: Arc<dyn Checkpointer>, composition: &str, context: &RunContext) -> Self {
         Self {
             store,
@@ -174,7 +177,7 @@ impl ControllerBinding {
             )),
         }
     }
-    #[cfg(feature = "sqlite")]
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
     fn retry_accepted(
         saved: &Saved,
         command: &ModelRetryCommand,
@@ -192,7 +195,7 @@ impl ControllerBinding {
             )),
         }
     }
-    #[cfg(feature = "sqlite")]
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
     pub async fn accepted_preflight(
         &self,
         command: &ModelRetryCommand,
@@ -200,7 +203,7 @@ impl ControllerBinding {
         let (_, saved) = self.load().await?;
         Self::retry_accepted(&saved, command)
     }
-    #[cfg(feature = "sqlite")]
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
     pub async fn prepared_retry_replay(
         &self,
         command: &ModelRetryCommand,
@@ -214,7 +217,7 @@ impl ControllerBinding {
             )
         }))
     }
-    #[cfg(feature = "sqlite")]
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
     pub async fn prepare_retry(
         &self,
         command: &ModelRetryCommand,
@@ -253,7 +256,7 @@ impl ControllerBinding {
         let checkpoint = self.build_checkpoint(revision, saved)?;
         Ok(self.prepared_control(control, revision, Some(checkpoint)))
     }
-    #[cfg(feature = "sqlite")]
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
     fn prepared_control(
         &self,
         command: crate::runtime_contract::RunControlCommand,
@@ -313,7 +316,7 @@ impl ControllerBinding {
         saved.failures.insert(run_id.into(), proof);
         self.write(revision, saved).await
     }
-    #[cfg(feature = "sqlite")]
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
     pub async fn settled_failure(&self, run_id: &str, composition: &str) -> Result<bool, Error> {
         let (_, saved) = self.load().await?;
         let epoch = saved
@@ -359,7 +362,7 @@ impl ControllerBinding {
     pub async fn cancel(&self, run_id: &str) -> Result<Option<CancelResume>, Error> {
         Ok(self.load().await?.1.cancels.get(run_id).cloned())
     }
-    #[cfg(feature = "sqlite")]
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
     pub async fn cancel_inputs(&self) -> Result<Vec<CancelResume>, Error> {
         Ok(self.load().await?.1.cancels.into_values().collect())
     }
@@ -371,7 +374,7 @@ pub(crate) async fn epoch(context: &RunContext) -> Result<u64, Error> {
     }
 }
 
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
 fn advance(
     saved: &mut Saved,
     root: &str,

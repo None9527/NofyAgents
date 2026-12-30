@@ -4,7 +4,7 @@ use crate::{
     interjection::PendingInterjection,
     program::{CompiledProgram, ExecutionSnapshot},
 };
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
 use crate::{RunInput, program::ExecutionPlan};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -153,7 +153,7 @@ impl ProgramSubmission {
         crate::state::checkpoint_key(self.snapshot.name(), &self.thread_id)
     }
 
-    #[cfg(feature = "sqlite")]
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
     pub(crate) fn restore(
         &self,
         registry: &crate::registry::ModuleRegistry,
@@ -162,7 +162,7 @@ impl ProgramSubmission {
         Ok(ExecutionPlan::program(&self.snapshot.restore(registry)?))
     }
 
-    #[cfg(feature = "sqlite")]
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
     pub(crate) fn initial_input(&self) -> RunInput {
         match &self.input {
             None => RunInput::default(),

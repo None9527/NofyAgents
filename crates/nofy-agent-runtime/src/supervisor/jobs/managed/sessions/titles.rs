@@ -2,10 +2,12 @@
 use super::*;
 use crate::runtime_contract::session_title::{normalize, utf8_prefix};
 
+#[cfg(feature = "sqlite")]
 const FALLBACK_BYTES: usize = 40;
 const TITLE_BYTES: usize = 80;
 const INPUT_BYTES: usize = 4096;
 
+#[cfg(feature = "sqlite")]
 pub(super) fn register(
     tx: &rusqlite::Transaction<'_>,
     session: &str,
@@ -44,6 +46,7 @@ pub(super) fn register(
     Ok(true)
 }
 
+#[cfg(feature = "sqlite")]
 impl SqliteStore {
     /// Display projection only. Policy and command receipts keep their original metadata.
     pub async fn project_session_titles(
@@ -53,7 +56,7 @@ impl SqliteStore {
         if rows.iter().all(|row| row.display_name.is_some()) {
             return Ok(rows);
         }
-        self.transaction(move |tx| {
+        self.read_transaction(move |tx| {
             let mut title = tx
                 .prepare("SELECT title_text FROM agent_runtime_sessions WHERE id = ?1")
                 .map_err(db_error)?;
@@ -163,7 +166,7 @@ impl SqliteStore {
 
     pub async fn session_title_is_current(&self, session: &str) -> Result<bool, Error> {
         let session = session.to_owned();
-        self.transaction(move |tx| {
+        self.read_transaction(move |tx| {
             tx.query_row(
                 "SELECT EXISTS(
                     SELECT 1 FROM agent_runtime_sessions
@@ -282,7 +285,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
 

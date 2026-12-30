@@ -322,7 +322,10 @@ impl HookJournal {
             )
             .await
     }
-    #[cfg(all(feature = "workflow", feature = "sqlite"))]
+    #[cfg(all(
+        feature = "workflow",
+        any(feature = "sqlite", feature = "network-storage")
+    ))]
     pub(crate) async fn validate_controller_route(
         &self,
         route: &crate::controllers::HookRoute,

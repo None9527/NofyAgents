@@ -306,12 +306,12 @@ impl CompiledProgram {
 /// Single unified execution snapshot for all supervised roots (`Program` model).
 pub type RunSnapshot = ExecutionSnapshot;
 
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
 pub(crate) struct ExecutionPlan {
     pub agent: Agent,
     pub snapshot: RunSnapshot,
 }
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
 impl ExecutionPlan {
     pub fn program(compiled: &CompiledProgram) -> Self {
         Self {

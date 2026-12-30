@@ -12,7 +12,7 @@ impl ModuleFactory for MessagesToolFactory {
             factory: "tool.agent_messages".into(),
             revision: "1".into(),
             kind: ModuleKind::ToolPack,
-            config_schema: json!({"type":"object","additionalProperties":false,"properties":{"media_handoff":{"type":"boolean"}}}),
+            config_schema: json!({"type":"object","additionalProperties":false,"properties":{"media_handoff":{"type":"boolean"},"paged_reads":{"type":"boolean"}}}),
             input_schema: None,
             output_schema: None,
             required_capabilities: Default::default(),
@@ -27,6 +27,10 @@ impl ModuleFactory for MessagesToolFactory {
     ) -> Result<ModuleInstance, Error> {
         let media_handoff = config
             .get("media_handoff")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let paged_reads = config
+            .get("paged_reads")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let mut schema = json!({
@@ -60,10 +64,24 @@ impl ModuleFactory for MessagesToolFactory {
             fields.insert("note".into(), json!({"type":"string","maxLength":65536}));
             description.push_str(" send_media transfers an exact retained original/view to one active run_id (not broadcast), without copying bytes; choose reference_id or latest media (optional part_index). Its note is untrusted peer data. Pending means offered, not received or read.");
         }
+        if paged_reads {
+            schema
+                .get_mut("properties")
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| Error::Composition("message schema properties missing".into()))?
+                .insert(
+                    "limit".into(),
+                    json!({"type":"integer","minimum":1,"maximum":256}),
+                );
+            description.push_str(" Read/wait returns a bounded ordinal page (default 64). Follow next_cursor with after while has_more is true, including empty filtered pages. Reads never acknowledge automatic report delivery.");
+        }
         let mut tools = ToolCatalog::new();
         tools.insert(crate::ToolEntry {
             definition: ToolDefinition::function("agent_messages", Some(&description), schema),
-            dispatch: Arc::new(MessagesDispatch { media_handoff }),
+            dispatch: Arc::new(MessagesDispatch {
+                media_handoff,
+                paged_reads,
+            }),
         })?;
         Ok(ModuleInstance::ToolPack(tools))
     }
@@ -71,6 +89,7 @@ impl ModuleFactory for MessagesToolFactory {
 
 struct MessagesDispatch {
     media_handoff: bool,
+    paged_reads: bool,
 }
 
 fn field<'a>(args: &'a Value, key: &str) -> Result<&'a str, Error> {
@@ -105,10 +124,11 @@ impl ToolDispatch for MessagesDispatch {
     }
     fn recovery_identity(&self) -> Option<String> {
         Some(
-            if self.media_handoff {
-                "agent-messages/v2"
-            } else {
-                "agent-messages/v1"
+            match (self.media_handoff, self.paged_reads) {
+                (true, true) => "agent-messages/v3",
+                (false, true) => "agent-messages/v3-text",
+                (true, false) => "agent-messages/v2",
+                (false, false) => "agent-messages/v1",
             }
             .into(),
         )
@@ -178,25 +198,24 @@ impl ToolDispatch for MessagesDispatch {
                         )
                         .await
                 }
-                "read" => {
-                    board
-                        .read(
-                            &context,
-                            args.get("after").and_then(Value::as_u64).unwrap_or(0),
-                            0,
+                action @ ("read" | "wait") => {
+                    let after = args.get("after").and_then(Value::as_u64).unwrap_or(0);
+                    let timeout = if action == "wait" {
+                        args.get("timeout_ms")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(60000)
+                    } else {
+                        0
+                    };
+                    if self.paged_reads {
+                        let limit = usize::try_from(
+                            args.get("limit").and_then(Value::as_u64).unwrap_or(64),
                         )
-                        .await
-                }
-                "wait" => {
-                    board
-                        .read(
-                            &context,
-                            args.get("after").and_then(Value::as_u64).unwrap_or(0),
-                            args.get("timeout_ms")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(60000),
-                        )
-                        .await
+                        .map_err(|_| Error::Tool("message page limit out of range".into()))?;
+                        board.read_page(&context, after, limit, timeout).await
+                    } else {
+                        board.read(&context, after, timeout).await
+                    }
                 }
                 _ => Err(Error::Tool("unknown message action".into())),
             }
@@ -224,9 +243,30 @@ mod tests {
         let legacy = build(json!({}));
         let explicit_off = build(json!({"media_handoff":false}));
         let current = build(json!({"media_handoff":true}));
+        let paged = build(json!({"media_handoff":true,"paged_reads":true}));
+        let paged_text = build(json!({"paged_reads":true}));
         let a = legacy.get("agent_messages").unwrap();
         let b = explicit_off.get("agent_messages").unwrap();
         let c = current.get("agent_messages").unwrap();
+        let d = paged.get("agent_messages").unwrap();
+        let e = paged_text.get("agent_messages").unwrap();
+        assert!(
+            c.definition.function.parameters["properties"]
+                .get("limit")
+                .is_none()
+        );
+        assert_eq!(
+            d.definition.function.parameters["properties"]["limit"]["maximum"],
+            256
+        );
+        assert_eq!(
+            d.dispatch.recovery_identity().as_deref(),
+            Some("agent-messages/v3")
+        );
+        assert_eq!(
+            e.dispatch.recovery_identity().as_deref(),
+            Some("agent-messages/v3-text")
+        );
         assert_eq!(
             a.definition.function.parameters,
             b.definition.function.parameters

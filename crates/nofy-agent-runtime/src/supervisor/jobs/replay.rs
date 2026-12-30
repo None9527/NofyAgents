@@ -101,6 +101,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl SqliteStore {
     pub(super) async fn closed_job_outcome_native(
         &self,

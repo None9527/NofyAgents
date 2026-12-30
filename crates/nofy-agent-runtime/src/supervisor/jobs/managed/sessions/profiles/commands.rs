@@ -7,6 +7,7 @@ pub use crate::runtime_contract::{
 
 pub(in crate::supervisor::jobs::managed::sessions) use crate::runtime_contract::SessionOperation as Operation;
 
+#[cfg(feature = "sqlite")]
 pub(in crate::supervisor::jobs::managed::sessions) fn operation(
     tx: &rusqlite::Transaction<'_>,
     id: &str,
@@ -40,6 +41,7 @@ pub(in crate::supervisor::jobs::managed::sessions) fn operation(
     .transpose()
 }
 
+#[cfg(feature = "sqlite")]
 pub(in crate::supervisor::jobs::managed::sessions) fn save_operation(
     tx: &rusqlite::Transaction<'_>,
     o: &Operation,
@@ -62,6 +64,7 @@ pub(in crate::supervisor::jobs::managed::sessions) fn save_operation(
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 pub(in crate::supervisor::jobs::managed::sessions) fn previous(
     tx: &rusqlite::Transaction<'_>,
     id: &str,
@@ -78,6 +81,7 @@ pub(in crate::supervisor::jobs::managed::sessions) fn previous(
     Ok(None)
 }
 
+#[cfg(feature = "sqlite")]
 fn source_proof(
     tx: &rusqlite::Transaction<'_>,
     b: &Binding,
@@ -141,6 +145,7 @@ fn source_proof(
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 fn check_change(
     tx: &rusqlite::Transaction<'_>,
     b: &Binding,
@@ -192,7 +197,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
         request: &SessionCommand,
     ) -> Result<Option<SessionReceipt>, Error> {
         let op = request.change.operation();
-        let body = serde_json::to_value(request).map_err(db_error)?;
+        let body = serde_json::to_value(request).map_err(receipt_error)?;
         let hash = content_digest(&(op, &body))?;
         self.store
             .replay_session_operation(&request.command_id, &hash, false)
@@ -275,6 +280,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl SqliteStore {
     pub async fn session_command_receipt(
         &self,
@@ -285,7 +291,7 @@ impl SqliteStore {
         bounded_name(id)?;
         let session = session.to_owned();
         let id = id.to_owned();
-        self.transaction(move |tx| {
+        self.read_transaction(move |tx| {
             Ok(operation(tx, &id)?
                 .filter(|o| o.receipt.session_id == session)
                 .map(|o| o.receipt))
@@ -294,6 +300,7 @@ impl SqliteStore {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl SqliteStore {
     pub(in crate::supervisor::jobs::managed::sessions) async fn apply_session_change_native(
         &self,
@@ -378,6 +385,7 @@ impl SqliteStore {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl SqliteStore {
     pub(in crate::supervisor::jobs::managed::sessions) async fn session_plan_basis_native(
         &self,

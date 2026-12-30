@@ -16,6 +16,7 @@ pub(super) use crate::runtime_contract::SessionProfile as Profile;
 
 pub use crate::runtime_contract::SessionState;
 
+#[cfg(feature = "sqlite")]
 pub(super) fn verify_profile(
     tx: &rusqlite::Transaction<'_>,
     binding: &Binding,
@@ -110,6 +111,7 @@ pub(super) fn verify_profile(
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 pub(super) fn state(
     tx: &rusqlite::Transaction<'_>,
     binding: &Binding,
@@ -148,10 +150,12 @@ pub(super) fn state(
     binding.state(owner, busy, pending)
 }
 
+#[cfg(feature = "sqlite")]
 pub(super) fn open(p: &Profile) -> Result<(), Error> {
     p.ensure_open()
 }
 
+#[cfg(feature = "sqlite")]
 pub(super) fn idle(tx: &rusqlite::Transaction<'_>, binding: &Binding) -> Result<(), Error> {
     let s = state(tx, binding)?;
     if s.busy || s.has_queued_input {
@@ -228,11 +232,12 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl SqliteStore {
     pub async fn session_state(&self, id: &str) -> Result<Option<SessionState>, Error> {
         bounded_name(id)?;
         let id = id.to_owned();
-        self.transaction(move |tx| {
+        self.read_transaction(move |tx| {
             let Some(binding) = read(tx, &id)? else {
                 return Ok(None);
             };
@@ -249,7 +254,7 @@ impl SqliteStore {
     ) -> Result<Vec<SessionState>, Error> {
         page(limit)?;
         let after = after.to_owned();
-        self.transaction(move |tx| {
+        self.read_transaction(move |tx| {
             let mut query = tx
                 .prepare(
                     "SELECT id FROM agent_runtime_sessions

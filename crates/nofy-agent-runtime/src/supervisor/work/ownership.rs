@@ -7,8 +7,6 @@ use crate::{
 
 pub use crate::runtime_contract::WorkAdmission;
 
-pub(in crate::supervisor) type WorkOwnership = crate::runtime_contract::OwnedWorkAdmission<Lease>;
-
 const WORK_OWNER_RETAIN_TARGET: u64 = 64;
 const WORK_OWNER_PRUNE_BATCH: i64 = 16;
 

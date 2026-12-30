@@ -4,6 +4,9 @@ pub mod declarative;
 #[cfg(test)]
 mod duplex_tests;
 mod journal;
+mod native;
+mod storage;
+use storage::TaskStorage;
 mod messages;
 #[cfg(test)]
 mod tests;
@@ -86,7 +89,7 @@ struct Task {
     identity: String,
     outcome: Option<TaskOutcome>,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", content = "result", rename_all = "snake_case")]
 enum TaskOutcome {
     Completed(Value),
@@ -96,8 +99,26 @@ enum TaskOutcome {
     BudgetExceeded,
     Checkpoint(String),
 }
+struct LaunchTask {
+    tool: String,
+    arguments: Value,
+    call_id: String,
+    state: Arc<RunState>,
+    identity: String,
+}
+impl From<&Task> for LaunchTask {
+    fn from(task: &Task) -> Self {
+        Self {
+            tool: task.tool.clone(),
+            arguments: task.arguments.clone(),
+            call_id: task.call_id.clone(),
+            state: Arc::new(task.state.clone()),
+            identity: task.identity.clone(),
+        }
+    }
+}
 struct Shared {
-    journal: AsyncMutex<Journal<Ledger>>,
+    journal: AsyncMutex<TaskStorage>,
     notify: Notify,
 }
 struct PreparedLaunch {
@@ -169,7 +190,7 @@ impl Scope {
         composition: &str,
         fallback_tools: Option<&ToolCatalog>,
     ) -> Result<(Self, Arc<Owner>), Error> {
-        let journal = Journal::open(
+        let journal = TaskStorage::open(
             store.clone(),
             serde_json::to_string(&("agent-tasks/v1", &context.thread_id, &context.run_id))
                 .map_err(|e| Error::Checkpoint(e.to_string()))?,
@@ -221,30 +242,28 @@ impl Scope {
     pub async fn recover(&self) -> Result<(), Error> {
         let owner = self.owner.upgrade().ok_or(Error::Cancelled)?;
         let mut journal = self.shared.journal.lock().await;
-        journal.value.check()?;
+        journal.check()?;
         let mut pending_ids = Vec::new();
         let mut prepared = Vec::new();
-        for (id, task) in &journal.value.tasks {
-            if matches!(
-                task.outcome,
-                None | Some(TaskOutcome::Paused(_) | TaskOutcome::Checkpoint(_))
-            ) {
-                prepared.push(self.prepare_launch(id.clone(), task.clone(), true)?);
-                pending_ids.push(id.clone());
+        for (id, task) in journal.recoverable().await? {
+            if owner
+                .cancels
+                .lock()
+                .map_err(|_| Error::Checkpoint("task cancellation lock poisoned".into()))?
+                .contains_key(&id)
+            {
+                continue;
             }
+            prepared.push(self.prepare_launch(id.clone(), task, true)?);
+            pending_ids.push(id);
         }
         if prepared.is_empty() {
             return Ok(());
         }
-        for id in pending_ids {
-            if let Some(task) = journal.value.tasks.get_mut(&id) {
-                task.outcome = None;
-            }
-        }
-        journal.commit_live(&self.shared.notify).await?;
+        journal.reset(&pending_ids, &self.shared.notify).await?;
         for launch in prepared {
             if let Err(error) = self.start_prepared(&owner, launch) {
-                journal.value.failure = Some(error.to_string());
+                journal.poison(error.to_string());
                 self.shared.notify.notify_waiters();
                 return Err(error);
             }
@@ -277,43 +296,46 @@ impl Scope {
         }
         let owner = self.owner.upgrade().ok_or(Error::Cancelled)?;
         let mut journal = self.shared.journal.lock().await;
-        journal.value.check()?;
-        if let Some(task) = journal.value.tasks.get(task_id) {
-            if task.tool != tool || task.arguments != arguments || task.identity != identity {
-                return Err(Error::Tool("task_id already names different input".into()));
-            }
-            return view(task_id, task);
+        journal.check()?;
+        if let Some(result) = journal
+            .existing(task_id, tool, &arguments, &identity)
+            .await?
+        {
+            return Ok(result);
         }
-        if journal.value.tasks.len() >= 64 {
-            return Err(Error::Tool(
-                "task limit (64 per parent invocation) reached".into(),
-            ));
-        }
-        let task = Task {
+        let task = LaunchTask {
             tool: tool.into(),
             arguments,
             call_id: ctx.call_id.as_str().into(),
             state: ctx
                 .get::<crate::context::ToolInvocationState>()
-                .map(|s| s.state().clone())
+                .map(|s| s.0.clone())
                 .unwrap_or_default(),
             identity,
-            outcome: None,
         };
-        let prepared = self.prepare_launch(task_id.into(), task.clone(), false)?;
-        journal.value.tasks.insert(task_id.into(), task.clone());
-        journal.commit_live(&self.shared.notify).await?;
+        let prepared = self.prepare_launch(
+            task_id.into(),
+            LaunchTask {
+                tool: task.tool.clone(),
+                arguments: task.arguments.clone(),
+                call_id: task.call_id.clone(),
+                state: task.state.clone(),
+                identity: task.identity.clone(),
+            },
+            false,
+        )?;
+        let result = journal.admit(task_id, &task, &self.shared.notify).await?;
         if let Err(error) = self.start_prepared(&owner, prepared) {
-            journal.value.failure = Some(error.to_string());
+            journal.poison(error.to_string());
             self.shared.notify.notify_waiters();
             return Err(error);
         }
-        view(task_id, &task)
+        Ok(result)
     }
     fn prepare_launch(
         &self,
         task_id: String,
-        task: Task,
+        task: LaunchTask,
         resume: bool,
     ) -> Result<PreparedLaunch, Error> {
         let entry = self
@@ -333,7 +355,7 @@ impl Scope {
             .capabilities
             .insert(AttachedCancellation(token.clone()));
         let mut ctx = crate::tools::call_context(&task.call_id, &context)?;
-        ctx.insert(crate::context::ToolInvocationState(Arc::new(task.state)));
+        ctx.insert(crate::context::ToolInvocationState(task.state));
         ctx.insert(nofy_tool::runtime::ResumeInvocation(resume));
         if let Some(store) = &self.store {
             ctx.insert(ParentCheckpointer(store.clone()));
@@ -360,58 +382,69 @@ impl Scope {
             ctx,
             control,
         } = prepared;
-        owner
-            .cancels
-            .lock()
-            .map_err(|_| Error::Checkpoint("task cancellation lock poisoned".into()))?
-            .insert(task_id.clone(), token);
+        {
+            let mut cancels = owner
+                .cancels
+                .lock()
+                .map_err(|_| Error::Checkpoint("task cancellation lock poisoned".into()))?;
+            if cancels.contains_key(&task_id) {
+                return Err(Error::Checkpoint(
+                    "attached task already owns a live launch".into(),
+                ));
+            }
+            cancels.insert(task_id.clone(), token);
+        }
         let shared = self.shared.clone();
-        owner
+        let weak_owner = Arc::downgrade(owner);
+        let mut tasks = owner
             .tasks
             .lock()
-            .map_err(|_| Error::Checkpoint("task owner lock poisoned".into()))?
-            .spawn(async move {
-                let mut stream = entry.dispatch.call(tool_id, arguments, ctx).await;
-                let mut result = None;
-                while let Some(item) = stream.next().await {
-                    if let ToolStreamItem::Terminal(terminal) = item {
-                        if result.is_some() {
-                            result = Some(TaskOutcome::Failed(
-                                "child returned multiple terminal results".into(),
-                            ));
-                            break;
-                        }
-                        result = Some(match terminal {
-                            Ok(output) => TaskOutcome::Completed(output.value),
-                            Err(e) => TaskOutcome::Failed(e.to_string()),
-                        });
+            .map_err(|_| Error::Checkpoint("task owner lock poisoned".into()))?;
+        // Completed JoinSet handles are not historical resource capacity.
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(async move {
+            let mut stream = entry.dispatch.call(tool_id, arguments, ctx).await;
+            let mut result = None;
+            while let Some(item) = stream.next().await {
+                if let ToolStreamItem::Terminal(terminal) = item {
+                    if result.is_some() {
+                        result = Some(TaskOutcome::Failed(
+                            "child returned multiple terminal results".into(),
+                        ));
+                        break;
                     }
+                    result = Some(match terminal {
+                        Ok(output) => TaskOutcome::Completed(output.value),
+                        Err(e) => TaskOutcome::Failed(e.to_string()),
+                    });
                 }
-                let outcome = match control.0.lock() {
-                    Ok(mut guard) => match guard.take() {
-                        Some(ChildOutcome::Paused(reason)) => TaskOutcome::Paused(reason),
-                        Some(ChildOutcome::Cancelled) => TaskOutcome::Cancelled,
-                        Some(ChildOutcome::BudgetExceeded) => TaskOutcome::BudgetExceeded,
-                        Some(ChildOutcome::Failed(error)) => TaskOutcome::Failed(error),
-                        Some(ChildOutcome::Checkpoint(error)) => TaskOutcome::Checkpoint(error),
-                        None => result.unwrap_or_else(|| {
-                            TaskOutcome::Failed("child ended without a terminal result".into())
-                        }),
-                    },
-                    Err(_) => TaskOutcome::Checkpoint("task control lock poisoned".into()),
-                };
-                let mut journal = shared.journal.lock().await;
-                // A later child settlement must not accidentally make an
-                // earlier unknown admission durable via the whole-ledger save.
-                if journal.value.check().is_err() {
-                    shared.notify.notify_waiters();
-                    return;
-                }
-                if let Some(task) = journal.value.tasks.get_mut(&task_id) {
-                    task.outcome = Some(outcome);
-                }
-                let _ = journal.commit_live(&shared.notify).await;
-            });
+            }
+            let outcome = match control.0.lock() {
+                Ok(mut guard) => match guard.take() {
+                    Some(ChildOutcome::Paused(reason)) => TaskOutcome::Paused(reason),
+                    Some(ChildOutcome::Cancelled) => TaskOutcome::Cancelled,
+                    Some(ChildOutcome::BudgetExceeded) => TaskOutcome::BudgetExceeded,
+                    Some(ChildOutcome::Failed(error)) => TaskOutcome::Failed(error),
+                    Some(ChildOutcome::Checkpoint(error)) => TaskOutcome::Checkpoint(error),
+                    None => result.unwrap_or_else(|| {
+                        TaskOutcome::Failed("child ended without a terminal result".into())
+                    }),
+                },
+                Err(_) => TaskOutcome::Checkpoint("task control lock poisoned".into()),
+            };
+            let mut journal = shared.journal.lock().await;
+            if journal.check().is_ok()
+                && let Err(error) = journal.settle(&task_id, outcome, &shared.notify).await
+            {
+                journal.poison(error.to_string());
+            }
+            shared.notify.notify_waiters();
+            if let Some(owner) = weak_owner.upgrade()
+                && let Ok(mut cancels) = owner.cancels.lock()
+            {
+                cancels.remove(&task_id);
+            }
+        });
         Ok(())
     }
     pub async fn read(&self, task_id: Option<&str>, wait_ms: u64) -> Result<Value, Error> {
@@ -434,22 +467,21 @@ impl Scope {
     async fn peek(&self, task_id: Option<&str>) -> Result<Value, Error> {
         let _owner = self.owner.upgrade().ok_or(Error::Cancelled)?;
         let journal = self.shared.journal.lock().await;
-        journal.value.check()?;
-        if let Some(id) = task_id {
-            return journal
-                .value
-                .tasks
-                .get(id)
-                .ok_or_else(|| Error::Tool("task not found in this parent invocation".into()))
-                .and_then(|task| view(id, task));
-        }
-        let tasks = journal
-            .value
-            .tasks
-            .iter()
-            .map(|(id, task)| view(id, task))
-            .collect::<Result<Vec<_>, Error>>()?;
-        Ok(json!({ "tasks": tasks }))
+        journal.view(task_id).await
+    }
+    pub async fn contains(&self, id: &str) -> Result<bool, Error> {
+        let _owner = self.owner.upgrade().ok_or(Error::Cancelled)?;
+        self.shared.journal.lock().await.contains(id).await
+    }
+    /// Bounded admission-order descriptors; use read(Some(id)) for exact result.
+    pub async fn list_page(&self, after: u64, limit: usize) -> Result<Value, Error> {
+        let _owner = self.owner.upgrade().ok_or(Error::Cancelled)?;
+        self.shared
+            .journal
+            .lock()
+            .await
+            .list_page(after, limit)
+            .await
     }
     pub async fn cancel(&self, id: &str) -> Result<Value, Error> {
         self.peek(Some(id)).await?;
@@ -471,21 +503,7 @@ impl Scope {
         let journal = self.shared.journal.lock().await;
         // Terminal outcomes and a failed commit are published under this same
         // lock. Check failure after acquiring it, never against an older view.
-        journal.value.check()?;
-        let mut running = false;
-        for task in journal.value.tasks.values() {
-            match &task.outcome {
-                None => running = true,
-                Some(TaskOutcome::Paused(reason)) => {
-                    return Err(Error::GovernancePaused(reason.clone()));
-                }
-                Some(TaskOutcome::Checkpoint(error)) => {
-                    return Err(Error::Checkpoint(error.clone()));
-                }
-                Some(TaskOutcome::BudgetExceeded) => return Err(Error::BudgetExceeded),
-                _ => {}
-            }
-        }
+        let running = journal.running().await?;
         if self.context.cancel.is_cancelled() {
             return Err(crate::governance::cancellation_error(&self.context));
         }
@@ -496,25 +514,7 @@ impl Scope {
             let notified = self.shared.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let mut running = false;
-            {
-                let journal = self.shared.journal.lock().await;
-                journal.value.check()?;
-                for task in journal.value.tasks.values() {
-                    match &task.outcome {
-                        None => running = true,
-                        Some(TaskOutcome::Paused(reason)) => {
-                            return Err(Error::GovernancePaused(reason.clone()));
-                        }
-                        Some(TaskOutcome::Checkpoint(error)) => {
-                            return Err(Error::Checkpoint(error.clone()));
-                        }
-                        Some(TaskOutcome::BudgetExceeded) => return Err(Error::BudgetExceeded),
-                        _ => {}
-                    }
-                }
-            }
-            self.peek(None).await?;
+            let running = self.has_running().await?;
             if self.context.cancel.is_cancelled() {
                 return Err(crate::governance::cancellation_error(&self.context));
             }
@@ -547,7 +547,7 @@ fn valid_id(id: &str) -> Result<(), Error> {
     Ok(())
 }
 
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
 mod cancelled_model;
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
 pub(crate) use cancelled_model::settle_cancelled_attached_models;

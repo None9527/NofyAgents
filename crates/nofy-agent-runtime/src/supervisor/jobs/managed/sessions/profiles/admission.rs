@@ -2,10 +2,12 @@
 //! before the job can dispatch.
 use super::*;
 
+#[cfg(feature = "sqlite")]
 pub(super) use crate::runtime_contract::SessionAdmissionIntent as Intent;
 
 pub use crate::runtime_contract::SessionPolicyEpoch;
 
+#[cfg(feature = "sqlite")]
 pub(super) fn read_intent(
     tx: &rusqlite::Transaction<'_>,
     run: &str,
@@ -44,6 +46,7 @@ pub(super) fn read_intent(
     Ok(Some(intent))
 }
 
+#[cfg(feature = "sqlite")]
 pub(super) fn save_intent(tx: &rusqlite::Transaction<'_>, intent: &Intent) -> Result<(), Error> {
     let hash = content_digest(intent)?;
     let payload = serde_json::to_string(intent).map_err(db_error)?;
@@ -63,6 +66,7 @@ pub(super) fn save_intent(tx: &rusqlite::Transaction<'_>, intent: &Intent) -> Re
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 pub(in crate::supervisor) fn enqueue(
     tx: &rusqlite::Transaction<'_>,
     saved: &Saved,
@@ -132,6 +136,7 @@ pub(in crate::supervisor) fn enqueue(
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 pub(in crate::supervisor::jobs::managed::sessions) fn enroll_intents(
     tx: &rusqlite::Transaction<'_>,
     binding: &Binding,
@@ -177,6 +182,7 @@ pub(in crate::supervisor::jobs::managed::sessions) fn enroll_intents(
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 pub(in crate::supervisor::jobs::managed::sessions) fn guard(
     tx: &rusqlite::Transaction<'_>,
     binding: &Binding,
@@ -220,6 +226,7 @@ pub(in crate::supervisor::jobs::managed::sessions) fn guard(
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 pub(in crate::supervisor) fn finish(
     tx: &rusqlite::Transaction<'_>,
     key: &str,
@@ -281,6 +288,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl SqliteStore {
     pub async fn session_policy_admission(
         &self,
@@ -289,7 +297,7 @@ impl SqliteStore {
     ) -> Result<Option<serde_json::Value>, Error> {
         let session = session.to_owned();
         let run = run.to_owned();
-        self.transaction(move |tx| {
+        self.read_transaction(move |tx| {
             let intent = read_intent(tx, &run)?;
             Ok(intent.filter(|i| i.session_id == session).map(|i| {
                 serde_json::json!({
@@ -318,6 +326,7 @@ impl SqliteStore {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl SqliteStore {
     pub(in crate::supervisor::jobs::managed::sessions) async fn prepare_session_admission_native(
         &self,

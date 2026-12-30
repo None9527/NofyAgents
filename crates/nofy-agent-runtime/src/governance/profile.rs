@@ -272,11 +272,11 @@ impl GovernanceProfile {
     pub fn is_durable(&self) -> bool {
         self.resource.store.is_durable()
     }
-    #[cfg(feature = "sqlite")]
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
     pub(crate) fn ceilings(&self) -> &BudgetLimits {
         &self.resource.ceilings
     }
-    #[cfg(feature = "sqlite")]
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
     pub(crate) fn ledger_identity(&self) -> &str {
         &self.ledger_identity
     }

@@ -9,6 +9,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod admission;
+#[cfg(feature = "sqlite")]
+mod scale_baseline;
 
 #[cfg(feature = "sqlite")]
 mod cancellation;
@@ -457,22 +459,25 @@ async fn recover_preflights_all_tasks_before_clearing_outcomes_or_launching_any(
     let (scope, owner) = Scope::open(&context, Some(store.clone()), "parent", None)
         .await
         .unwrap();
+    // Opening the original v1 ledger is an explicit atomic migration, not
+    // a partial recovery admission. Take the before image after migration.
+    let baseline = store.load(&key).await.unwrap().unwrap();
+    assert_eq!(baseline.revision, 2);
+    assert_eq!(baseline.state.data["format"], "tasks-v2");
+    let before_a = scope.read(Some("a-valid"), 0).await.unwrap();
+    let before_b = scope.read(Some("b-missing-driver"), 0).await.unwrap();
+    assert_eq!(before_a["status"], "paused");
+    assert_eq!(before_b["status"], "paused");
     assert!(matches!(scope.recover().await, Err(Error::Checkpoint(_))));
-
-    // Task "a-valid" must never have been launched and its persisted checkpoint
-    // outcome must remain intact without bumping the revision.
     tokio::task::yield_now().await;
     assert_eq!(count.load(Ordering::SeqCst), 0);
     let checkpoint = store.load(&key).await.unwrap().unwrap();
-    assert_eq!(checkpoint.revision, 1);
-    let saved: Ledger = serde_json::from_value(checkpoint.state.data).unwrap();
-    assert!(matches!(
-        saved.tasks["a-valid"].outcome,
-        Some(TaskOutcome::Paused(_))
-    ));
-    assert!(matches!(
-        saved.tasks["b-missing-driver"].outcome,
-        Some(TaskOutcome::Paused(_))
-    ));
+    assert_eq!(checkpoint.revision, baseline.revision);
+    assert_eq!(checkpoint.state.data, baseline.state.data);
+    assert_eq!(scope.read(Some("a-valid"), 0).await.unwrap(), before_a);
+    assert_eq!(
+        scope.read(Some("b-missing-driver"), 0).await.unwrap(),
+        before_b
+    );
     owner.shutdown().await;
 }

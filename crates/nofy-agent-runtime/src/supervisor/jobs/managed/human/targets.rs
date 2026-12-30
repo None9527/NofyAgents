@@ -108,7 +108,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
                 .as_deref()
                 .ok_or_else(|| Error::Checkpoint("Human checkpoint missing".into()))?;
             let (namespace, thread, run, reference): (String, String, String, ModuleRef) =
-                serde_json::from_str(key).map_err(db_error)?;
+                serde_json::from_str(key).map_err(receipt_error)?;
             if namespace != "workflow-graph-v1"
                 || run != child.parent_run_id
                 || child.workflow_ref.as_ref() != Some(&reference)
@@ -154,7 +154,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
                 },
             });
             if page.targets.len() > 256
-                || serde_json::to_vec(&page).map_err(db_error)?.len() > 8 * 1024 * 1024
+                || serde_json::to_vec(&page).map_err(receipt_error)?.len() > 8 * 1024 * 1024
             {
                 return Err(Error::Checkpoint(
                     "Human recovery response exceeds its explicit response limit".into(),

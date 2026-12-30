@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(feature = "sqlite")]
 fn input_event(
     tx: &rusqlite::Transaction<'_>,
     address: &InputAddress,
@@ -36,6 +37,7 @@ fn input_event(
 
 /// Administrative closure rejects pending input without deleting its original
 /// payload, digest or delivery history. Reuse native Input rejection events.
+#[cfg(feature = "sqlite")]
 pub(super) fn reject_for_root(
     tx: &rusqlite::Transaction<'_>,
     root: &str,
@@ -106,6 +108,7 @@ impl<A: RuntimeAuthority> InitialInputReceipt for InitialReceipt<A> {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl SqliteStore {
     pub(super) async fn acknowledge_initial_job_input_native(
         &self,

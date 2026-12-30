@@ -53,7 +53,7 @@ pub mod system;
 pub mod tasks;
 pub use identity::IdentityScheme;
 pub mod state;
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
 pub mod supervisor;
 pub mod task_evidence;
 pub mod tool_program;

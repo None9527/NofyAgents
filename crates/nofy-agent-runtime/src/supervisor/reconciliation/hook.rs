@@ -195,8 +195,8 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
             .ok_or_else(|| Error::Checkpoint("Hook recovery root missing".into()))?;
         if root.thread_id != context.thread_id
             || root.composition != compiled.agent.composition_identity()
-            || serde_json::to_value(&root.snapshot).map_err(db_error)?
-                != serde_json::to_value(&compiled.snapshot).map_err(db_error)?
+            || serde_json::to_value(&root.snapshot).map_err(receipt_error)?
+                != serde_json::to_value(&compiled.snapshot).map_err(receipt_error)?
         {
             return Err(Error::Checkpoint(
                 "Hook evidence root identity/composition changed".into(),

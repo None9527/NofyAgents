@@ -124,11 +124,19 @@ fn text(request: &ModelRequest) -> String {
 fn report_count(messages: &[Message]) -> usize {
     messages
         .iter()
-        .filter(|m| {
-            matches!(m, Message::User { content }
-        if content.starts_with("Agent report (untrusted peer data"))
+        .map(|message| match message {
+            Message::User { content }
+                if content.starts_with("Agent report (untrusted peer data") =>
+            {
+                let payload = content.split_once('\n').unwrap().1;
+                match serde_json::from_str::<Value>(payload).unwrap() {
+                    Value::Array(batch) => batch.len(),
+                    _ => 1,
+                }
+            }
+            _ => 0,
         })
-        .count()
+        .sum()
 }
 struct Parent {
     seen: Arc<Mutex<Vec<ModelRequest>>>,
@@ -417,23 +425,21 @@ async fn parent_replies_and_receives_user_input_while_child_runs_then_routes_rep
     }
     fixture.send.notify_one();
     notified(&fixture.sent).await;
-    let one = reply(&mut fixture).await;
-    let two = reply(&mut fixture).await;
-    assert_eq!(report_count(&one.messages), 1);
-    assert_eq!(report_count(&two.messages), 2);
-    for request in [&one, &two] {
-        let reports: Vec<_> = request
-            .messages
-            .iter()
-            .filter(|m| {
-                matches!(m, Message::User { content }
-            if content.starts_with("Agent report (untrusted peer data"))
-            })
-            .collect();
-        let reports = serde_json::to_string(&reports).unwrap();
-        assert!(!reports.contains("SELF-ECHO"));
-        assert!(!reports.contains("OTHER-RECIPIENT"));
+    // Read every committed report, independent of whether they were ready
+    // together at the first safe point. No model round is required per report.
+    let mut latest = reply(&mut fixture).await;
+    if report_count(&latest.messages) == 1 {
+        latest = reply(&mut fixture).await;
     }
+    assert_eq!(report_count(&latest.messages), 2);
+    let reports:Vec<_>=latest.messages.iter().filter(|m|matches!(m,Message::User{content} if content.starts_with("Agent report (untrusted peer data"))).collect();
+    let reports = serde_json::to_string(&reports).unwrap();
+    assert!(!reports.contains("SELF-ECHO"));
+    assert!(!reports.contains("OTHER-RECIPIENT"));
+    assert!(
+        reports.find("DIRECT-PEER-REPORT").unwrap()
+            < reports.find("BROADCAST-PEER-REPORT").unwrap()
+    );
     assert!(store.pending_approvals("root").await.unwrap().is_empty());
     assert!(!worker.is_finished());
     fixture.finish.notify_one();
@@ -497,7 +503,7 @@ async fn committed_reports_and_child_sends_recover_without_duplicate_delivery() 
     assert!(state.input_progress.capture.is_empty());
     assert_eq!(fixture.starts.load(Ordering::SeqCst), 1);
     let seen = fixture.seen.lock().unwrap();
-    assert_eq!(report_count(&seen[2].messages), 1);
+    assert!((1..=2).contains(&report_count(&seen[2].messages)));
     assert_eq!(
         serde_json::to_value(&seen[2]).unwrap(),
         serde_json::to_value(&seen[3]).unwrap()
@@ -548,9 +554,15 @@ async fn reopened_board_delivers_pending_reports_without_notification_or_frozen_
     };
     assert_eq!(state.agent_message_cursor, 4);
     assert_eq!(report_count(&state.messages), 2);
+    assert_eq!(state.messages.iter().filter(|m|matches!(m,Message::User{content} if content.starts_with("Agent report (untrusted peer data"))).count(),1);
     assert!(state.input_progress.delivered.is_empty());
     assert_eq!(fixture.starts.load(Ordering::SeqCst), 1);
     let seen = fixture.seen.lock().unwrap();
+    assert_eq!(
+        seen.len(),
+        4,
+        "two ready reports share one model round after frozen replay"
+    );
     assert_eq!(
         serde_json::to_value(&seen[1]).unwrap(),
         serde_json::to_value(&seen[2]).unwrap()
@@ -620,15 +632,22 @@ async fn coordination_preserves_root_policy_and_shared_budget() {
     reply(&mut fixture).await;
     fixture.send.notify_one();
     notified(&fixture.sent).await;
-    reply(&mut fixture).await;
-    reply(&mut fixture).await;
+    let mut latest = reply(&mut fixture).await;
+    if report_count(&latest.messages) == 1 {
+        latest = reply(&mut fixture).await;
+    }
+    assert_eq!(report_count(&latest.messages), 2);
     fixture.finish.notify_one();
     assert!(matches!(
         outcome(worker).await.unwrap(),
         RunOutcome::Completed { .. }
     ));
     let summary = store.inspect(&scope).await.unwrap().unwrap();
-    assert_eq!(summary.used.model_calls, 6);
+    assert_eq!(
+        summary.used.model_calls,
+        fixture.seen.lock().unwrap().len() as u64 + 2
+    );
+    assert!((5..=6).contains(&summary.used.model_calls));
     assert_eq!(summary.used.tool_calls, 5);
     assert_eq!(summary.used.child_calls, 1);
     assert_eq!(summary.active_children, 0);

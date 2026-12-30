@@ -153,6 +153,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
     }
 }
 
+#[cfg(feature = "sqlite")]
 pub(in crate::supervisor) fn cancel_queued(
     tx: &rusqlite::Transaction<'_>,
     run: &str,
@@ -183,13 +184,14 @@ pub(in crate::supervisor) fn cancel_queued(
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 impl SqliteStore {
     pub(super) async fn next_queued_job_native(
         &self,
         thread_key: &str,
     ) -> Result<Option<String>, Error> {
         let thread = thread_key.to_owned();
-        self.transaction(move |tx| {
+        self.read_transaction(move |tx| {
             tx.query_row(
                 "SELECT run_id FROM agent_runtime_jobs
                      WHERE thread_key = ?1 AND status NOT IN ('closed', 'cancelled', 'abandoned')
