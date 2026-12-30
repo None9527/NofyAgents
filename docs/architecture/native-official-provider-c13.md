@@ -293,3 +293,27 @@ Therefore real visual recall specifically is **not verified** for
 this new release. Deterministic native original-media wire and
 compaction/restart/recall/length-discard acceptance passed; visual
 quality requires real model follow-up when capacity is available.
+
+### Real visual follow-up (completed, supersedes the earlier blocked status)
+
+The exact NInfer local source confirmed the previous failure was the PLE
+Host execution budget, distinct from the optional pinned Host context
+cache. The third scoped run used the existing Qwen4-35B-A3B NVFP4 artifact
+and unchanged 262,144-token window, vision settings and precision;
+temporary loopback-only config, one concurrent lane, PLE Disk placement
+(10.9 GiB same table), Host context backing disabled (0B). No system/user
+configuration was changed. Both old/new lanes used exactly this
+configuration, so this is a correctness check, not a normal-resident
+performance comparison.
+
+All four actual local visual tests passed. Two-color original-media
+fixture: first answer Red, later Blue after compact, old 4 vs native 4
+physical model requests; one original image recall in each. Frozen
+Seattle public-data chart: first answer 2012-11, later exact source-derived
+2126 after compact, old 11 vs native 9 physical model requests; one
+original image recall in each. Thus 28 actual local model requests
+completed, old and native both preserved correct visual evidence,
+without conflating a summary with original media. The model service
+stopped at test exit and the original config remains untouched. This
+closes the previous real visual acceptance blocker; CI and real
+network-store checks remain pending, with no remote publication.
