@@ -134,3 +134,56 @@ weld guards passed. Production delta for three SQLite lifecycle files:
 29 additions, 40 deletions; no new structures or feature flags. Temporary
 instrumentation logs are local only, and exact tracked production files
 were restored before the complete ordinary regression. No remote push.
+
+## C12.3 pending steer and settled failed sample: confirmed failure
+
+A local actual Host HTTP probe (not a paid model test) used a deterministic
+Chat Completions provider and local HTTP tool. First sample committed an
+observation with value 73; the second was admitted and blocked; a new user
+steer ("do not execute any more effect; report the verified observation
+only") was accepted with a pending receipt. The second sample then returned
+a settled HTTP 503 and the old exact retry ticket was issued. Retrying that
+ticket after the accepted steer dispatched the obsolete tool once, then
+the following model request saw the new goal and produced the correct
+answer. **Four model calls, two tool effects instead of one.** A correct
+final answer did not imply correct actual action. Baseline failure is retained
+at `.nofy-local/c12-core-convergence-20261230/steer-after-failure-probe.log`;
+fixture source retained locally. No production mutation by the probe.
+
+The cause is the combination of frozen pending request (correct for exact
+replay), `drain_inputs` deferring mailbox delivery until that pending request
+is resolved, and pending tool dispatch preceding the next input drain. The
+previous C11 successful-sample steering test does not cover this boundary.
+
+### Fix direction (not yet implemented)
+- Keep explicit exact retry, unknown-effect reconciliation, hosted-tool
+  conservatism, and original attempt/generation/billing receipts intact.
+  Do not modify frozen request text, retry ID, fingerprint or evidence.
+- First exercise the safer automatic boundary: a *primary local-only*
+  model failure has reached final settled failure and its exact retry
+  eligibility exists, no response selected or local tool in flight, and
+  a steer was durably accepted. Retire the unselected pending logical
+  request, consume the already-authorized steer through the existing
+  lease-fenced mailbox and committed checkpoint, then build a *new*
+  logical sample from committed evidence. Use the original recovery
+  journal to close retry eligibility (as the existing confirmed-length
+  discard does), not a parallel recovery state machine. Preserve unknown
+  or hosted-effect requests for reconciliation. If no steer, leave the
+  existing exact retry path unchanged. Do not guess a goal change by regex
+  or apply incomplete deltas as authoritative instructions.
+- A correction arriving after the failure has already surfaced is a
+  separate boundary. Review exact retry-command acceptance, durable
+  idempotency and lost-ACK recovery; a new logical sample must not inherit
+  a stale ticket or silently resample more recent failed operations.
+  If necessary represent supersession in the *existing* retry journal
+  and record the exact accepted input identity. Do not simply relax
+  matches_pending or change a previously accepted command's disposition.
+- Deterministic acceptance: same goal/no steer existing explicit retry;
+  steer admitted while old sample is active then settled failure; steer
+  after failed state; crash after journal/claim/checkpoint boundaries;
+  forged/stale retry and unknown effects; context-scope and hosted-tool
+  control. Check first new outbound request carries revised goal and
+  original proven observation, no obsolete effect, no duplicate input or
+  physical request, preserving genuine failure receipt. Distinguish
+  automatic semantic continuation from explicit exact retry. Paid
+  multi-domain comparison only after these boundaries are proven.
