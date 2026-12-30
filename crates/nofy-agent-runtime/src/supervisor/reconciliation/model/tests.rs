@@ -533,6 +533,62 @@ async fn cancelled_child_model_requires_original_fenced_evidence_and_settles_bot
         receipt: receipt.clone(),
         group_epoch: 0,
     };
+    // Matching checkpoint digests alone do not establish the child run ID.
+    let mut wrong_run = cancellation.clone();
+    wrong_run.checkpoint.state.execution_run_id = Some("foreign-child".into());
+    assert!(wrong_run.verify_checkpoint(&wrong_run.checkpoint).is_err());
+    assert!(
+        cancellation
+            .verify_checkpoint(&cancellation.checkpoint)
+            .is_ok()
+    );
+    let identity = crate::runtime_contract::RecoveryRootIdentity {
+        root_run_id: cancellation.root.run_id.clone(),
+        thread_id: cancellation.root.thread_id.clone(),
+        thread_key: lease.key().to_owned(),
+        composition: cancellation.root.composition.clone(),
+        snapshot: cancellation.root.snapshot.clone(),
+    };
+    let mut tool = crate::runtime_contract::ChildReconciliation {
+        child_run_id: cancellation.child.run_id.clone(),
+        model_sequence: 5,
+        call: crate::ToolCall {
+            id: "call".into(),
+            name: "tool".into(),
+            arguments: json!({}),
+        },
+        result: json!({"observed":true}),
+        is_error: false,
+    };
+    assert!(
+        crate::runtime_contract::ToolEvidence::Attached(tool.clone())
+            .normalize(&identity)
+            .is_ok()
+    );
+    let mut target = cancellation.checkpoint.clone();
+    target.state.model_sequence = tool.model_sequence;
+    target.state.in_flight = Some(tool.call.clone());
+    target.state.pending_tools.push_back(tool.call.clone());
+    let verify = |cp: &crate::Checkpoint| {
+        crate::runtime_contract::SavedToolEvidence::verify_target(
+            cp,
+            &tool,
+            &cancellation.child.composition,
+            false,
+        )
+    };
+    assert!(verify(&target).unwrap());
+    target.state.execution_run_id = Some("another-child".into());
+    assert!(verify(&target).is_err());
+    target.state.execution_run_id = None; // legacy child record, not a foreign run
+    assert!(verify(&target).unwrap());
+    tool.call.id.clear();
+    assert!(
+        crate::runtime_contract::ToolEvidence::Attached(tool)
+            .normalize(&identity)
+            .is_err()
+    );
+
     let before = guarded.inspect(&scope).await.unwrap().unwrap();
     assert!(
         store

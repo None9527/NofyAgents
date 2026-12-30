@@ -216,18 +216,12 @@ impl RecoveryLifecycle for SqliteStore {
         proof: &Lease,
         cancellation: crate::runtime_contract::CancelledChildModel,
     ) -> Result<(), Error> {
-        let crate::runtime_contract::CancelledChildModel {
-            root,
-            child,
-            ledger_root,
-            checkpoint,
-            receipt,
-            group_epoch,
-        } = cancellation;
-        receipt.validate()?;
+        cancellation.receipt.validate()?;
         let proof = proof.clone();
         let clock = self.clock.clone();
         self.transaction_owned(proof.clone(), move |tx| {
+            let root = &cancellation.root;
+            let child = &cancellation.child;
             let now = clock.now_ms();
             super::storage::check_supervised_root(tx, &proof, &root.run_id, now)?;
             let registered: ExecutionRecord = serde_json::from_str(
@@ -239,17 +233,10 @@ impl RecoveryLifecycle for SqliteStore {
                 .map_err(db_error)?,
             )
             .map_err(db_error)?;
-            if crate::system::content_digest(&registered)? != crate::system::content_digest(&root)?
-                || jobs::budget_root(tx, &root.run_id, &proof.key)? != ledger_root
-                || child.root_run_id != root.run_id
-                || child.kind.as_deref() != Some("agent")
-                || receipt.ticket.request.run_id != child.run_id
-                || receipt.ticket.request.thread_id != child.thread_id
-            {
-                return Err(Error::Checkpoint(
-                    "cancelled model root or evidence changed".into(),
-                ));
-            }
+            cancellation.verify_registered(
+                &registered,
+                &jobs::budget_root(tx, &root.run_id, &proof.key)?,
+            )?;
             let mut actual: ChildRunRecord = serde_json::from_str(
                 &tx.query_row(
                     concat!(
@@ -262,20 +249,7 @@ impl RecoveryLifecycle for SqliteStore {
                 .map_err(db_error)?,
             )
             .map_err(db_error)?;
-            if !matches!(actual.status.as_str(), "running" | "paused" | "cancelled") {
-                return Err(Error::Checkpoint(
-                    "cancelled model child is already terminal".into(),
-                ));
-            }
-            let mut expected = child.clone();
-            expected.status = actual.status.clone();
-            expected.error = actual.error.clone();
-            if crate::system::content_digest(&actual)? != crate::system::content_digest(&expected)?
-            {
-                return Err(Error::Checkpoint(
-                    "cancelled model child identity changed".into(),
-                ));
-            }
+            cancellation.verify_child(&actual)?;
             let read_checkpoint = |key: &str| -> Result<Option<crate::Checkpoint>, Error> {
                 let stored: Option<(u64, String)> = tx
                     .query_row(
@@ -297,83 +271,18 @@ impl RecoveryLifecycle for SqliteStore {
                     })
                     .transpose()
             };
-            let child_key = child.checkpoint_key.clone().unwrap_or_else(|| {
-                crate::state::checkpoint_key(&child.agent_name, &child.thread_id)
-            });
-            let current = read_checkpoint(&child_key)?
+            let current = read_checkpoint(&cancellation.checkpoint_key())?
                 .ok_or_else(|| Error::Checkpoint("cancelled model checkpoint missing".into()))?;
-            if crate::system::content_digest(&current)?
-                != crate::system::content_digest(&checkpoint)?
-                || current.composition != child.composition
-                || current
-                    .state
-                    .pending_model
-                    .as_ref()
-                    .is_none_or(|p| p.operation_id != receipt.ticket.request.operation_id)
-            {
-                return Err(Error::Checkpoint(
-                    "cancelled model checkpoint changed".into(),
-                ));
-            }
-            let recovery_key = crate::identity::key_hash(
-                "model-recovery-v1",
-                &[&child.composition, &child.thread_id, &child.run_id],
-            );
-            let evidence_key = crate::identity::key_hash("model-evidence-v1", &[&recovery_key]);
-            let evidence = read_checkpoint(&evidence_key)?
+            cancellation.verify_checkpoint(&current)?;
+            let evidence = read_checkpoint(&cancellation.evidence_key())?
                 .ok_or_else(|| Error::Checkpoint("accepted model evidence missing".into()))?;
-            let ticket_key = serde_json::to_string(&receipt.ticket).map_err(db_error)?;
-            if evidence.composition != child.composition
-                || evidence
-                    .state
-                    .data
-                    .get("receipts")
-                    .and_then(|v| v.get(&ticket_key))
-                    != Some(&serde_json::to_value(&receipt).map_err(db_error)?)
-                || evidence
-                    .state
-                    .data
-                    .get("pending")
-                    .and_then(|v| v.get(&ticket_key))
-                    .is_none()
-            {
-                return Err(Error::Checkpoint("accepted model evidence changed".into()));
-            }
-            let controller_key = crate::identity::key_hash(
-                "child-controls-v1",
-                &[&root.composition, &root.thread_id, &root.run_id],
-            );
-            let epoch = if let Some(controller) = read_checkpoint(&controller_key)? {
-                if controller.composition != root.composition {
-                    return Err(Error::Checkpoint(
-                        "cancelled model controller composition changed".into(),
-                    ));
-                }
-                let data = controller.state.data;
-                data.get("group_epochs")
-                    .filter(|v| !v.is_null())
-                    .or_else(|| data.get("epochs"))
-                    .and_then(|v| v.get(&child.run_id))
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            if epoch != group_epoch {
-                return Err(Error::Checkpoint(
-                    "cancelled model group epoch changed".into(),
-                ));
-            }
-            let group =
-                crate::identity::key_hash("child-control", &[&child.run_id, &epoch.to_string()]);
-            let group_receipt =
-                crate::composition::ChildGroupReceipt::from_result(&Ok(RunOutcome::Cancelled {
-                    state: current.state,
-                }))?;
+            cancellation.verify_evidence(&evidence)?;
+            let controller = read_checkpoint(&cancellation.controller_key())?;
+            let (group, group_receipt) = cancellation.group(controller.as_ref(), current.state)?;
             crate::governance::sqlite::settle_cancelled_task(
                 tx,
-                &ledger_root,
-                &receipt,
+                &cancellation.ledger_root,
+                &cancellation.receipt,
                 &group,
                 group_receipt,
                 now,
@@ -453,45 +362,7 @@ impl RecoveryLifecycle for SqliteStore {
                 "reconciliation root lease mismatch".into(),
             ));
         }
-        let (receipt, is_root) = match evidence {
-            ToolEvidence::Root(receipt) => {
-                if !matches!(
-                    &identity.snapshot.program,
-                    crate::program::ProgramSnapshot::Agent { .. }
-                        | crate::program::ProgramSnapshot::Tool { .. }
-                ) {
-                    return Err(Error::Checkpoint(
-                        "reconcile the primitive inside this root controller".into(),
-                    ));
-                }
-                if serde_json::to_vec(&receipt).map_err(db_error)?.len() > 1024 * 1024 {
-                    return Err(Error::Composition(
-                        "root reconciliation exceeds 1 MiB".into(),
-                    ));
-                }
-                crate::tool_program::validate_call(&receipt.call)?;
-                (
-                    ChildReconciliation {
-                        child_run_id: identity.root_run_id.clone(),
-                        model_sequence: receipt.model_sequence,
-                        call: receipt.call,
-                        result: receipt.result,
-                        is_error: receipt.is_error,
-                    },
-                    true,
-                )
-            }
-            ToolEvidence::Attached(receipt) => {
-                if receipt.child_run_id == identity.root_run_id
-                    || serde_json::to_vec(&receipt).map_err(db_error)?.len() > 1024 * 1024
-                {
-                    return Err(Error::Composition(
-                        "invalid child reconciliation target or size".into(),
-                    ));
-                }
-                (receipt, false)
-            }
-        };
+        let (receipt, is_root) = evidence.normalize(&identity)?;
         let lease = proof.clone();
         let clock = self.clock.clone();
         self.transaction(move |tx| {
@@ -536,16 +407,8 @@ impl RecoveryLifecycle for SqliteStore {
                 (child.thread_id, child.composition, cp_key)
             };
             let checkpoint = evidence_checkpoint(tx, &checkpoint_key)?;
-            if checkpoint.composition != composition
-                || (is_root && checkpoint.state.execution_run_id.as_deref() != Some(&root.run_id))
-            {
-                return Err(Error::Checkpoint(
-                    "reconciliation checkpoint identity changed".into(),
-                ));
-            }
-            let pending = checkpoint.state.model_sequence == receipt.model_sequence
-                && checkpoint.state.in_flight.as_ref() == Some(&receipt.call)
-                && checkpoint.state.pending_tools.front() == Some(&receipt.call);
+            let pending =
+                SavedToolEvidence::verify_target(&checkpoint, &receipt, &composition, is_root)?;
             let key = key(
                 &root.run_id,
                 &receipt.child_run_id,

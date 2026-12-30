@@ -1,10 +1,7 @@
 //! Work control is a compound command: scope and exact projection CAS,
 //! cancellation/action receipt and idempotent response commit together.
 use super::*;
-use crate::runtime_contract::{
-    ManagedAction, RunCommand, RunControlCommand, WorkAction, WorkCallerProof, WorkCommand,
-    WorkControlReceipt,
-};
+use crate::runtime_contract::{WorkAction, WorkCallerProof, WorkCommand, WorkControlReceipt};
 use serde_json::Value;
 
 const WORK_CAPACITY: i64 = 1024;
@@ -278,38 +275,17 @@ impl NetworkRuntimeCore {
         }
         self.ensure_work_receipt_capacity(&mut tx, &scope_key)
             .await?;
-        let mut receipt = WorkControlReceipt {
-            work_id: node.work_id.clone(),
-            run_id: node.run_id.clone(),
-            command_id: command.command_id.clone(),
-            phase: "accepted",
-            cancellation_cursor: None,
-            action_id: None,
-        };
-        let native_id = format!(
-            "work-control:{}",
-            content_digest(&(&scope_key, &command.command_id))?
-        );
         let request_payload = encode(&command)?;
-        match command.action {
-            WorkAction::Cancel if node.actions.contains(&"cancel") => {
+        let (mut receipt, dispatch) =
+            WorkControlReceipt::plan(&node, root, &scope_key, &command.command_id, command.action)?;
+        match dispatch {
+            crate::runtime_contract::WorkDispatch::Cancel { native_id, resume } => {
                 if let Some(address) = self.work_address(&mut tx, root, &node.run_id).await? {
                     let seq = self.cancel_in_tx(&mut tx, &address, &native_id).await?;
                     receipt.cancellation_cursor = Some(seq.to_string());
-                    if node.run_id == root
-                        && node.native_status == "paused"
-                        && node.kind == "workflow"
-                    {
-                        self.enqueue_action_in_tx(
-                            &mut tx,
-                            ManagedAction {
-                                command_id: native_id.clone(),
-                                run_id: root.into(),
-                                command: RunCommand::Resume,
-                            },
-                        )
-                        .await?;
-                        receipt.action_id = Some(native_id);
+                    if let Some(action) = resume {
+                        receipt.action_id = Some(action.command_id.clone());
+                        self.enqueue_action_in_tx(&mut tx, action).await?;
                     }
                 } else if node.run_id == root {
                     self.cancel_queued_job_in_tx(&mut tx, root).await?;
@@ -318,67 +294,9 @@ impl NetworkRuntimeCore {
                     return Err(invalid("work cancellation address missing"));
                 }
             }
-            WorkAction::Resume if node.actions.contains(&"resume") => {
-                self.enqueue_action_in_tx(
-                    &mut tx,
-                    ManagedAction {
-                        command_id: native_id.clone(),
-                        run_id: root.into(),
-                        command: RunCommand::Resume,
-                    },
-                )
-                .await?;
-                receipt.action_id = Some(native_id);
-            }
-            WorkAction::RetryModel {
-                ticket: RunControlCommand::RetryModel(ticket),
-            } if node.run_id == root
-                && matches!(
-                    node.native_status.as_str(),
-                    "paused" | "failed" | "truncated"
-                ) =>
-            {
-                let id = ticket.command_id.clone();
-                self.enqueue_action_in_tx(
-                    &mut tx,
-                    ManagedAction {
-                        command_id: id.clone(),
-                        run_id: root.into(),
-                        command: RunCommand::Control {
-                            control: RunControlCommand::RetryModel(ticket),
-                        },
-                    },
-                )
-                .await?;
-                receipt.action_id = Some(id);
-            }
-            #[cfg(feature = "workflow")]
-            WorkAction::Human {
-                workflow_path,
-                expected_request,
-                value,
-            } if node.actions.contains(&"human") => {
-                self.enqueue_action_in_tx(
-                    &mut tx,
-                    ManagedAction {
-                        command_id: native_id.clone(),
-                        run_id: root.into(),
-                        command: RunCommand::Human {
-                            target_run_id: node.run_id,
-                            workflow_path,
-                            expected_request,
-                            value,
-                        },
-                    },
-                )
-                .await?;
-                receipt.action_id = Some(native_id);
-            }
-            _ => {
-                return Err(Error::Composition(format!(
-                    "control unavailable for work in state {}",
-                    node.status
-                )));
+            crate::runtime_contract::WorkDispatch::Enqueue(action) => {
+                receipt.action_id = Some(action.command_id.clone());
+                self.enqueue_action_in_tx(&mut tx, action).await?;
             }
         }
         let value =

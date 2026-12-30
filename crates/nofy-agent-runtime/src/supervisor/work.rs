@@ -574,20 +574,11 @@ impl WorkLifecycle for SqliteStore {
                     return Err(Error::Checkpoint("work command capacity exceeded".into()));
                 }
             }
-            let mut receipt = WorkControlReceipt {
-                work_id: node.work_id.clone(),
-                run_id: node.run_id.clone(),
-                command_id: command.command_id.clone(),
-                phase: "accepted",
-                cancellation_cursor: None,
-                action_id: None,
-            };
-            let native_id = format!(
-                "work-control:{}",
-                content_digest(&(&scope_key, &command.command_id))?
-            );
-            match command.action {
-                WorkAction::Cancel if node.actions.contains(&"cancel") => {
+            let (mut receipt, dispatch) = WorkControlReceipt::plan(
+                &node, &root, &scope_key, &command.command_id, command.action,
+            )?;
+            match dispatch {
+                crate::runtime_contract::WorkDispatch::Cancel { native_id, resume } => {
                     let address = if node.run_id == root {
                         let record: Option<String> = tx
                             .query_row(
@@ -632,80 +623,15 @@ impl WorkLifecycle for SqliteStore {
                     if let Some(address) = address {
                         let seq = cancel_in_transaction(tx, &address, &native_id)?;
                         receipt.cancellation_cursor = Some(seq.to_string());
-                        if node.run_id == root
-                            && node.native_status == "paused"
-                            && node.kind == "workflow"
-                        {
-                            jobs::enqueue_work_action(
-                                tx,
-                                &jobs::ManagedAction {
-                                    command_id: native_id.clone(),
-                                    run_id: root.clone(),
-                                    command: jobs::RunCommand::Resume,
-                                },
-                            )?;
-                            receipt.action_id = Some(native_id);
+                        if let Some(action) = resume {
+                            jobs::enqueue_work_action(tx, &action)?;
+                            receipt.action_id = Some(action.command_id);
                         }
                     }
                 }
-                WorkAction::Resume if node.actions.contains(&"resume") => {
-                    jobs::enqueue_work_action(
-                        tx,
-                        &jobs::ManagedAction {
-                            command_id: native_id.clone(),
-                            run_id: root.clone(),
-                            command: jobs::RunCommand::Resume,
-                        },
-                    )?;
-                    receipt.action_id = Some(native_id);
-                }
-                WorkAction::RetryModel {
-                    ticket: RunControlCommand::RetryModel(ticket),
-                } if node.run_id == root
-                    && matches!(
-                        node.native_status.as_str(),
-                        "paused" | "failed" | "truncated"
-                    ) =>
-                {
-                    let id = ticket.command_id.clone();
-                    jobs::enqueue_work_action(
-                        tx,
-                        &jobs::ManagedAction {
-                            command_id: id.clone(),
-                            run_id: root.clone(),
-                            command: jobs::RunCommand::Control {
-                                control: RunControlCommand::RetryModel(ticket),
-                            },
-                        },
-                    )?;
-                    receipt.action_id = Some(id);
-                }
-                #[cfg(feature = "workflow")]
-                WorkAction::Human {
-                    workflow_path,
-                    expected_request,
-                    value,
-                } if node.actions.contains(&"human") => {
-                    jobs::enqueue_work_action(
-                        tx,
-                        &jobs::ManagedAction {
-                            command_id: native_id.clone(),
-                            run_id: root.clone(),
-                            command: jobs::RunCommand::Human {
-                                target_run_id: node.run_id,
-                                workflow_path,
-                                expected_request,
-                                value,
-                            },
-                        },
-                    )?;
-                    receipt.action_id = Some(native_id);
-                }
-                _ => {
-                    return Err(Error::Composition(format!(
-                        "control unavailable for work in state {}",
-                        node.status
-                    )));
+                crate::runtime_contract::WorkDispatch::Enqueue(action) => {
+                    jobs::enqueue_work_action(tx, &action)?;
+                    receipt.action_id = Some(action.command_id);
                 }
             }
             let value = serde_json::to_value(&receipt).map_err(db_error)?;

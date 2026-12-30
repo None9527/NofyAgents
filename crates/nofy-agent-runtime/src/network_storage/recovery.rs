@@ -5,11 +5,9 @@ use super::*;
 use crate::{
     history::ChildRunRecord,
     mailbox::InputAddress,
-    program::ProgramSnapshot,
     runtime_contract::{
-        ChildReconciliation, ChildRecoveryPage, ChildRecoveryTarget, JobStatus,
-        RecoveryRootIdentity, RootRecoveryTarget, SavedToolEvidence, ToolEvidence,
-        tool_evidence_key, validate_job_run,
+        ChildRecoveryPage, ChildRecoveryTarget, JobStatus, RecoveryRootIdentity,
+        RootRecoveryTarget, SavedToolEvidence, ToolEvidence, tool_evidence_key, validate_job_run,
     },
     system::content_digest,
 };
@@ -70,123 +68,41 @@ impl NetworkRuntimeCore {
         proof: &Lease,
         cancellation: crate::runtime_contract::CancelledChildModel,
     ) -> Result<(), Error> {
-        let crate::runtime_contract::CancelledChildModel {
-            root,
-            child,
-            ledger_root,
-            checkpoint,
-            receipt,
-            group_epoch,
-        } = cancellation;
-        receipt.validate()?;
+        cancellation.receipt.validate()?;
+        let root = &cancellation.root;
+        let child = &cancellation.child;
         let mut tx = self.begin().await?;
         let registered = self.check_root(&mut tx, proof, &root.run_id).await?.record;
-        if content_digest(&registered)? != content_digest(&root)?
-            || self.budget_root_in_tx(&mut tx, proof, &root.run_id).await? != ledger_root
-            || child.root_run_id != root.run_id
-            || child.kind.as_deref() != Some("agent")
-            || receipt.ticket.request.run_id != child.run_id
-            || receipt.ticket.request.thread_id != child.thread_id
-        {
-            return Err(invalid("cancelled model root or evidence changed"));
-        }
+        cancellation.verify_registered(
+            &registered,
+            &self.budget_root_in_tx(&mut tx, proof, &root.run_id).await?,
+        )?;
         let mut actual = self
             .read_child(&mut tx, &root.run_id, &child.run_id)
             .await?
             .ok_or_else(|| invalid("cancelled model child missing"))?;
-        if !matches!(actual.status.as_str(), "running" | "paused" | "cancelled") {
-            return Err(invalid("cancelled model child already terminal"));
-        }
-        let mut expected = child.clone();
-        expected.status = actual.status.clone();
-        expected.error = actual.error.clone();
-        if content_digest(&actual)? != content_digest(&expected)? {
-            return Err(invalid("cancelled model child identity changed"));
-        }
-        let key = child
-            .checkpoint_key
-            .clone()
-            .unwrap_or_else(|| crate::state::checkpoint_key(&child.agent_name, &child.thread_id));
+        cancellation.verify_child(&actual)?;
         let cp = self
-            .load_checkpoint(&mut tx, &key, true)
+            .load_checkpoint(&mut tx, &cancellation.checkpoint_key(), true)
             .await?
             .ok_or_else(|| invalid("cancelled model checkpoint missing"))?;
-        if cp.version != 1
-            || content_digest(&cp)? != content_digest(&checkpoint)?
-            || cp.composition != child.composition
-            || cp
-                .state
-                .pending_model
-                .as_ref()
-                .is_none_or(|p| p.operation_id != receipt.ticket.request.operation_id)
-            || cp.state.execution_run_id.as_deref() != Some(&child.run_id)
-        {
-            return Err(invalid("cancelled model checkpoint changed"));
-        }
-        let recovery_key = crate::identity::key_hash(
-            "model-recovery-v1",
-            &[&child.composition, &child.thread_id, &child.run_id],
-        );
-        let evidence_key = crate::identity::key_hash("model-evidence-v1", &[&recovery_key]);
+        cancellation.verify_checkpoint(&cp)?;
         let evidence = self
-            .load_checkpoint(&mut tx, &evidence_key, true)
+            .load_checkpoint(&mut tx, &cancellation.evidence_key(), true)
             .await?
             .ok_or_else(|| invalid("accepted model evidence missing"))?;
-        let ticket_key = encode(&receipt.ticket)?;
-        if evidence.version != 1
-            || evidence.composition != child.composition
-            || evidence
-                .state
-                .data
-                .get("receipts")
-                .and_then(|v| v.get(&ticket_key))
-                != Some(
-                    &serde_json::to_value(&receipt)
-                        .map_err(|_| invalid("encode model evidence"))?,
-                )
-            || evidence
-                .state
-                .data
-                .get("pending")
-                .and_then(|v| v.get(&ticket_key))
-                .is_none()
-        {
-            return Err(invalid("accepted model evidence changed"));
-        }
-        let controller_key = crate::identity::key_hash(
-            "child-controls-v1",
-            &[&root.composition, &root.thread_id, &root.run_id],
-        );
-        let epoch =
-            if let Some(controller) = self.load_checkpoint(&mut tx, &controller_key, true).await? {
-                if controller.version != 1 || controller.composition != root.composition {
-                    return Err(invalid("cancelled model controller composition changed"));
-                }
-                let data = controller.state.data;
-                data.get("group_epochs")
-                    .filter(|v| !v.is_null())
-                    .or_else(|| data.get("epochs"))
-                    .and_then(|v| v.get(&child.run_id))
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-        if epoch != group_epoch {
-            return Err(invalid("cancelled model group epoch changed"));
-        }
-        let group =
-            crate::identity::key_hash("child-control", &[&child.run_id, &epoch.to_string()]);
-        let group_receipt = crate::composition::ChildGroupReceipt::from_result(&Ok(
-            crate::RunOutcome::Cancelled { state: cp.state },
-        ))?;
+        cancellation.verify_evidence(&evidence)?;
+        let controller = self
+            .load_checkpoint(&mut tx, &cancellation.controller_key(), true)
+            .await?;
+        let (group, group_receipt) = cancellation.group(controller.as_ref(), cp.state)?;
         let now = u64::try_from(self.now(&mut tx).await?)
             .map_err(|_| invalid("negative database time"))?;
         crate::governance::network::settle_cancelled_task_in_tx(
             self,
             &mut tx,
-            &ledger_root,
-            &receipt,
+            &cancellation.ledger_root,
+            &cancellation.receipt,
             &group,
             &group_receipt,
             now,
@@ -257,41 +173,7 @@ impl NetworkRuntimeCore {
         if identity.thread_key != proof.key() {
             return Err(invalid("reconciliation root lease mismatch"));
         }
-        let (receipt, is_root) = match evidence {
-            ToolEvidence::Root(r) => {
-                if !matches!(
-                    &identity.snapshot.program,
-                    ProgramSnapshot::Agent { .. } | ProgramSnapshot::Tool { .. }
-                ) {
-                    return Err(invalid("reconcile primitive inside root controller"));
-                }
-                if encode(&r)?.len() > 1024 * 1024 {
-                    return Err(Error::Composition(
-                        "root reconciliation exceeds 1 MiB".into(),
-                    ));
-                }
-                crate::tool_program::validate_call(&r.call)?;
-                (
-                    ChildReconciliation {
-                        child_run_id: identity.root_run_id.clone(),
-                        model_sequence: r.model_sequence,
-                        call: r.call,
-                        result: r.result,
-                        is_error: r.is_error,
-                    },
-                    true,
-                )
-            }
-            ToolEvidence::Attached(r) => {
-                if r.child_run_id == identity.root_run_id || encode(&r)?.len() > 1024 * 1024 {
-                    return Err(Error::Composition(
-                        "invalid child reconciliation target or size".into(),
-                    ));
-                }
-                crate::tool_program::validate_call(&r.call)?;
-                (r, false)
-            }
-        };
+        let (receipt, is_root) = evidence.normalize(&identity)?;
         let mut tx = self.begin().await?;
         let root = self
             .check_root(&mut tx, proof, &identity.root_run_id)
@@ -333,21 +215,7 @@ impl NetworkRuntimeCore {
             .load_checkpoint(&mut tx, &key, true)
             .await?
             .ok_or_else(|| invalid("reconciliation checkpoint missing"))?;
-        if cp.version != 1
-            || cp.composition != composition
-            || is_root && cp.state.execution_run_id.as_deref() != Some(&root.run_id)
-            || !is_root
-                && cp
-                    .state
-                    .execution_run_id
-                    .as_ref()
-                    .is_some_and(|id| id != &receipt.child_run_id)
-        {
-            return Err(invalid("reconciliation checkpoint identity changed"));
-        }
-        let pending = cp.state.model_sequence == receipt.model_sequence
-            && cp.state.in_flight.as_ref() == Some(&receipt.call)
-            && cp.state.pending_tools.front() == Some(&receipt.call);
+        let pending = SavedToolEvidence::verify_target(&cp, &receipt, &composition, is_root)?;
         let key = tool_evidence_key(
             &root.run_id,
             &receipt.child_run_id,
