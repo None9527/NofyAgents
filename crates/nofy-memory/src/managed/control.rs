@@ -21,17 +21,15 @@ pub struct MemoryControl {
 
 /// Memory work stays in its admitting process. An unrelated fork snapshot is
 /// not an admitted holder; close alone would leave its inherited OFD locked.
-pub struct MemoryLease(File, u32);
+pub struct MemoryLease {
+    _physical: nofy_fs::storage::OwnedFileLock,
+}
 
 impl MemoryLease {
     fn new(file: File) -> Self {
-        Self(file, std::process::id())
-    }
-}
-
-impl Drop for MemoryLease {
-    fn drop(&mut self) {
-        storage::unlock_local(&self.0, self.1);
+        Self {
+            _physical: nofy_fs::storage::OwnedFileLock::from_locked_file(file),
+        }
     }
 }
 

@@ -4,7 +4,6 @@ use nofy_agent_runtime::{
     Error,
     admission::{CommitAdmission, CommitPermit},
 };
-use std::fs::File;
 #[cfg(all(test, unix))]
 mod tests;
 
@@ -13,11 +12,8 @@ pub struct CommitFence {
     path: PathBuf,
 }
 /// Process-local publication/checkpoint fence, not an executor handoff lease.
-pub struct CommitLease(File, u32);
-impl Drop for CommitLease {
-    fn drop(&mut self) {
-        storage::unlock_local(&self.0, self.1);
-    }
+pub struct CommitLease {
+    _physical: nofy_fs::storage::OwnedFileLock,
 }
 impl CommitFence {
     pub(super) fn open(root: &Path) -> Result<Self> {
@@ -90,7 +86,9 @@ fn acquire(path: &Path, exclusive: bool) -> Result<CommitLease> {
     result.map_err(|_| {
         HostError::Unavailable("loader commits are in use or undergoing maintenance".into())
     })?;
-    Ok(CommitLease(file, std::process::id()))
+    Ok(CommitLease {
+        _physical: nofy_fs::storage::OwnedFileLock::from_locked_file(file),
+    })
 }
 #[derive(Clone)]
 pub(crate) struct LoaderAdmission {

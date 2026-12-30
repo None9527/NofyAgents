@@ -1,11 +1,11 @@
 //! Minimal owner-only storage, file-lock, and protected-path helpers for `nofy-sandbox`.
 use crate::types::{Result, SandboxError};
+use nofy_fs::storage::{self as physical, StorageError};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
-    fs::{File, OpenOptions},
-    io::{Read, Write},
+    fs::File,
     path::{Component, Path, PathBuf},
 };
 
@@ -74,122 +74,47 @@ pub fn hash_hex(bytes: &[u8]) -> String {
 }
 
 pub fn directory(path: &Path) -> Result<PathBuf> {
-    if !path.is_absolute() {
-        return Err(SandboxError::Invalid(
-            "sandbox path must be absolute".into(),
-        ));
-    }
-    if !path.exists() {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(path).map_err(unavailable)?;
-    }
-    let meta = std::fs::symlink_metadata(path).map_err(unavailable)?;
-    if !meta.is_dir() || meta.file_type().is_symlink() {
-        return Err(SandboxError::Unavailable(
-            "sandbox directory is not a real directory".into(),
-        ));
-    }
-    std::fs::canonicalize(path).map_err(unavailable)
+    physical::directory(path).map_err(storage_error)
 }
 
 pub fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    let file = nofy_fs::path::open_no_follow(&options, path).map_err(unavailable)?;
-    let meta = file.metadata().map_err(unavailable)?;
-    if !meta.is_file() || meta.len() > max {
-        return Err(SandboxError::Unavailable(
-            "invalid sandbox file type or size".into(),
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(max.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(unavailable)?;
-    if bytes.len() as u64 > max {
-        return Err(SandboxError::Unavailable(
-            "sandbox file exceeds limit".into(),
-        ));
-    }
-    Ok(bytes)
+    physical::read(path, max).map_err(storage_error)
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32, replace: bool) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| SandboxError::Invalid("sandbox file has no parent".into()))?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(unavailable)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tmp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(mode))
-            .map_err(unavailable)?;
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
-    tmp.write_all(bytes).map_err(unavailable)?;
-    tmp.as_file().sync_all().map_err(unavailable)?;
-    if replace {
-        nofy_fs::durable::persist_file(tmp, path).map_err(unavailable)?;
-    } else {
-        match nofy_fs::durable::persist_new_file(tmp, path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if read_bounded(path, bytes.len() as u64)? != bytes {
-                    return Err(SandboxError::Unavailable(
-                        "immutable sandbox content changed".into(),
-                    ));
-                }
-            }
-            Err(e) => return Err(unavailable(e)),
-        }
-    }
-    nofy_fs::durable::sync_directory(parent).map_err(unavailable)?;
-    Ok(())
+    physical::atomic(path, bytes, mode, replace).map_err(storage_error)
 }
 
-pub fn unlock_local(file: &File, owner: u32) {
-    if std::process::id() != owner {
-        return;
-    }
-    loop {
-        match fs2::FileExt::unlock(file) {
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            _ => break,
-        }
-    }
-}
+pub use physical::unlock_local;
 
 pub fn shared_lease_file(path: &Path) -> Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    let file = nofy_fs::path::open_no_follow(&options, path).map_err(unavailable)?;
-    if !file.metadata().map_err(unavailable)?.is_file() {
-        return Err(SandboxError::Invalid("invalid cache lease file".into()));
-    }
-    const ATTEMPTS: u32 = 10;
-    const PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
-    for attempt in 1..=ATTEMPTS {
-        match fs2::FileExt::try_lock_shared(&file) {
-            Ok(()) => return Ok(file),
-            Err(e) if nofy_fs::durable::lock_contended(&e) => {
-                if attempt < ATTEMPTS {
-                    std::thread::sleep(PAUSE);
-                }
-            }
-            Err(e) => return Err(unavailable(e)),
+    physical::lease(path, false).map_err(|error| match error {
+        StorageError::InvalidFile => SandboxError::Invalid("invalid cache lease file".into()),
+        error => storage_error(error),
+    })
+}
+
+fn storage_error(error: StorageError) -> SandboxError {
+    match error {
+        StorageError::Io(error) | StorageError::CommitUncertain(error) => unavailable(error),
+        StorageError::RelativeDirectory => {
+            SandboxError::Invalid("sandbox path must be absolute".into())
+        }
+        StorageError::NotDirectory => {
+            SandboxError::Unavailable("sandbox directory is not a real directory".into())
+        }
+        StorageError::InvalidFile => {
+            SandboxError::Unavailable("invalid sandbox file type or size".into())
+        }
+        StorageError::ReadLimit => SandboxError::Unavailable("sandbox file exceeds limit".into()),
+        StorageError::MissingParent => SandboxError::Invalid("sandbox file has no parent".into()),
+        StorageError::ImmutableConflict => {
+            SandboxError::Unavailable("immutable sandbox content changed".into())
+        }
+        StorageError::Contended => {
+            SandboxError::Unavailable("loader cache is in use or undergoing maintenance".into())
         }
     }
-    Err(SandboxError::Unavailable(
-        "loader cache is in use or undergoing maintenance".into(),
-    ))
 }
 
 /// Validates a normalized relative artifact/image entry path (matches

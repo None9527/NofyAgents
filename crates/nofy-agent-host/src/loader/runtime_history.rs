@@ -12,7 +12,6 @@ use nofy_agent_runtime::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    fs::File,
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
@@ -161,11 +160,8 @@ pub(crate) struct StorageView {
     pub writable: bool,
     pub preparing: Option<String>,
 }
-pub(crate) struct HistoryLease(File, u32);
-impl Drop for HistoryLease {
-    fn drop(&mut self) {
-        storage::unlock_local(&self.0, self.1)
-    }
+pub(crate) struct HistoryLease {
+    _physical: nofy_fs::storage::OwnedFileLock,
 }
 
 #[derive(Clone)]
@@ -387,7 +383,9 @@ impl Control {
                 storage::unavailable(error)
             }
         })?;
-        Ok(HistoryLease(file, std::process::id()))
+        Ok(HistoryLease {
+            _physical: nofy_fs::storage::OwnedFileLock::from_locked_file(file),
+        })
     }
     fn data_lease(&self, exclusive: bool) -> Result<HistoryLease> {
         self.lease("data.lock", exclusive)

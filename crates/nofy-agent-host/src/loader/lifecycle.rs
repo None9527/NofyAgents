@@ -90,39 +90,10 @@ pub(super) fn maintenance_file(path: &Path) -> Result<File> {
     lease(path, true)
 }
 fn lease(path: &Path, exclusive: bool) -> Result<File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(exclusive);
-    let file = nofy_fs::path::open_no_follow(&options, path).map_err(storage::unavailable)?;
-    if !file.metadata().map_err(storage::unavailable)?.is_file() {
-        return Err(invalid("invalid cache lease file"));
-    }
-    // A lock held for real (a running worker, an unload in progress) outlasts
-    // this wait. A brief overlap does not, e.g. a concurrently forked child
-    // still sharing this open file description until it execs. Retry briefly so
-    // such an overlap is not reported as the cache being in use. Under real
-    // contention this blocks for up to ~180 ms, so call it from blocking
-    // context (`spawn_blocking`), never directly from an async task.
-    const ATTEMPTS: u32 = 10;
-    const PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
-    for attempt in 1..=ATTEMPTS {
-        let result = if exclusive {
-            fs2::FileExt::try_lock_exclusive(&file)
-        } else {
-            fs2::FileExt::try_lock_shared(&file)
-        };
-        match result {
-            Ok(()) => return Ok(file),
-            Err(e) if nofy_fs::durable::lock_contended(&e) => {
-                if attempt < ATTEMPTS {
-                    std::thread::sleep(PAUSE);
-                }
-            }
-            Err(e) => return Err(storage::unavailable(e)),
-        }
-    }
-    Err(HostError::Unavailable(
-        "loader cache is in use or undergoing maintenance".into(),
-    ))
+    nofy_fs::storage::lease(path, exclusive).map_err(|error| match error {
+        nofy_fs::storage::StorageError::InvalidFile => invalid("invalid cache lease file"),
+        error => storage::storage_error(error),
+    })
 }
 impl CacheLifecycle {
     pub(super) fn open(loader_root: &Path) -> Result<Self> {

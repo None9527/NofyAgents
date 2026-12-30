@@ -373,12 +373,7 @@ pub mod linux {
         .map_err(io)
     }
 
-    struct JournalLease(File, u32);
-    impl Drop for JournalLease {
-        fn drop(&mut self) {
-            fs_util::unlock_local(&self.0, self.1);
-        }
-    }
+    type JournalLease = nofy_fs::storage::OwnedFileLock;
 
     fn try_lock(path: &Path) -> Result<Option<JournalLease>> {
         use std::os::unix::fs::OpenOptionsExt;
@@ -391,7 +386,7 @@ pub mod linux {
             .open(path)
             .map_err(io)?;
         match fs2::FileExt::try_lock_exclusive(&file) {
-            Ok(()) => Ok(Some(JournalLease(file, std::process::id()))),
+            Ok(()) => Ok(Some(JournalLease::from_locked_file(file))),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
             Err(error) => Err(io(error)),
         }

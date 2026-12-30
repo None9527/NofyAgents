@@ -7,7 +7,6 @@ use nofy_agent_runtime::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::File,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -30,13 +29,7 @@ struct Binding {
 pub(crate) struct LocalBinding {
     root: PathBuf,
     value: Binding,
-    file: File,
-    owner: u32,
-}
-impl Drop for LocalBinding {
-    fn drop(&mut self) {
-        storage::unlock_local(&self.file, self.owner);
-    }
+    _physical: nofy_fs::storage::OwnedFileLock,
 }
 impl LocalBinding {
     pub(crate) fn prepare(state: &Path, url: &str) -> Result<Self> {
@@ -127,8 +120,7 @@ impl LocalBinding {
         Ok(Self {
             root,
             value,
-            file,
-            owner: std::process::id(),
+            _physical: nofy_fs::storage::OwnedFileLock::from_locked_file(file),
         })
     }
     fn complete(&mut self, authority: &str) -> Result<()> {

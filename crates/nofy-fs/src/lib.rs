@@ -7,6 +7,7 @@ compile_error!("nofy-fs supports Unix and Windows");
 pub mod durable;
 pub mod path;
 pub mod private;
+pub mod storage;
 
 pub use durable::{
     lock_contended, persist_file, persist_new_file, replace_file, sync_directory, sync_file,
