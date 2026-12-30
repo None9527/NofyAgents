@@ -1077,8 +1077,10 @@ def build_deployment_document(
         source_dir = REPO_ROOT / "modules" / "models" / profile
         protocol_files = {"parameters.schema.json": (source_dir / "parameters.schema.json").read_text()}
         if not native_provider:
-            protocol_files.update({name: (source_dir / name).read_text()
-                                   for name in ("common.rhai", f"{profile}.rhai")})
+            protocol_files["common.rhai"] = (
+                REPO_ROOT / "modules" / "models" / "chat-completions" / "common.rhai"
+            ).read_text(encoding="utf-8")
+            protocol_files[f"{profile}.rhai"] = (source_dir / f"{profile}.rhai").read_text(encoding="utf-8")
             protocol_source["entries"] = ["common.rhai", f"{profile}.rhai"]
     protocol_version = "2" if native_provider else "1"
     native_config = {

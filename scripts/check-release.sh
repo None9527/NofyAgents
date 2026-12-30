@@ -8,6 +8,7 @@ cargo fmt --all --check
 python3 scripts/verify-format-blindspots.py
 python3 scripts/verify-sqlite-journal.py
 python3 scripts/verify-module-sync.py
+python3 scripts/verify-native-sdk.py
 # The single active product declaration is generated, not a parallel hand-maintained template.
 preset_tmp="$(mktemp -d)"
 trap 'rm -r -- "$preset_tmp"' EXIT

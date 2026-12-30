@@ -313,11 +313,11 @@ mod tests {
     fn program(codec: NativeCodec, native: bool) -> Compiled {
         let (common, wire) = match codec {
             NativeCodec::ResponsesV1 => (
-                include_str!("../../../../../modules/models/responses/common.rhai"),
+                include_str!("../../../../../modules/models/chat-completions/common.rhai"),
                 include_str!("../../../../../modules/models/responses/responses.rhai"),
             ),
             NativeCodec::MessagesV2 => (
-                include_str!("../../../../../modules/models/messages/common.rhai"),
+                include_str!("../../../../../modules/models/chat-completions/common.rhai"),
                 include_str!("../../../../../modules/models/messages/messages.rhai"),
             ),
             _ => panic!("unsupported fixture"),

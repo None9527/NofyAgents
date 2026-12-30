@@ -1,32 +1,40 @@
-use crate::models::{count_encoded, count_encoded_size, encoded, failure, invalid};
+use crate::models::{count_encoded, count_encoded_size, failure, invalid};
 use nofy_agent_runtime::{
     Error, ModelCapabilities,
-    model::ModelFailure,
-    rhai_guard::{
-        self, MAX_CALL_LEVELS, MAX_EVAL_MEMORY_BYTES, MAX_JSON_NODES,
-        MAX_MODEL_PROTOCOL_EVAL_MEMORY_BYTES, MAX_SINGLE_STRING_BYTES, MemoryGuard,
-    },
-    system::content_digest,
+    bounded_json::{MAX_EVAL_MEMORY_BYTES, MAX_MODEL_PROTOCOL_EVAL_MEMORY_BYTES},
 };
-use rhai::{Dynamic, Engine, OptimizationLevel};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
+
+#[cfg(feature = "rhai")]
+use crate::models::encoded;
+#[cfg(feature = "rhai")]
+use nofy_agent_runtime::{
+    model::ModelFailure,
+    rhai_guard::{self, MAX_CALL_LEVELS, MAX_JSON_NODES, MAX_SINGLE_STRING_BYTES, MemoryGuard},
+    system::content_digest,
+};
+#[cfg(feature = "rhai")]
+use rhai::{Dynamic, Engine, OptimizationLevel};
+#[cfg(feature = "rhai")]
 use std::{
     cell::RefCell,
     collections::VecDeque,
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
-use tokio_util::sync::CancellationToken;
 
+#[cfg(feature = "rhai")]
 const AST_CACHE_CAPACITY: usize = 128;
+#[cfg(feature = "rhai")]
 const MAX_ARRAY_SIZE: usize = 16384;
+#[cfg(feature = "rhai")]
 const MAX_MAP_SIZE: usize = 4096;
 
+#[cfg(feature = "rhai")]
 #[derive(Clone, Copy)]
 enum Terminal {
     Cancelled,
@@ -35,6 +43,7 @@ enum Terminal {
     MemoryLimit,
 }
 
+#[cfg(feature = "rhai")]
 thread_local! {
     static AST_CACHE: RefCell<VecDeque<(String, Rc<rhai::AST>)>> = const { RefCell::new(VecDeque::new()) };
 }
@@ -89,6 +98,7 @@ impl Limits {
     /// Actual bounded input size drives only the adapter evaluation resource.
     /// A generous compound-allocation factor covers canonical/wire trees, function
     /// frames and guarded transformations without consuming provider context.
+    #[cfg(feature = "rhai")]
     fn memory_for_input(&self, bytes: usize) -> usize {
         MAX_EVAL_MEMORY_BYTES
             .max(bytes.saturating_mul(64))
@@ -147,9 +157,11 @@ pub struct Protocol {
     pub limits: Limits,
 }
 
+#[cfg(feature = "rhai")]
 fn engine(limits: &Limits, spent: Arc<AtomicU64>, cancel: CancellationToken) -> Engine {
     engine_with_resident(limits, spent, cancel, 0, MAX_EVAL_MEMORY_BYTES)
 }
+#[cfg(feature = "rhai")]
 fn engine_with_resident(
     limits: &Limits,
     spent: Arc<AtomicU64>,
@@ -233,7 +245,7 @@ fn engine_with_resident(
             let outcome = match crate::models::json_resilience::parse_detailed_guarded(
                 text,
                 max_json_bytes,
-                Some(&detailed_guard),
+                Some(detailed_guard.as_ref()),
             ) {
                 Ok(value) => json!({"ok": true, "value": value}),
                 Err(detail) if detail.is_limit => return Err(detailed_guard.trip()),
@@ -265,7 +277,7 @@ fn engine_with_resident(
                 text,
                 max_json_bytes,
                 16,
-                Some(&split_guard),
+                Some(split_guard.as_ref()),
             );
             if split_guard.is_exceeded() {
                 return Err(split_guard.trip());
@@ -374,7 +386,7 @@ impl Protocol {
             self.limits.max_input_bytes
         }
     }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "rhai"))]
     fn pure(&self, input: Value) -> Result<Value, Error> {
         let ast = self.compile()?;
         let input_bytes = count_encoded_size(&input, self.limits.max_input_bytes)?;
@@ -392,7 +404,16 @@ impl Protocol {
         if self.has_native_control() {
             self.validate_declaration()
         } else {
-            self.compile().map(|_| ())
+            #[cfg(feature = "rhai")]
+            {
+                self.compile().map(|_| ())
+            }
+            #[cfg(not(feature = "rhai"))]
+            {
+                Err(invalid(
+                    "scripted model protocol requires enabling the rhai feature",
+                ))
+            }
         }
     }
     fn has_native_control(&self) -> bool {
@@ -471,6 +492,7 @@ impl Protocol {
         }
         Ok(())
     }
+    #[cfg(feature = "rhai")]
     fn compile(&self) -> Result<Rc<rhai::AST>, Error> {
         self.validate_declaration()?;
         if self.has_native_control() {
@@ -505,6 +527,7 @@ impl Protocol {
         Ok(compiled)
     }
 }
+#[cfg(feature = "rhai")]
 fn typed_failure(value: Value) -> Result<Error, Error> {
     count_encoded(&value, 65536)?;
     let mut failure: ModelFailure =
@@ -521,6 +544,7 @@ fn typed_failure(value: Value) -> Result<Error, Error> {
     Ok(failure.into())
 }
 
+#[cfg(feature = "rhai")]
 fn map_eval_error(error: &rhai::EvalAltResult, phase: &str, memory_budget: usize) -> Error {
     let mut root = error;
     while let rhai::EvalAltResult::ErrorInFunctionCall(_, _, inner, _)
@@ -598,6 +622,7 @@ fn map_eval_error(error: &rhai::EvalAltResult, phase: &str, memory_budget: usize
     .into()
 }
 
+#[cfg(feature = "rhai")]
 fn map_json_error(error: &rhai::EvalAltResult, fallback: &str) -> Error {
     let text = error.to_string();
     if text.contains("byte limit") {
@@ -609,6 +634,7 @@ fn map_json_error(error: &rhai::EvalAltResult, fallback: &str) -> Error {
     }
 }
 
+#[cfg(feature = "rhai")]
 fn evaluate(
     engine: &Engine,
     ast: &rhai::AST,
@@ -642,10 +668,12 @@ fn evaluate(
 }
 
 pub(crate) enum ResidentStreamState {
+    #[cfg(feature = "rhai")]
     Rhai(RhaiStreamState),
     Native(crate::models::native::NativeStream),
 }
 
+#[cfg(feature = "rhai")]
 pub(crate) struct RhaiStreamState {
     active: Dynamic,
     retained: rhai::Map,
@@ -654,24 +682,34 @@ pub(crate) struct RhaiStreamState {
     retained_memory_bytes: usize,
 }
 
+#[cfg(feature = "rhai")]
 enum Control {
     Native,
     Script(Rc<rhai::AST>),
 }
 pub(crate) struct Compiled {
     program: Arc<Protocol>,
+    #[cfg(feature = "rhai")]
     control: Control,
 }
 impl Compiled {
     pub(crate) fn new(program: Arc<Protocol>) -> Result<Self, Error> {
+        #[cfg(feature = "rhai")]
         let control = if program.has_native_control() {
             program.validate_declaration()?;
             Control::Native
         } else {
             Control::Script(program.compile()?)
         };
-        Ok(Self { program, control })
+        #[cfg(not(feature = "rhai"))]
+        program.validate()?;
+        Ok(Self {
+            program,
+            #[cfg(feature = "rhai")]
+            control,
+        })
     }
+    #[cfg(feature = "rhai")]
     fn script_ast(&self) -> Result<&rhai::AST, Error> {
         match &self.control {
             Control::Script(ast) => Ok(ast),
@@ -707,8 +745,10 @@ impl Compiled {
                 .ok_or_else(|| failure("event_contract"))?;
             let state = self.begin_stream(state, cap)?;
             let (state, mut result) = self.push_event(state, frame, spent, cap, cancel)?;
-            let ResidentStreamState::Native(state) = state else {
-                return Err(failure("event_contract"));
+            let state = match state {
+                ResidentStreamState::Native(state) => state,
+                #[cfg(feature = "rhai")]
+                ResidentStreamState::Rhai(_) => return Err(failure("event_contract")),
             };
             result
                 .value
@@ -746,19 +786,25 @@ impl Compiled {
                 spent: next_spent,
             });
         }
-        let spent = Arc::new(AtomicU64::new(spent));
-        let input_bytes = count_encoded_size(&input, cap)?;
-        let budget = self.program.limits.memory_for_input(input_bytes);
-        let engine = engine_with_resident(&self.program.limits, spent.clone(), cancel, 0, budget);
-        let value = evaluate(&engine, self.script_ast()?, input, cap, budget)?;
-        Ok(crate::models::execution::Evaluation {
-            value,
-            spent: spent.load(Ordering::Relaxed),
-        })
+        #[cfg(not(feature = "rhai"))]
+        return Err(failure("script_executor_unavailable"));
+        #[cfg(feature = "rhai")]
+        {
+            let spent = Arc::new(AtomicU64::new(spent));
+            let input_bytes = count_encoded_size(&input, cap)?;
+            let budget = self.program.limits.memory_for_input(input_bytes);
+            let engine =
+                engine_with_resident(&self.program.limits, spent.clone(), cancel, 0, budget);
+            let value = evaluate(&engine, self.script_ast()?, input, cap, budget)?;
+            Ok(crate::models::execution::Evaluation {
+                value,
+                spent: spent.load(Ordering::Relaxed),
+            })
+        }
     }
     pub(crate) fn begin_stream(
         &self,
-        mut state: Value,
+        state: Value,
         cap: usize,
     ) -> Result<ResidentStreamState, Error> {
         if cap == 0 || cap > 32 * 1024 * 1024 {
@@ -770,57 +816,67 @@ impl Compiled {
                 crate::models::native::NativeStream::new(codec, state, state_cap)?,
             ));
         }
-        count_encoded(&state, state_cap)?;
-        let mut retained = serde_json::Map::new();
-        if !self.program.stream_retained_keys.is_empty() {
-            let active = state
-                .as_object_mut()
-                .ok_or_else(|| failure("retained_stream_state"))?;
-            for key in &self.program.stream_retained_keys {
-                let value = active
-                    .remove(key)
+        #[cfg(not(feature = "rhai"))]
+        return Err(failure("script_executor_unavailable"));
+        #[cfg(feature = "rhai")]
+        {
+            let mut state = state;
+            count_encoded(&state, state_cap)?;
+            let mut retained = serde_json::Map::new();
+            if !self.program.stream_retained_keys.is_empty() {
+                let active = state
+                    .as_object_mut()
                     .ok_or_else(|| failure("retained_stream_state"))?;
-                retained.insert(key.clone(), value);
+                for key in &self.program.stream_retained_keys {
+                    let value = active
+                        .remove(key)
+                        .ok_or_else(|| failure("retained_stream_state"))?;
+                    retained.insert(key.clone(), value);
+                }
             }
+            // Reserve the bytes for immutable fields throughout the entire stream.
+            // Retained data cannot be read or modified by the reducer and never
+            // becomes part of the repeated Rhai scope/clone/memory-budget walk.
+            let retained = Value::Object(retained);
+            let reserved = if self.program.stream_retained_keys.is_empty() {
+                0
+            } else {
+                encoded(&retained, state_cap)?.len()
+            };
+            let active_cap = state_cap
+                .checked_sub(reserved)
+                .filter(|cap| *cap >= 2)
+                .ok_or_else(|| failure("json_byte_limit"))?;
+            let active = crate::models::json::dynamic(&state, active_cap)
+                .map_err(|error| map_json_error(&error, "input"))?;
+            // Validate the detached subtree with the same node/type/depth
+            // constraints before it can remain resident.
+            let retained = crate::models::json::dynamic(&retained, state_cap)
+                .map_err(|error| map_json_error(&error, "input"))?;
+            let retained_nodes =
+                crate::models::json::check_dynamic_budget_reserving(&retained, state_cap, 0)
+                    .map_err(|error| map_json_error(&error, "input"))?
+                    .saturating_sub(1); // separate map root is rejoined, not an extra node
+            crate::models::json::check_dynamic_budget_reserving(
+                &active,
+                active_cap,
+                retained_nodes,
+            )
+            .map_err(|error| map_json_error(&error, "input"))?;
+            let retained_memory_bytes = if self.program.stream_retained_keys.is_empty() {
+                0
+            } else {
+                rhai_guard::resident_dynamic_bytes(&retained)
+                    .map_err(|error| map_eval_error(&error, "event", MAX_EVAL_MEMORY_BYTES))?
+            };
+            Ok(ResidentStreamState::Rhai(RhaiStreamState {
+                active,
+                retained: retained.cast::<rhai::Map>(),
+                active_cap,
+                retained_nodes,
+                retained_memory_bytes,
+            }))
         }
-        // Reserve the bytes for immutable fields throughout the entire stream.
-        // Retained data cannot be read or modified by the reducer and never
-        // becomes part of the repeated Rhai scope/clone/memory-budget walk.
-        let retained = Value::Object(retained);
-        let reserved = if self.program.stream_retained_keys.is_empty() {
-            0
-        } else {
-            encoded(&retained, state_cap)?.len()
-        };
-        let active_cap = state_cap
-            .checked_sub(reserved)
-            .filter(|cap| *cap >= 2)
-            .ok_or_else(|| failure("json_byte_limit"))?;
-        let active = crate::models::json::dynamic(&state, active_cap)
-            .map_err(|error| map_json_error(&error, "input"))?;
-        // Validate the detached subtree with the same node/type/depth
-        // constraints before it can remain resident.
-        let retained = crate::models::json::dynamic(&retained, state_cap)
-            .map_err(|error| map_json_error(&error, "input"))?;
-        let retained_nodes =
-            crate::models::json::check_dynamic_budget_reserving(&retained, state_cap, 0)
-                .map_err(|error| map_json_error(&error, "input"))?
-                .saturating_sub(1); // separate map root is rejoined, not an extra node
-        crate::models::json::check_dynamic_budget_reserving(&active, active_cap, retained_nodes)
-            .map_err(|error| map_json_error(&error, "input"))?;
-        let retained_memory_bytes = if self.program.stream_retained_keys.is_empty() {
-            0
-        } else {
-            rhai_guard::resident_dynamic_bytes(&retained)
-                .map_err(|error| map_eval_error(&error, "event", MAX_EVAL_MEMORY_BYTES))?
-        };
-        Ok(ResidentStreamState::Rhai(RhaiStreamState {
-            active,
-            retained: retained.cast::<rhai::Map>(),
-            active_cap,
-            retained_nodes,
-            retained_memory_bytes,
-        }))
     }
     pub(crate) fn push_event(
         &self,
@@ -838,7 +894,7 @@ impl Compiled {
         }
         let frame_cap = self.program.limits.max_frame_bytes.min(cap);
         let frame_bytes = count_encoded_size(&frame, frame_cap)?;
-        let state = match state {
+        match state {
             ResidentStreamState::Native(mut native) => {
                 let work = 1u64.saturating_add(frame_bytes.div_ceil(16) as u64);
                 let next_spent = spent
@@ -851,97 +907,104 @@ impl Compiled {
                     return Err(Error::Cancelled);
                 }
                 count_encoded(&value, frame_cap)?;
-                return Ok((
+                Ok((
                     ResidentStreamState::Native(native),
                     crate::models::execution::Evaluation {
                         value,
                         spent: next_spent,
                     },
-                ));
+                ))
             }
-            ResidentStreamState::Rhai(state) => state,
-        };
-        let frame_dynamic = crate::models::json::dynamic(&frame, frame_cap)
-            .map_err(|error| map_json_error(&error, "input"))?;
-        let mut args = rhai::Map::new();
-        args.insert("phase".into(), Dynamic::from("event"));
-        let RhaiStreamState {
-            active,
-            retained,
-            active_cap,
-            retained_nodes,
-            retained_memory_bytes,
-        } = state;
-        args.insert("state".into(), active);
-        args.insert("frame".into(), frame_dynamic);
-        let spent = Arc::new(AtomicU64::new(spent));
-        let engine = engine_with_resident(
-            &self.program.limits,
-            spent.clone(),
-            cancel,
-            retained_memory_bytes,
-            MAX_EVAL_MEMORY_BYTES,
-        );
-        let mut scope = rhai::Scope::new();
-        scope.push_dynamic("args", Dynamic::from_map(args));
-        let output = engine
-            .eval_ast_with_scope::<Dynamic>(&mut scope, self.script_ast()?)
-            .map_err(|error| map_eval_error(&error, "event", MAX_EVAL_MEMORY_BYTES))?;
-        let mut map = output
-            .try_cast::<rhai::Map>()
-            .ok_or_else(|| failure("event_contract"))?;
-        if map.len() == 1
-            && let Some(failure_value) = map.remove("failure")
-        {
-            let value = crate::models::json::value(&failure_value, 65536)
+            #[cfg(feature = "rhai")]
+            ResidentStreamState::Rhai(state) => {
+                let frame_dynamic = crate::models::json::dynamic(&frame, frame_cap)
+                    .map_err(|error| map_json_error(&error, "input"))?;
+                let mut args = rhai::Map::new();
+                args.insert("phase".into(), Dynamic::from("event"));
+                let RhaiStreamState {
+                    active,
+                    retained,
+                    active_cap,
+                    retained_nodes,
+                    retained_memory_bytes,
+                } = state;
+                args.insert("state".into(), active);
+                args.insert("frame".into(), frame_dynamic);
+                let spent = Arc::new(AtomicU64::new(spent));
+                let engine = engine_with_resident(
+                    &self.program.limits,
+                    spent.clone(),
+                    cancel,
+                    retained_memory_bytes,
+                    MAX_EVAL_MEMORY_BYTES,
+                );
+                let mut scope = rhai::Scope::new();
+                scope.push_dynamic("args", Dynamic::from_map(args));
+                let output = engine
+                    .eval_ast_with_scope::<Dynamic>(&mut scope, self.script_ast()?)
+                    .map_err(|error| map_eval_error(&error, "event", MAX_EVAL_MEMORY_BYTES))?;
+                let mut map = output
+                    .try_cast::<rhai::Map>()
+                    .ok_or_else(|| failure("event_contract"))?;
+                if map.len() == 1
+                    && let Some(failure_value) = map.remove("failure")
+                {
+                    let value = crate::models::json::value(&failure_value, 65536)
+                        .map_err(|error| map_json_error(&error, "output"))?;
+                    return Err(typed_failure(value)?);
+                }
+                let Some(new_state) = map.remove("state") else {
+                    return Err(failure("event_contract"));
+                };
+                let Some(deltas_dyn) = map.remove("deltas") else {
+                    return Err(failure("event_contract"));
+                };
+                let Some(finished_dyn) = map.remove("finished") else {
+                    return Err(failure("event_contract"));
+                };
+                if !map.is_empty() {
+                    return Err(failure("event_contract"));
+                }
+                let finished = finished_dyn
+                    .as_bool()
+                    .map_err(|_| failure("event_contract"))?;
+                let deltas =
+                    crate::models::json::value(&deltas_dyn, self.program.limits.max_frame_bytes)
+                        .map_err(|error| map_json_error(&error, "output"))?;
+                if !deltas.is_array() {
+                    return Err(failure("event_contract"));
+                }
+                if !retained.is_empty() {
+                    let active = new_state
+                        .read_lock::<rhai::Map>()
+                        .ok_or_else(|| failure("retained_stream_state"))?;
+                    if retained.keys().any(|key| active.contains_key(key.as_str()))
+                        || active.len().saturating_add(retained.len()) > MAX_MAP_SIZE
+                    {
+                        return Err(failure("retained_stream_state"));
+                    }
+                }
+                crate::models::json::check_dynamic_budget_reserving(
+                    &new_state,
+                    active_cap,
+                    retained_nodes,
+                )
                 .map_err(|error| map_json_error(&error, "output"))?;
-            return Err(typed_failure(value)?);
-        }
-        let Some(new_state) = map.remove("state") else {
-            return Err(failure("event_contract"));
-        };
-        let Some(deltas_dyn) = map.remove("deltas") else {
-            return Err(failure("event_contract"));
-        };
-        let Some(finished_dyn) = map.remove("finished") else {
-            return Err(failure("event_contract"));
-        };
-        if !map.is_empty() {
-            return Err(failure("event_contract"));
-        }
-        let finished = finished_dyn
-            .as_bool()
-            .map_err(|_| failure("event_contract"))?;
-        let deltas = crate::models::json::value(&deltas_dyn, self.program.limits.max_frame_bytes)
-            .map_err(|error| map_json_error(&error, "output"))?;
-        if !deltas.is_array() {
-            return Err(failure("event_contract"));
-        }
-        if !retained.is_empty() {
-            let active = new_state
-                .read_lock::<rhai::Map>()
-                .ok_or_else(|| failure("retained_stream_state"))?;
-            if retained.keys().any(|key| active.contains_key(key.as_str()))
-                || active.len().saturating_add(retained.len()) > MAX_MAP_SIZE
-            {
-                return Err(failure("retained_stream_state"));
+                Ok((
+                    ResidentStreamState::Rhai(RhaiStreamState {
+                        active: new_state,
+                        retained,
+                        active_cap,
+                        retained_nodes,
+                        retained_memory_bytes,
+                    }),
+                    crate::models::execution::Evaluation {
+                        value: serde_json::json!({"deltas": deltas, "finished": finished}),
+                        spent: spent.load(Ordering::Relaxed),
+                    },
+                ))
             }
         }
-        crate::models::json::check_dynamic_budget_reserving(&new_state, active_cap, retained_nodes)
-            .map_err(|error| map_json_error(&error, "output"))?;
-        Ok((
-            ResidentStreamState::Rhai(RhaiStreamState {
-                active: new_state,
-                retained,
-                active_cap,
-                retained_nodes,
-                retained_memory_bytes,
-            }),
-            crate::models::execution::Evaluation {
-                value: serde_json::json!({"deltas": deltas, "finished": finished}),
-                spent: spent.load(Ordering::Relaxed),
-            },
-        ))
     }
     pub(crate) fn finish_stream(
         &self,
@@ -956,63 +1019,69 @@ impl Compiled {
         if spent > self.program.limits.max_operations || cap == 0 || cap > 32 * 1024 * 1024 {
             return Err(failure("evaluation_limits"));
         }
-        let state = match state {
+        match state {
             ResidentStreamState::Native(native) => {
                 let state = native.into_state();
                 count_encoded(&state, self.program.limits.max_state_bytes)?;
-                return self.evaluate(json!({"phase":"finish","state":state}), spent, cap, cancel);
+                self.evaluate(json!({"phase":"finish","state":state}), spent, cap, cancel)
             }
-            ResidentStreamState::Rhai(state) => state,
-        };
-        let RhaiStreamState {
-            active, retained, ..
-        } = state;
-        let state = if retained.is_empty() {
-            active
-        } else {
-            let mut map = active
-                .try_cast::<rhai::Map>()
-                .ok_or_else(|| failure("retained_stream_state"))?;
-            for (key, value) in retained {
-                if map.insert(key, value).is_some() {
-                    return Err(failure("retained_stream_state"));
+            #[cfg(feature = "rhai")]
+            ResidentStreamState::Rhai(state) => {
+                let RhaiStreamState {
+                    active, retained, ..
+                } = state;
+                let state = if retained.is_empty() {
+                    active
+                } else {
+                    let mut map = active
+                        .try_cast::<rhai::Map>()
+                        .ok_or_else(|| failure("retained_stream_state"))?;
+                    for (key, value) in retained {
+                        if map.insert(key, value).is_some() {
+                            return Err(failure("retained_stream_state"));
+                        }
+                    }
+                    Dynamic::from_map(map)
+                };
+                // The recombined tree remains inside the original final-state limit;
+                // retained data cannot bypass the final evaluator's ordinary guard.
+                crate::models::json::check_dynamic_budget(
+                    &state,
+                    self.program.limits.max_state_bytes,
+                )
+                .map_err(|error| map_json_error(&error, "output"))?;
+                let resident = rhai_guard::resident_dynamic_bytes(&state)
+                    .map_err(|error| map_eval_error(&error, "finish", MAX_EVAL_MEMORY_BYTES))?;
+                let budget = self.program.limits.memory_for_input(resident);
+                let mut args = rhai::Map::new();
+                args.insert("phase".into(), Dynamic::from("finish"));
+                args.insert("state".into(), state);
+                let spent = Arc::new(AtomicU64::new(spent));
+                let engine =
+                    engine_with_resident(&self.program.limits, spent.clone(), cancel, 0, budget);
+                let mut scope = rhai::Scope::new();
+                scope.push_dynamic("args", Dynamic::from_map(args));
+                let output = engine
+                    .eval_ast_with_scope::<Dynamic>(&mut scope, self.script_ast()?)
+                    .map_err(|error| map_eval_error(&error, "finish", budget))?;
+                let value = crate::models::json::value(&output, cap)
+                    .map_err(|error| map_json_error(&error, "output"))?;
+                if let Some(object) = value.as_object()
+                    && object.len() == 1
+                    && let Some(failure) = object.get("failure")
+                {
+                    return Err(typed_failure(failure.clone())?);
                 }
+                Ok(crate::models::execution::Evaluation {
+                    value,
+                    spent: spent.load(Ordering::Relaxed),
+                })
             }
-            Dynamic::from_map(map)
-        };
-        // The recombined tree remains inside the original final-state limit;
-        // retained data cannot bypass the final evaluator's ordinary guard.
-        crate::models::json::check_dynamic_budget(&state, self.program.limits.max_state_bytes)
-            .map_err(|error| map_json_error(&error, "output"))?;
-        let resident = rhai_guard::resident_dynamic_bytes(&state)
-            .map_err(|error| map_eval_error(&error, "finish", MAX_EVAL_MEMORY_BYTES))?;
-        let budget = self.program.limits.memory_for_input(resident);
-        let mut args = rhai::Map::new();
-        args.insert("phase".into(), Dynamic::from("finish"));
-        args.insert("state".into(), state);
-        let spent = Arc::new(AtomicU64::new(spent));
-        let engine = engine_with_resident(&self.program.limits, spent.clone(), cancel, 0, budget);
-        let mut scope = rhai::Scope::new();
-        scope.push_dynamic("args", Dynamic::from_map(args));
-        let output = engine
-            .eval_ast_with_scope::<Dynamic>(&mut scope, self.script_ast()?)
-            .map_err(|error| map_eval_error(&error, "finish", budget))?;
-        let value = crate::models::json::value(&output, cap)
-            .map_err(|error| map_json_error(&error, "output"))?;
-        if let Some(object) = value.as_object()
-            && object.len() == 1
-            && let Some(failure) = object.get("failure")
-        {
-            return Err(typed_failure(failure.clone())?);
         }
-        Ok(crate::models::execution::Evaluation {
-            value,
-            spent: spent.load(Ordering::Relaxed),
-        })
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rhai"))]
 mod tests {
     use super::*;
     use crate::models::execution::{Session, Trusted};

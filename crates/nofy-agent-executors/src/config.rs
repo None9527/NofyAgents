@@ -147,6 +147,7 @@ pub(crate) fn validate_pointer(pointer: &str) -> Result<(), Error> {
     Ok(())
 }
 
+#[cfg(feature = "rhai")]
 pub(crate) fn descriptor(
     factory: &str,
     revision: &str,

@@ -7,6 +7,7 @@
 pub mod admission;
 pub mod agent;
 pub mod artifact;
+pub mod bounded_json;
 pub mod coding;
 pub mod compile;
 pub mod composition;

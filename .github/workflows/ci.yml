@@ -136,6 +136,8 @@ jobs:
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+      - name: Native SDK without scripting engine
+        run: python scripts/verify-native-sdk.py
       - name: Build the nofy command line
         run: cargo build --locked -p nofy-cli
       - name: Test the portable crates

@@ -234,10 +234,10 @@ async fn three_external_protocols_stream_and_replay_signed_unsigned_history_thro
         if lane == 1 {
             let common = match profile {
                 "responses" => Some(include_str!(
-                    "../../../../../modules/models/responses/common.rhai"
+                    "../../../../../modules/models/chat-completions/common.rhai"
                 )),
                 "messages" => Some(include_str!(
-                    "../../../../../modules/models/messages/common.rhai"
+                    "../../../../../modules/models/chat-completions/common.rhai"
                 )),
                 _ => None,
             };

@@ -448,6 +448,33 @@ def verify_embedded_model_examples(root: Path, problems: list[str]) -> int:
     return checked
 
 
+def official_provider_schemas(root: Path, problems: list[str], *, sync: bool = False) -> None:
+    # These three official providers currently share settings/connection contracts.
+    # Package outputs remain self-contained and byte-identical; explicitly fork
+    # this recipe if a future provider version needs a different schema.
+    base = root / "modules/models"
+    try:
+        canonical = base / "chat-completions"
+        settings = ensure_regular_no_symlink(canonical / "parameters.schema.json", root).read_bytes()
+        parameters = json.loads(ensure_regular_no_symlink(canonical / "module.json", root).read_text(encoding="utf-8"))["parameters_schema"]
+        for profile in ("responses", "messages"):
+            target = base / profile
+            path = ensure_regular_no_symlink(target / "parameters.schema.json", root)
+            manifest = ensure_regular_no_symlink(target / "module.json", root)
+            doc = json.loads(manifest.read_text(encoding="utf-8"))
+            if sync:
+                if path.read_bytes() != settings:
+                    path.write_bytes(settings)
+                if doc["parameters_schema"] != parameters:
+                    doc["parameters_schema"] = parameters
+                    manifest.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            else:
+                if path.read_bytes() != settings or doc["parameters_schema"] != parameters:
+                    problems.append(f"{target.relative_to(root)}: official provider schema differs from canonical; run --sync-official-provider-schemas for an intentional shared update")
+    except (OSError, KeyError, ValueError) as exc:
+        problems.append(f"official provider schemas: {exc}")
+
+
 def verify_all(root: Path = ROOT) -> tuple[list[str], dict]:
     problems: list[str] = []
     verify_forbidden_artifacts(root, problems)
@@ -455,6 +482,7 @@ def verify_all(root: Path = ROOT) -> tuple[list[str], dict]:
     omni_imports = verify_preset_module_imports(root, "presets/main-agent", catalog, problems)
     omni_files = verify_source_files_sync(root, "presets/main-agent", problems)
     verify_schemas_and_wiring(root, problems)
+    official_provider_schemas(root, problems)
     examples = verify_embedded_model_examples(root, problems)
     summary = {
         "repository_packages": len(catalog),
@@ -466,6 +494,15 @@ def verify_all(root: Path = ROOT) -> tuple[list[str], dict]:
 
 
 def main() -> int:
+    if sys.argv[1:] == ["--sync-official-provider-schemas"]:
+        problems: list[str] = []
+        official_provider_schemas(ROOT, problems, sync=True)
+        if problems:
+            print("\n".join(problems), file=sys.stderr)
+            return 1
+    elif sys.argv[1:]:
+        print("usage: verify-module-sync.py [--sync-official-provider-schemas]", file=sys.stderr)
+        return 2
     problems, summary = verify_all(ROOT)
     if problems:
         for problem in problems:

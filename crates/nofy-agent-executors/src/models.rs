@@ -7,6 +7,7 @@ mod driver;
 mod errors;
 pub mod execution;
 mod generation_effect;
+#[cfg(feature = "rhai")]
 mod json;
 mod json_resilience;
 mod media_projection;

@@ -2,8 +2,8 @@
 //! Retains the original control-program state; only changed nodes are metered.
 use crate::models::failure;
 use nofy_agent_runtime::{
+    bounded_json::{MAX_JSON_NODES, parse_bounded_json},
     model::ModelFailure,
-    rhai_guard::{MAX_JSON_NODES, parse_bounded_json},
 };
 use serde_json::{Value, json};
 

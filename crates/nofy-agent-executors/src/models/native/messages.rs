@@ -3,8 +3,8 @@
 use super::value::*;
 use crate::models::{failure, json_resilience};
 use nofy_agent_runtime::{
+    bounded_json::{MAX_JSON_NODES, MAX_SINGLE_STRING_BYTES, parse_bounded_json},
     model::ModelFailure,
-    rhai_guard::{MAX_JSON_NODES, MAX_SINGLE_STRING_BYTES, parse_bounded_json},
 };
 use serde_json::{Value, json};
 
@@ -397,7 +397,7 @@ mod tests {
         assert!(unbound.validate().is_err());
     }
     fn protocol(codec: Option<NativeCodec>) -> Protocol {
-        let common = include_str!("../../../../../modules/models/messages/common.rhai");
+        let common = include_str!("../../../../../modules/models/chat-completions/common.rhai");
         let wire = include_str!("../../../../../modules/models/messages/messages.rhai");
         Protocol {
             source: format!("{common}\n{wire}\n"),

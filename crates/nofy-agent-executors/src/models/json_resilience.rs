@@ -3,33 +3,20 @@
 //! lexical repair, strict tool schemas, or fallback retries) live in protocol
 //! modules, never hardcoded in the Rust transport.
 use crate::models::count_encoded;
-use nofy_agent_runtime::rhai_guard::{self, MAX_JSON_NODES, MemoryGuard};
+use nofy_agent_runtime::bounded_json::{self, AllocationGuard, MAX_JSON_NODES};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
 const MAX_STRICT_DEPTH: usize = 32;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ParseDetail {
-    pub message: String,
-    pub line: u64,
-    pub column: u64,
-    pub is_limit: bool,
-}
+pub(crate) use bounded_json::BoundedJsonError as ParseDetail;
 
 pub(crate) fn parse_detailed_guarded(
     text: &str,
     max_bytes: usize,
-    guard: Option<&MemoryGuard>,
+    guard: Option<&dyn AllocationGuard>,
 ) -> Result<Value, ParseDetail> {
-    rhai_guard::parse_bounded_json(text, max_bytes, MAX_JSON_NODES, guard).map_err(|err| {
-        ParseDetail {
-            message: err.message,
-            line: err.line,
-            column: err.column,
-            is_limit: err.is_limit,
-        }
-    })
+    bounded_json::parse_bounded_json(text, max_bytes, MAX_JSON_NODES, guard)
 }
 
 #[cfg(test)]
@@ -147,9 +134,9 @@ pub(crate) fn split_concatenated_guarded(
     text: &str,
     max_bytes: usize,
     max_items: usize,
-    guard: Option<&MemoryGuard>,
+    guard: Option<&dyn AllocationGuard>,
 ) -> Vec<Value> {
-    rhai_guard::parse_bounded_json_objects(text, max_bytes, MAX_JSON_NODES, max_items, guard)
+    bounded_json::parse_bounded_json_objects(text, max_bytes, MAX_JSON_NODES, max_items, guard)
 }
 
 #[cfg(test)]

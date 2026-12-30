@@ -2,8 +2,8 @@
 use crate::models::{count_encoded_size, encoded, failure};
 use nofy_agent_runtime::{
     Error,
+    bounded_json::{MAX_JSON_NODES, MAX_SINGLE_STRING_BYTES},
     model::ModelFailure,
-    rhai_guard::{MAX_JSON_NODES, MAX_SINGLE_STRING_BYTES},
 };
 use serde_json::{Map, Value};
 pub(super) type Result<T> = std::result::Result<T, Error>;
