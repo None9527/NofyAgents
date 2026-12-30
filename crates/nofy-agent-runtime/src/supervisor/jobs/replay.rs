@@ -18,7 +18,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
         context: &RunContext,
         lease: &Lease,
         cancellation: Option<&ChildCancelResumeCommand>,
-    ) -> Result<Option<RunOutcome>, Error> {
+    ) -> Result<Option<RunOutcome>, crate::controllers::ControlPreflightError> {
         let result = self
             .store
             .closed_job_outcome(
@@ -38,9 +38,12 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
             || input.reconciled.is_some()
             || (input.retry_model.is_some() && input.resume_cancel_through.is_some())
         {
-            return Err(Error::Checkpoint(
-                "closed job accepts cached resume or an already accepted control command".into(),
-            ));
+            return Err(
+                crate::controllers::ControlPreflightError::rejected_checkpoint(
+                    "closed job accepts cached resume or an already accepted control command"
+                        .into(),
+                ),
+            );
         }
         let guarded = Arc::new(self.store.fenced_state(lease)?);
         let controllers = crate::controllers::ControllerBinding::new(
@@ -49,7 +52,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
             context,
         );
         if let Some(command) = &input.retry_model {
-            let child = controllers.accepted(command).await?;
+            let child = controllers.accepted_preflight(command).await?;
             let accepted = if command.ticket.run_id == context.run_id
                 && command.ticket.thread_id == context.thread_id
             {
@@ -64,17 +67,21 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
                 child
             };
             if !accepted {
-                return Err(Error::Checkpoint(
-                    "closed job cannot accept a new model retry".into(),
-                ));
+                return Err(
+                    crate::controllers::ControlPreflightError::rejected_checkpoint(
+                        "closed job cannot accept a new model retry".into(),
+                    ),
+                );
             }
         }
         if let Some(command) = cancellation
             && !controllers.accepted_cancel(command).await?
         {
-            return Err(Error::Checkpoint(
-                "closed job cannot accept a new cancel resume".into(),
-            ));
+            return Err(
+                crate::controllers::ControlPreflightError::rejected_checkpoint(
+                    "closed job cannot accept a new cancel resume".into(),
+                ),
+            );
         }
         if let Some(through) = input.resume_cancel_through {
             use crate::mailbox::InputInbox;

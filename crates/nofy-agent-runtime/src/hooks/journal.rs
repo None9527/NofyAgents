@@ -327,12 +327,12 @@ impl HookJournal {
         &self,
         route: &crate::controllers::HookRoute,
         key: &str,
-    ) -> Result<(), Error> {
-        let cp = self
-            .store
-            .load(key)
-            .await?
-            .ok_or_else(|| Error::Checkpoint("workflow Hook source intent missing".into()))?;
+    ) -> Result<(), crate::controllers::ControlPreflightError> {
+        let cp = self.store.load(key).await?.ok_or_else(|| {
+            crate::controllers::ControlPreflightError::rejected_checkpoint(
+                "workflow Hook source intent missing".into(),
+            )
+        })?;
         let saved: Saved =
             serde_json::from_value(cp.state.data).map_err(|e| Error::Checkpoint(e.to_string()))?;
         if cp.version != 1
@@ -347,9 +347,11 @@ impl HookJournal {
                     .as_ref()
                     .is_some_and(|decision| !matches!(decision, HookDecision::Pause { .. })))
         {
-            return Err(Error::Checkpoint(
-                "workflow Hook source is complete, reconciled, or changed".into(),
-            ));
+            return Err(
+                crate::controllers::ControlPreflightError::rejected_checkpoint(
+                    "workflow Hook source is complete, reconciled, or changed".into(),
+                ),
+            );
         }
         Ok(())
     }

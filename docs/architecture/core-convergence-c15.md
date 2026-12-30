@@ -74,3 +74,12 @@ merging materially different semantics solely to hit a line-count target.
 - Across all changed Rust files, raw lines 10015 -> 9931 (net -84, including
   new tests and helpers); scanned production nonblank lines 7430 -> 7199
   (net -231). No production modules or user-facing behavior are deleted.
+
+## Subsequent independent audit
+
+The acceptance above is the original C15 candidate before the independent
+swarm audit; it must not be mistaken for the final amended-candidate test
+count. See [audit convergence roadmap and witnessed acceptance](audit-convergence-roadmap.md)
+for the failure reproduction, corrective authority/cache/FS/task changes,
+the descendant control transaction, and the measured exit gates for the
+remaining C16/C17/context work.

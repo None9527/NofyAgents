@@ -81,7 +81,11 @@ paths, not measured e2e bottlenecks.
    1025+ ordered peer reports, 1/10/100 MiB parent history, and simultaneous
    children. Test mid-flight cancel, restart, branching, same-ID conflicts and
    ack uncertainty. Report complete task/result graph, model requests, clone and
-   serialization bytes, DB write/read bytes, latency P50/P95, RSS, outcomes.
+   serialization bytes, DB write/read bytes, latency P50/P95, RSS, outcomes. Start with a no-model
+   Board fixture at 128/256 messages of 16 KiB each: estimated cumulative
+   logical payload copies are 129/514 MiB versus final useful payload 2/4 MiB
+   (arithmetic estimate, not measured disk traffic). Instrument serialization,
+   lock hold time and actual DB/WAL bytes separately.
 2. Reuse single authority and proven immutable history/request identity;
    append task/message mutation records with exact CAS and retention references.
    Child snapshots become immutable refs to exact original evidence; no loss
@@ -91,7 +95,10 @@ paths, not measured e2e bottlenecks.
    caps only once the data plane can sustain actual scale, not by raising them.
 3. At a safe point batch ready authorized peer reports in cursor order; maintain
    exact delivery, user steering and approval priority. No semantic regex
-   filtering or hiding errors. Independent assertions on effect/result identity,
+   filtering or hiding errors. Automatic delivery advances the recipient
+   checkpoint's consumer cursor; manual reads do not acknowledge consumption.
+   Check restart before/after recipient checkpoint, send revocation, and
+   lost commit ACK with same-ID replay. Independent assertions on effect/result identity,
    order, delivery, failure recovery and model task success.
 
 Exit: same logical work/evidence and fault cases, no duplicate physical effects,
@@ -210,3 +217,102 @@ Use the existing authority and native transaction, not a new journal/table:
 
 Implementation is intentionally gated on the first batch's full regression:
 do not mix partial cross-backend redesign with currently unverified edits.
+
+### Implementation and witnessed acceptance (local WSL, 2026-12-31)
+
+The initial convergence candidate was `06583703`. The first audited
+correctness batch was committed locally as `c3aac83f`; it did not include
+the descendant-control transaction changes. Seven deliberately adverse
+fixtures had failed on the old source: three receipt/identity/FIFO fixtures,
+two high/low compile-cache identity fixtures, an unopened-reader FIFO
+fixture, and cancellation while an attached task admission was awaiting
+persistence. Each passed after its own repair. An initial integrated run
+also exposed five real existing recovery-contract regressions from enforcing
+public Running admission on an internal exact historical evidence replay;
+the internal reactivation now validates the exact persisted old receipt,
+rather than weakening the public admission contract. Targeted Runtime
+recovery (134 passes), actual Host HTTP recovery and actual daemon SIGKILL
+recovery passed before the first commit.
+
+A2 subsequently replaced speculative mutation and receipt restoration with
+pure PreparedControl plus the same authority's atomic begin. It retains
+explicit read-only accessors for a third-party backend to implement the
+contract; unsupported backends fail closed. The normal result settlement
+and independent command settlement recheck action identity and FIFO under
+the native transaction. An administrative Abandon still owns its separate
+priority lane; older closed roots can settle their own pending action
+without reacquiring a new root's authority. No storage schema or second
+journal was introduced.
+
+A second independent audit exposed two related cases: an unavailable
+preflight read could be permanently settled as a semantic rejection, and
+an unknown post-admission cancellation ACK was mislabeled as a failed
+Agent execution. The latter was reproduced against the first A2 source
+(actual test saw `failed` instead of the required `running`). The
+descendant-control preflight now distinguishes a proven rejection from
+indeterminate authority/evidence failure with a private typed result.
+The latter remains pending; accepted grant and exact command can resume,
+including after controller evidence becomes unreadable and is restored.
+No text matching of Error strings is used. A successful native exact
+pending-cancel absence is represented as false; DB/lease/codec failure
+is an error. Ordinary root-only model retry still uses existing model
+recovery semantics. The preflight reads are protected by exclusive root
+lease discipline; the transaction grants the controller CAS, root, input
+proof and job status together, not all arbitrary descendant read evidence
+in one snapshot. Any future concurrent writer using the same root lease
+must preserve that invariant or add explicit evidence revision validation.
+
+Observed on the final control source before final integration:
+12 child-cancel + 19 child-retry + 67 deterministic + 9 durable +
+21 jobs + 8 model-recovery = 136 passed, zero failed. This includes
+rejection with independent finished receipts, exact replay, SQLite trigger
+rollback and reopening with no duplicate effect, and lost cancellation
+ACK plus temporarily unreadable journal recovery. The native raw SQLite
+contract also passed, covering identity, stale lease, initialized proof,
+controller CAS and no-write replay, ordinary/coupled settlement FIFO,
+Abandon priority, and legal independent settlement of an older closed
+root. Its shared PostgreSQL/MySQL tests are compiled but ignored locally;
+the real storage CI now explicitly runs both. The first A2 live build
+passed 98 Host HTTP and 33 daemon/server regression tests (131 total),
+including five actual process-crash reconciliation tests. That build
+precedes the final preflight/ACK classification fix; do not count it as
+the final complete integrated gate.
+
+No external push or main update has been made. The final gate is a clean
+local whole-stage checkpoint only after its actual completion; real
+three-platform and network-storage CI remain separate remote acceptance
+under explicit push authorization.
+
+#### Final local gate
+
+The final nine-crate all-feature no-fail-fast run finished all 124 test
+suites. It produced 1,734 passes, one failing Runtime library fixture, and
+109 explicit ignores (exit 101). The sole failure was the Human decision
+fixture passing both a malformed root record and forged action digest and
+assuming a particular rejection order. The new action identity check
+correctly rejected the forged digest first. The revised fixture independently
+asserts all three rejection invariants (root status shape, root/action
+outcome correspondence, action identity), then uses a genuine SQLite trigger
+to fail **after** valid root/job writes and at the final action receipt,
+proving rollback. It retains the real reopen and exactly-once file effect
+checks. No production code changed in that correction.
+
+The strengthened individual test passed, then the entire Runtime library
+was rerun: 219 passes, zero failures, 33 ignored, exit 0. Replacing only
+that unchanged-implementation suite in the nine-crate results gives
+**1,735 passes / 0 failures / 109 ignored across 124 suites** (not one
+uninterrupted all-green invocation). Server HTTP alone passed all 107,
+including the slow real workspace/process tests; actual daemon crash
+reconciliation and all remaining suites completed. The separate independent
+native SDK consumer passed 1/1 and its normal graph contains no Rhai, fs2,
+or database drivers. All-workspace/all-target/all-feature strict Clippy,
+repeated Runtime strict Clippy, format, contract, framework boundaries,
+lint ratchets, module sync, platform welds, SQLite journal checks, and
+format-blind-spot checks passed. Network-only test compilation, bare
+Runtime and network+workflow compilation succeeded. Existing
+feature-specific warnings are not claimed to be a warning-free lean build.
+
+The 109 ignored tests are not passes. Native PostgreSQL/MySQL and Windows/
+macOS still require the next CI run of this exact candidate. Keep the
+first rejected run and separate replacement suite as evidence; no score
+rewriting or weakening of assertions.

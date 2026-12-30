@@ -555,6 +555,12 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
                     cached_outcome,
                 )))
             }
+            // The control branch itself performs no mutations here; errors
+            // are from authority/closed-state reads. Leave an original
+            // unacknowledged control pending instead of fabricating rejection.
+            Err(error) if matches!(&current.action.command, RunCommand::Control { .. }) => {
+                return Err(error);
+            }
             Err(error) => crate::supervisor::execution::ManagedActionExecution::Unsettled(
                 Box::new(Err(error)),
             ),
@@ -581,6 +587,48 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
 }
 
 impl SqliteStore {
+    pub(in crate::supervisor) fn claim_action_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        proof: &Lease,
+        id: &str,
+    ) -> Result<crate::runtime_contract::ActionClaim, Error> {
+        let current = read(tx, id)?
+            .ok_or_else(|| Error::Checkpoint("management command disappeared".into()))?;
+        let (job_state, thread): (String, String) = tx
+            .query_row(
+                "SELECT status, thread_key FROM agent_runtime_jobs WHERE run_id = ?1",
+                [&current.action.run_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(db_error)?;
+        if thread != proof.key {
+            return Err(Error::Checkpoint(
+                "management command lease belongs to another thread".into(),
+            ));
+        }
+        if current.finished {
+            return Ok(crate::runtime_contract::ActionClaim {
+                record: current,
+                job_closed: false,
+            });
+        }
+        let earlier: bool = tx
+            .query_row(
+                EARLIER_PENDING_ACTION_SQL,
+                params![current.action.run_id, current.sequence],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        if earlier {
+            return Err(Error::Checkpoint(
+                "earlier management command is pending".into(),
+            ));
+        }
+        Ok(crate::runtime_contract::ActionClaim {
+            record: current,
+            job_closed: job_state == "closed",
+        })
+    }
     pub(in crate::supervisor) async fn claim_action_native(
         &self,
         proof: &Lease,
@@ -589,42 +637,11 @@ impl SqliteStore {
         let id = command_id.to_owned();
         let check = proof.clone();
         let clock = self.clock.clone();
-        let (record, job_closed) = self
-            .transaction(move |tx| {
-                check_lease(tx, &check, clock.now_ms())?;
-                let current = read(tx, &id)?
-                    .ok_or_else(|| Error::Checkpoint("management command disappeared".into()))?;
-                let (job_state, thread): (String, String) = tx
-                    .query_row(
-                        "SELECT status, thread_key FROM agent_runtime_jobs WHERE run_id = ?1",
-                        [&current.action.run_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .map_err(db_error)?;
-                if thread != check.key {
-                    return Err(Error::Checkpoint(
-                        "management command lease belongs to another thread".into(),
-                    ));
-                }
-                if current.finished {
-                    return Ok((current, false));
-                }
-                let earlier: bool = tx
-                    .query_row(
-                        EARLIER_PENDING_ACTION_SQL,
-                        params![current.action.run_id, current.sequence],
-                        |r| r.get(0),
-                    )
-                    .map_err(db_error)?;
-                if earlier {
-                    return Err(Error::Checkpoint(
-                        "earlier management command is pending".into(),
-                    ));
-                }
-                Ok((current, job_state == "closed"))
-            })
-            .await?;
-        Ok(crate::runtime_contract::ActionClaim { record, job_closed })
+        self.transaction(move |tx| {
+            check_lease(tx, &check, clock.now_ms())?;
+            Self::claim_action_in_tx(tx, &check, &id)
+        })
+        .await
     }
     pub(in crate::supervisor) async fn settle_action_native(
         &self,
@@ -636,7 +653,10 @@ impl SqliteStore {
         let clock = self.clock.clone();
         self.transaction(move |tx| {
             check_lease(tx, &check, clock.now_ms())?;
-            settle_in_tx(tx, &action, &check, outcome)
+            Self::claim_action_in_tx(tx, &check, &action.command_id)?;
+            let settled = settle_in_tx(tx, &action, &check, outcome)?;
+            check_lease(tx, &check, clock.now_ms())?;
+            Ok(settled)
         })
         .await
     }

@@ -549,6 +549,20 @@ impl RecoveryLifecycle for SqliteStore {
         address: &crate::mailbox::InputAddress,
         through: u64,
     ) -> Result<(), Error> {
+        if self.pending_cancel_matches(proof, address, through).await? {
+            Ok(())
+        } else {
+            Err(Error::Checkpoint(
+                "cancel resume cursor is unknown or already acknowledged".into(),
+            ))
+        }
+    }
+    async fn pending_cancel_matches(
+        &self,
+        proof: &Lease,
+        address: &crate::mailbox::InputAddress,
+        through: u64,
+    ) -> Result<bool, Error> {
         let (lease, key, root) = (proof.clone(), address.key()?, address.root_run_id.clone());
         let clock = self.clock.clone();
         self.transaction(move |tx| {
@@ -564,12 +578,8 @@ impl RecoveryLifecycle for SqliteStore {
                     |r| r.get(0),
                 )
                 .map_err(db_error)?;
-            if !exists {
-                return Err(Error::Checkpoint(
-                    "cancel resume cursor is unknown or already acknowledged".into(),
-                ));
-            }
-            Ok(())
+            check_lease(tx, &lease, clock.now_ms())?;
+            Ok(exists)
         })
         .await
     }

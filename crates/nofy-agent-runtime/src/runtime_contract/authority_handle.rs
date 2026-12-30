@@ -378,6 +378,15 @@ impl $($generics)* RunLifecycle for $target {
     ) -> Result<String, Error> {
         RunLifecycle::begin_execution(self.0.as_ref(), proof, record, resume).await
     }
+    async fn begin_controlled_execution(
+        &self,
+        proof: &Self::Proof,
+        record: ExecutionRecord,
+        control: PreparedControl,
+        action: Option<ActionReceiptIdentity>,
+    ) -> Result<String, Error> {
+        RunLifecycle::begin_controlled_execution(self.0.as_ref(), proof, record, control, action).await
+    }
     async fn finish_execution(
         &self,
         proof: &Self::Proof,
@@ -802,6 +811,14 @@ impl $($generics)* RecoveryLifecycle for $target {
         through: u64,
     ) -> Result<(), crate::Error> {
         RecoveryLifecycle::validate_pending_cancel(self.0.as_ref(), proof, address, through).await
+    }
+    async fn pending_cancel_matches(
+        &self,
+        proof: &Self::Proof,
+        address: &crate::mailbox::InputAddress,
+        through: u64,
+    ) -> Result<bool, crate::Error> {
+        RecoveryLifecycle::pending_cancel_matches(self.0.as_ref(), proof, address, through).await
     }
     async fn list_hook_recovery(
         &self,

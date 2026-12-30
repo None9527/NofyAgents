@@ -478,6 +478,11 @@ impl SqliteStore {
                 .map_err(db_error)?;
             let old: ExecutionRecord = serde_json::from_str(&old).map_err(db_error)?;
             crate::runtime_contract::validate_same_execution_identity(&old, &record)?;
+            if let Some((identity, outcome)) = action.as_ref() {
+                let claim = Self::claim_action_in_tx(tx, &lease, &identity.command_id)?;
+                crate::runtime_contract::validate_action_receipt(&record, identity, &claim.record)?;
+                crate::runtime_contract::validate_action_outcome(&record, outcome)?;
+            }
             if jobs::finish(tx, &lease, &old, &record, now)? {
                 // Exact terminal replay is a read of frozen history, not a new receipt.
                 crate::runtime_contract::validate_finished_run_status(&record)?;
@@ -777,6 +782,66 @@ impl RunLifecycle for SqliteStore {
         resume: bool,
     ) -> Result<String, Error> {
         self.begin_run(proof, record, resume).await
+    }
+    async fn begin_controlled_execution(
+        &self,
+        proof: &Lease,
+        record: ExecutionRecord,
+        control: crate::runtime_contract::PreparedControl,
+        action: Option<ActionReceiptIdentity>,
+    ) -> Result<String, Error> {
+        crate::runtime_contract::validate_run_admission(&record, &proof.key)?;
+        let lease = proof.clone();
+        let clock = self.clock.clone();
+        self.transaction(move |tx| {
+            check_supervised_root(tx, &lease, &record.run_id, clock.now_ms())?;
+            jobs::ensure_thread_open(tx, &lease.key)?;
+            let old: String = tx
+                .query_row(
+                    "SELECT payload FROM agent_runtime_runs WHERE id=?1 AND thread_key=?2",
+                    params![record.run_id, lease.key],
+                    |r| r.get(0),
+                )
+                .map_err(db_error)?;
+            let old = serde_json::from_str(&old).map_err(db_error)?;
+            crate::runtime_contract::validate_same_execution_identity(&old, &record)?;
+            if let Some(identity) = action.as_ref() {
+                let claim = Self::claim_action_in_tx(tx, &lease, &identity.command_id)?;
+                control.validate_action(&record, identity, &claim.record)?;
+            }
+            Self::acknowledge_controlled_job_in_tx(tx, &lease, &record)?;
+            let journal: Option<(u64, String)> = tx
+                .query_row(
+                    "SELECT revision,payload FROM agent_runtime_checkpoints WHERE key=?1",
+                    [&control.key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(db_error)?;
+            let journal = journal
+                .map(|(revision, p)| {
+                    let cp = crate::durable::decode_checkpoint_payload(tx, &control.key, &p)?;
+                    if cp.revision != revision {
+                        return Err(Error::Checkpoint(
+                            "controller checkpoint revision mismatch".into(),
+                        ));
+                    }
+                    Ok(cp)
+                })
+                .transpose()?;
+            control.validate(&record, journal.as_ref())?;
+            if let Some(next) = control.next {
+                crate::durable::save_full_checkpoint(
+                    tx,
+                    &control.key,
+                    control.expected_revision,
+                    next,
+                    Some(lease.checkpoint_epoch()),
+                )?;
+            }
+            begin_run_in_tx(tx, &lease, record, true, clock.as_ref())
+        })
+        .await
     }
     async fn finish_execution(&self, proof: &Lease, record: ExecutionRecord) -> Result<(), Error> {
         self.finish_run(proof, record).await

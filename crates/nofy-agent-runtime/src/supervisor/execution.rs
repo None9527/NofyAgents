@@ -219,6 +219,15 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
         action_settler: Option<ActionReceiptIdentity>,
         lease_lost: CancellationToken,
     ) -> Result<ManagedActionExecution, Error> {
+        // A control grant and its run admission commit together. Any error
+        // after starting that transaction must leave the command pending.
+        use crate::controllers::ControlPreflightError;
+        let is_control = input.retry_model.is_some()
+            || context
+                .capabilities
+                .get::<child_retry::PendingChildCancel>()
+                .is_some();
+        let mut control_admission_started = false;
         let setup = async {
             let approval_mode = self
                 .store
@@ -240,9 +249,9 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
                     || command.ticket.thread_id != context.thread_id
             });
             if descendant_retry && (!input.resume || input.reconciled.is_some()) {
-                return Err(Error::Composition(
+                return Err(ControlPreflightError::Rejected(Error::Composition(
                     "child model retry requires exclusive explicit resume".into(),
-                ));
+                )));
             }
             if cancel_request.is_some()
                 && (!input.resume
@@ -250,9 +259,9 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
                     || input.reconciled.is_some()
                     || input.resume_cancel_through.is_some())
             {
-                return Err(Error::Composition(
+                return Err(ControlPreflightError::Rejected(Error::Composition(
                     "descendant cancel resume requires an exclusive control command".into(),
-                ));
+                )));
             }
             if let Some(outcome) = self
                 .closed_job(compiled, &input, &context, lease, cancel_request.as_ref())
@@ -260,13 +269,51 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
             {
                 return Ok(Err(outcome));
             }
-            let previous_record = if input.retry_model.is_some() || cancel_request.is_some() {
-                self.store.execution_record(&context.run_id).await?
-            } else {
-                None
-            };
+            // Pure controller preflight precedes initialized ACK, policy
+            // changes, and begin. A rejected command preserves the old root.
+            let guarded = Arc::new(self.store.fenced_state(lease)?);
+            let controllers = crate::controllers::ControllerBinding::new(
+                guarded.clone(),
+                compiled.agent.composition_identity(),
+                &context,
+            );
+            let mut prepared_control = None;
+            if let Some(command) = input.retry_model.as_ref() {
+                controllers.accepted_preflight(command).await?;
+                if descendant_retry {
+                    prepared_control = Some(
+                        self.prepare_child_retry(
+                            compiled,
+                            &context,
+                            command,
+                            &controllers,
+                            guarded.clone(),
+                        )
+                        .await?,
+                    );
+                    input.retry_model = None;
+                }
+            }
+            if let Some(command) = &cancel_request {
+                prepared_control = Some(
+                    self.prepare_child_cancel(
+                        compiled,
+                        &context,
+                        command,
+                        &controllers,
+                        guarded.clone(),
+                    )
+                    .await?,
+                );
+            }
             let submission = self
-                .attach_job(compiled, &input, &mut context, lease)
+                .attach_job(
+                    compiled,
+                    &input,
+                    &mut context,
+                    lease,
+                    prepared_control.is_some(),
+                )
                 .await?;
             self.prepare_session_policy(&context.run_id, self.session_registry.as_deref())
                 .await?;
@@ -290,18 +337,29 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
                         Error::Checkpoint("execution resource binding missing".into())
                     })?;
                 if &job.digest != hash {
-                    return Err(Error::Checkpoint(
-                        "execution resource binding changed".into(),
-                    ));
+                    return Err(
+                        Error::Checkpoint("execution resource binding changed".into()).into(),
+                    );
                 }
                 job.submission.resource_depth()
             } else {
                 0
             };
-            let ledger_root_run_id = self
-                .store
-                .begin_execution(lease, record.clone(), input.resume)
-                .await?;
+            let ledger_root_run_id = if let Some(control) = prepared_control {
+                control_admission_started = true;
+                self.store
+                    .begin_controlled_execution(
+                        lease,
+                        record.clone(),
+                        control,
+                        action_settler.clone(),
+                    )
+                    .await?
+            } else {
+                self.store
+                    .begin_execution(lease, record.clone(), input.resume)
+                    .await?
+            };
             let identity = SupervisedIdentity {
                 run_id: context.run_id.clone(),
                 lease: lease.clone(),
@@ -335,41 +393,43 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
                 .capabilities
                 .insert(crate::composition::ChildObserverBinding(observer));
             Ok(Ok((
-                cancel_request,
-                previous_record,
                 record,
                 ledger_root_run_id,
                 resource_depth,
                 event_sink,
+                guarded,
+                controllers,
             )))
         }
         .await;
-        let (
-            cancel_request,
-            previous_record,
-            mut record,
-            ledger_root_run_id,
-            resource_depth,
-            event_sink,
-        ) = match setup {
-            Ok(Ok(parts)) => parts,
-            Ok(Err(closed_outcome)) => {
-                return Ok(ManagedActionExecution::Unsettled(Box::new(Ok(
-                    closed_outcome,
-                ))));
-            }
-            Err(error) => {
-                if lease_lost.is_cancelled() {
-                    return Err(Error::Checkpoint("lease fence lost or expired".into()));
+        let (mut record, ledger_root_run_id, resource_depth, event_sink, guarded, controllers) =
+            match setup {
+                Ok(Ok(parts)) => parts,
+                Ok(Err(closed_outcome)) => {
+                    return Ok(ManagedActionExecution::Unsettled(Box::new(Ok(
+                        closed_outcome,
+                    ))));
                 }
-                return Ok(ManagedActionExecution::Unsettled(Box::new(Err(error))));
-            }
-        };
+                Err(error) => {
+                    if lease_lost.is_cancelled() {
+                        return Err(Error::Checkpoint("lease fence lost or expired".into()));
+                    }
+                    // A read/authority failure cannot prove rejection. Never
+                    // settle a control whose original admission may have committed.
+                    if control_admission_started
+                        || (is_control && matches!(&error, ControlPreflightError::Pending(_)))
+                    {
+                        return Err(error.into_error());
+                    }
+                    return Ok(ManagedActionExecution::Unsettled(Box::new(Err(
+                        error.into_error()
+                    ))));
+                }
+            };
         context.cancel = context.cancel.child_token();
         context
             .capabilities
             .insert(crate::tasks::LeaseLost(lease_lost.clone()));
-        let guarded = Arc::new(self.store.fenced_state(lease)?);
         context
             .capabilities
             .insert(crate::hooks::primitive::NativeControl::new(
@@ -388,62 +448,6 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
                 resource_depth,
                 store: guarded.clone(),
             });
-        let controllers = crate::controllers::ControllerBinding::new(
-            guarded.clone(),
-            compiled.agent.composition_identity(),
-            &context,
-        );
-        let accepted = async {
-            if let Some(command) = input.retry_model.as_ref() {
-                controllers.accepted(command).await?;
-                if command.ticket.run_id != context.run_id
-                    || command.ticket.thread_id != context.thread_id
-                {
-                    self.authorize_child_retry(
-                        compiled,
-                        &context,
-                        command,
-                        &controllers,
-                        guarded.clone(),
-                    )
-                    .await?;
-                    input.retry_model = None;
-                }
-            }
-            if let Some(command) = &cancel_request {
-                self.authorize_child_cancel(
-                    compiled,
-                    &context,
-                    command,
-                    &controllers,
-                    guarded.clone(),
-                )
-                .await?;
-            }
-            Ok::<(), Error>(())
-        }
-        .await;
-        if let Err(error) = accepted {
-            if lease_lost.is_cancelled() {
-                return Err(Error::Checkpoint("lease fence lost or expired".into()));
-            }
-            if let Some(previous) = previous_record {
-                if let Some(settler) = action_settler {
-                    let settled = self
-                        .store
-                        .finish_execution_with_action(
-                            lease,
-                            previous,
-                            settler,
-                            Err(error.to_string()),
-                        )
-                        .await?;
-                    return Ok(ManagedActionExecution::Settled(Box::new(settled)));
-                }
-                self.store.finish_execution(lease, previous).await?;
-            }
-            return Ok(ManagedActionExecution::Unsettled(Box::new(Err(error))));
-        }
         use crate::mailbox::InputInbox;
         let acknowledgments = async {
             for cancellation in controllers.cancel_inputs().await? {
@@ -455,6 +459,11 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
         }
         .await;
         if let Err(error) = acknowledgments {
+            // A committed control grant remains usable. An ACK error is not
+            // proof of an actual Agent execution failure.
+            if control_admission_started {
+                return Err(error);
+            }
             record.status = "failed".into();
             record.error = Some(error.to_string());
             self.store.finish_execution(lease, record).await?;

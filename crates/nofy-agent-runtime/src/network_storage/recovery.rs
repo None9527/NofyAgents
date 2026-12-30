@@ -354,6 +354,21 @@ impl NetworkRuntimeCore {
         address: &InputAddress,
         through: u64,
     ) -> Result<(), Error> {
+        if self
+            .pending_cancel_matches_native(proof, address, through)
+            .await?
+        {
+            Ok(())
+        } else {
+            Err(invalid("cancel resume cursor unknown or acknowledged"))
+        }
+    }
+    async fn pending_cancel_matches_native(
+        &self,
+        proof: &Lease,
+        address: &InputAddress,
+        through: u64,
+    ) -> Result<bool, Error> {
         let mut tx = self.begin().await?;
         self.check_root(&mut tx, proof, &address.root_run_id)
             .await?;
@@ -375,8 +390,12 @@ impl NetworkRuntimeCore {
             .bind(i64::try_from(through).map_err(|_| invalid("invalid cancel cursor"))?)
             .fetch_optional(&mut *tx)
             .await
-            .map_err(db_error)?
-            .ok_or_else(|| invalid("cancel resume cursor unknown or acknowledged"))?;
+            .map_err(db_error)?;
+        let Some(row) = row else {
+            self.check_lease(&mut tx, proof).await?;
+            tx.commit().await?;
+            return Ok(false);
+        };
         if row
             .try_get::<Option<String>, _>("address_key")
             .map_err(db_error)?
@@ -387,7 +406,8 @@ impl NetworkRuntimeCore {
             return Err(invalid("cancel resume cursor identity changed"));
         }
         self.check_lease(&mut tx, proof).await?;
-        tx.commit().await
+        tx.commit().await?;
+        Ok(true)
     }
     pub async fn root_recovery_target(
         &self,
@@ -623,6 +643,15 @@ impl RecoveryLifecycle for NetworkRuntimeCore {
         through: u64,
     ) -> Result<(), crate::Error> {
         NetworkRuntimeCore::validate_pending_cancel(self, proof, address, through).await
+    }
+    async fn pending_cancel_matches(
+        &self,
+        proof: &Lease,
+        address: &crate::mailbox::InputAddress,
+        through: u64,
+    ) -> Result<bool, crate::Error> {
+        self.pending_cancel_matches_native(proof, address, through)
+            .await
     }
     async fn list_hook_recovery(
         &self,

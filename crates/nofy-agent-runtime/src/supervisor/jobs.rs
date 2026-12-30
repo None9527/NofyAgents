@@ -255,6 +255,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
         input: &RunInput,
         context: &mut RunContext,
         lease: &Lease,
+        defer_initial_ack: bool,
     ) -> Result<Option<String>, Error> {
         let Some(job) = self.store.load_fenced_job(lease, &context.run_id).await? else {
             return Ok(None);
@@ -303,7 +304,9 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
             saved,
             proof,
         });
-        if initialized {
+        // A prepared descendant control admits the initialized input and
+        // controller checkpoint atomically inside the existing authority.
+        if initialized && !defer_initial_ack {
             receipt.acknowledge().await?;
         }
         context.capabilities.insert(InitialInputBinding(receipt));

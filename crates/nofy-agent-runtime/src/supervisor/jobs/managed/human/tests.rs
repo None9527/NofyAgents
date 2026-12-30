@@ -113,39 +113,47 @@ async fn accepted_human_decision_and_lost_final_action_ack_replay_without_repeat
         )
         .await
         .unwrap();
-    // Fail the final receipt after tentative run/job writes; all must roll back.
-    use crate::runtime_contract::{ActionReceiptIdentity, RunLifecycle};
+    use crate::runtime_contract::{ActionReceiptIdentity, RunLifecycle, managed_action_digest};
     let original = store.execution_record("root").await.unwrap().unwrap();
     let original_job = store.execution_job("root").await.unwrap().unwrap();
     let mut failed = original.clone();
     failed.status = "failed".into();
     failed.error = Some("injected action settlement".into());
-    // A failed record cannot also carry the preceding paused outcome. Check
-    // the new shared write invariant, then inject the original *later* receipt
-    // failure with a valid terminal shape so its rollback assertions still run.
+    // Isolate each invariant: a forged action digest must not mask the
+    // malformed new root, and a valid digest must not authorize mismatched
+    // action/root outcomes. Both independent errors must remain observable.
+    let invalid = store
+        .finish_execution(&lease, failed.clone())
+        .await
+        .unwrap_err();
+    assert!(invalid.to_string().contains("run outcome/status mismatch"));
+    let identity = ActionReceiptIdentity {
+        root_run_id: "root".into(),
+        command_id: action.command_id.clone(),
+        request_digest: managed_action_digest(&action).unwrap(),
+    };
     let invalid = store
         .finish_execution_with_action(
             &lease,
             failed.clone(),
-            ActionReceiptIdentity {
-                root_run_id: "root".into(),
-                command_id: action.command_id.clone(),
-                request_digest: "bad-digest".into(),
-            },
+            identity.clone(),
             Err("injected action settlement".into()),
         )
         .await
         .unwrap_err();
-    assert!(invalid.to_string().contains("run outcome/status mismatch"));
+    assert!(
+        invalid
+            .to_string()
+            .contains("management outcome differs from terminal root receipt")
+    );
     failed.outcome = None;
     let err = store
         .finish_execution_with_action(
             &lease,
-            failed,
+            failed.clone(),
             ActionReceiptIdentity {
-                root_run_id: "root".into(),
-                command_id: action.command_id.clone(),
                 request_digest: "bad-digest".into(),
+                ..identity.clone()
             },
             Err("injected action settlement".into()),
         )
@@ -155,6 +163,22 @@ async fn accepted_human_decision_and_lost_final_action_ack_replay_without_repeat
         err.to_string()
             .contains("management command receipt changed")
     );
+    // A genuine late failure after validated root/job writes exercises
+    // transaction rollback rather than relying on validation order.
+    store.transaction(|tx| {
+        tx.execute_batch("CREATE TRIGGER fail_human_final_receipt BEFORE UPDATE OF result ON agent_runtime_commands WHEN NEW.scope = '' AND NEW.command_id = 'human-answer' AND OLD.result IS NULL AND NEW.result IS NOT NULL BEGIN SELECT RAISE(ABORT,'injected final receipt fault'); END;").map_err(db_error)?;
+        Ok(())
+    }).await.unwrap();
+    let err = store
+        .finish_execution_with_action(
+            &lease,
+            failed,
+            identity,
+            Err("injected action settlement".into()),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("injected final receipt fault"));
     assert_eq!(
         serde_json::to_value(store.execution_record("root").await.unwrap().unwrap()).unwrap(),
         serde_json::to_value(original).unwrap()
@@ -171,6 +195,14 @@ async fn accepted_human_decision_and_lost_final_action_ack_replay_without_repeat
             .unwrap()
             .finished
     );
+    store
+        .transaction(|tx| {
+            tx.execute_batch("DROP TRIGGER fail_human_final_receipt")
+                .map_err(db_error)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
     let wrong = store
         .acquire("unrelated-thread", "wrong", Duration::from_secs(30))
         .await

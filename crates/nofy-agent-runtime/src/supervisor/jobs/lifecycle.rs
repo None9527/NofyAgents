@@ -101,3 +101,48 @@ pub(in crate::supervisor) fn finish(
     .map_err(db_error)?;
     Ok(true)
 }
+
+impl SqliteStore {
+    pub(in crate::supervisor) fn acknowledge_controlled_job_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        lease: &Lease,
+        record: &ExecutionRecord,
+    ) -> Result<(), Error> {
+        let job = load(tx, &record.run_id)?;
+        let cp: Option<(u64, String)> = tx
+            .query_row(
+                "SELECT revision,payload FROM agent_runtime_checkpoints WHERE key=?1",
+                [&lease.key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let cp = cp
+            .map(|(revision, p)| {
+                let cp = crate::durable::decode_checkpoint_payload(tx, &lease.key, &p)?;
+                if cp.revision != revision {
+                    return Err(Error::Checkpoint(
+                        "controlled checkpoint revision mismatch".into(),
+                    ));
+                }
+                Ok(cp)
+            })
+            .transpose()?;
+        let proof = job
+            .as_ref()
+            .map(|(_, digest, saved, status)| {
+                Ok::<_, Error>((
+                    &saved.submission,
+                    digest.as_str(),
+                    JobStatus::from_storage(status)?,
+                ))
+            })
+            .transpose()?;
+        crate::runtime_contract::validate_controlled_checkpoint(record, cp.as_ref(), proof)?;
+        if job.is_some() {
+            tx.execute("UPDATE agent_runtime_jobs SET status='running' WHERE run_id=?1 AND status!='running'",
+                [&record.run_id]).map_err(db_error)?;
+        }
+        Ok(())
+    }
+}

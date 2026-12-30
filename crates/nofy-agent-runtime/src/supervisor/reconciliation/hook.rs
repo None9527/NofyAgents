@@ -79,7 +79,8 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
             store,
             super::super::child_retry::RecoveryMode::Effect,
         )
-        .await?;
+        .await
+        .map_err(crate::controllers::ControlPreflightError::into_error)?;
         Ok(())
     }
 

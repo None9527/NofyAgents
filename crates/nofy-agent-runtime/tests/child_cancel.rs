@@ -784,6 +784,7 @@ async fn invalid_recipient_cursor_or_command_body_preserves_the_previous_run_rec
         through: cursor,
     };
     let before = serde_json::to_value(store.execution_record("root").await.unwrap()).unwrap();
+    let before_job = serde_json::to_value(store.execution_job("root").await.unwrap()).unwrap();
     for variant in 0..7 {
         let mut invalid = command.clone();
         invalid.command_id = format!("invalid-{variant}");
@@ -801,7 +802,7 @@ async fn invalid_recipient_cursor_or_command_body_preserves_the_previous_run_rec
                 &supervisor,
                 &store,
                 &fixture,
-                RunControlCommand::ResumeChildCancel(invalid),
+                RunControlCommand::ResumeChildCancel(invalid.clone()),
             )
             .await
             .is_err()
@@ -810,6 +811,35 @@ async fn invalid_recipient_cursor_or_command_body_preserves_the_previous_run_rec
             serde_json::to_value(store.execution_record("root").await.unwrap()).unwrap(),
             before
         );
+        assert_eq!(
+            serde_json::to_value(store.execution_job("root").await.unwrap()).unwrap(),
+            before_job
+        );
+        if variant < 6 {
+            let receipt = store
+                .managed_action(&invalid.command_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(receipt.finished && receipt.error.is_some() && receipt.outcome.is_none());
+            let original = serde_json::to_value(&receipt).unwrap();
+            assert!(
+                control_root(
+                    &supervisor,
+                    &store,
+                    &fixture,
+                    RunControlCommand::ResumeChildCancel(invalid.clone())
+                )
+                .await
+                .is_err()
+            );
+            let replayed = store
+                .managed_action(&invalid.command_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(serde_json::to_value(replayed).unwrap(), original);
+        }
     }
     assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.requests.lock().unwrap().len(), 2);
@@ -847,6 +877,198 @@ async fn invalid_recipient_cursor_or_command_body_preserves_the_previous_run_rec
         serde_json::to_value(store.execution_record("root").await.unwrap()).unwrap(),
         complete
     );
+    assert_eq!(fixture.requests.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn controlled_begin_fault_rolls_back_root_job_and_controller_then_replays_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("runtime.db");
+    let store = SqliteStore::open(&path).unwrap();
+    let fixture = fixture(&store, "direct", None);
+    let (address, cursor) = cancelled_fixture(&store, &fixture).await;
+    let before = serde_json::to_value(store.execution_record("root").await.unwrap()).unwrap();
+    let before_job = serde_json::to_value(store.execution_job("root").await.unwrap()).unwrap();
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    let journal = || -> Vec<(String, i64, String)> {
+        let mut stmt = sql.prepare("SELECT key, revision, payload FROM agent_runtime_checkpoints WHERE key LIKE 'child-controls-v1:%' ORDER BY key").unwrap();
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let before_controller = journal();
+    sql.execute_batch("CREATE TRIGGER fail_controlled_begin BEFORE UPDATE ON agent_runtime_runs WHEN NEW.id = 'root' AND json_extract(NEW.payload,'$.status') = 'running' BEGIN SELECT RAISE(ABORT,'controlled begin fault'); END;").unwrap();
+    let command = ChildCancelResumeCommand {
+        command_id: "atomic-control".into(),
+        address,
+        through: cursor,
+    };
+    let supervisor = RunSupervisor::new(store.clone());
+    assert!(
+        control_root(
+            &supervisor,
+            &store,
+            &fixture,
+            RunControlCommand::ResumeChildCancel(command.clone())
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        serde_json::to_value(store.execution_record("root").await.unwrap()).unwrap(),
+        before
+    );
+    assert_eq!(
+        serde_json::to_value(store.execution_job("root").await.unwrap()).unwrap(),
+        before_job
+    );
+    assert_eq!(journal(), before_controller);
+    let pending = store
+        .managed_action(&command.command_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!pending.finished && pending.outcome.is_none() && pending.error.is_none());
+    assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.requests.lock().unwrap().len(), 2);
+    sql.execute_batch("DROP TRIGGER fail_controlled_begin")
+        .unwrap();
+    let reopened_store = SqliteStore::open(&path).unwrap();
+    let reopened = RunSupervisor::new(reopened_store.clone());
+    assert!(matches!(
+        control_root(
+            &reopened,
+            &reopened_store,
+            &fixture,
+            RunControlCommand::ResumeChildCancel(command.clone())
+        )
+        .await
+        .unwrap(),
+        RunOutcome::Completed { .. }
+    ));
+    let settled = reopened_store
+        .managed_action(&command.command_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(settled.finished && settled.outcome.is_some() && settled.error.is_none());
+    let accepted_controller = journal();
+    assert_ne!(accepted_controller, before_controller);
+    assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.requests.lock().unwrap().len(), 3);
+    control_root(
+        &reopened,
+        &reopened_store,
+        &fixture,
+        RunControlCommand::ResumeChildCancel(command),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.requests.lock().unwrap().len(), 3);
+    assert_eq!(journal(), accepted_controller);
+}
+
+#[tokio::test]
+async fn unreadable_controller_after_unknown_ack_leaves_original_control_pending() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("runtime.db");
+    let store = SqliteStore::open(&path).unwrap();
+    let fixture = fixture(&store, "direct", None);
+    let (address, cursor) = cancelled_fixture(&store, &fixture).await;
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    sql.execute_batch("CREATE TRIGGER lose_control_ack BEFORE UPDATE ON agent_runtime_commands WHEN NEW.kind = 'cancel' AND NEW.acknowledged = 1 BEGIN SELECT RAISE(ABORT,'indeterminate cancel ack'); END;").unwrap();
+    let command = ChildCancelResumeCommand {
+        command_id: "pending-control-read-failure".into(),
+        address,
+        through: cursor,
+    };
+    let supervisor = RunSupervisor::new(store.clone());
+    let attempt = || {
+        control_root(
+            &supervisor,
+            &store,
+            &fixture,
+            RunControlCommand::ResumeChildCancel(command.clone()),
+        )
+    };
+    assert!(attempt().await.is_err());
+    let pending = store
+        .managed_action(&command.command_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!pending.finished && pending.error.is_none() && pending.outcome.is_none());
+    assert_eq!(
+        store
+            .execution_record("root")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "running"
+    );
+    let (key, revision, payload): (String, i64, String) = sql.query_row("SELECT key,revision,payload FROM agent_runtime_checkpoints WHERE key LIKE 'child-controls-v1:%'",[], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap();
+    sql.execute_batch("DROP TRIGGER lose_control_ack").unwrap();
+    // Simulate unreadable persisted controller evidence. The command may
+    // already be committed: retry must not permanently reject it.
+    sql.execute(
+        "UPDATE agent_runtime_checkpoints SET payload='not valid JSON' WHERE key=?1",
+        [&key],
+    )
+    .unwrap();
+    assert!(attempt().await.is_err());
+    let uncertain = store
+        .managed_action(&command.command_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!uncertain.finished && uncertain.error.is_none() && uncertain.outcome.is_none());
+    assert_eq!(
+        store
+            .execution_record("root")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "running"
+    );
+    assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.requests.lock().unwrap().len(), 2);
+    sql.execute(
+        "UPDATE agent_runtime_checkpoints SET payload=?1 WHERE key=?2",
+        rusqlite::params![payload, key],
+    )
+    .unwrap();
+    let reopened_store = SqliteStore::open(&path).unwrap();
+    let reopened = RunSupervisor::new(reopened_store.clone());
+    assert!(matches!(
+        control_root(
+            &reopened,
+            &reopened_store,
+            &fixture,
+            RunControlCommand::ResumeChildCancel(command.clone())
+        )
+        .await
+        .unwrap(),
+        RunOutcome::Completed { .. }
+    ));
+    let settled = reopened_store
+        .managed_action(&command.command_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(settled.finished && settled.error.is_none() && settled.outcome.is_some());
+    let final_revision: i64 = sql
+        .query_row(
+            "SELECT revision FROM agent_runtime_checkpoints WHERE key=?1",
+            [&key],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(final_revision, revision);
+    assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.requests.lock().unwrap().len(), 3);
 }
 

@@ -114,3 +114,6 @@ mod tests {
         assert_eq!(serde_json::to_value(decoded).unwrap(), encoded);
     }
 }
+
+#[cfg(all(test, any(feature = "sqlite", feature = "network-storage")))]
+mod controlled_tests;

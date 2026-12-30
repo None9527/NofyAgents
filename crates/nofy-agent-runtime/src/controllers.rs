@@ -13,6 +13,34 @@ pub(crate) use hooks::parent_fingerprint;
 #[cfg(all(feature = "workflow", feature = "sqlite"))]
 pub(crate) use hooks::parent_pending;
 
+// Semantic rejection is proven; authority and indeterminate failures stay pending.
+#[cfg(feature = "sqlite")]
+#[derive(Debug)]
+pub(crate) enum ControlPreflightError {
+    Rejected(Error),
+    Pending(Error),
+}
+#[cfg(feature = "sqlite")]
+impl ControlPreflightError {
+    pub(crate) fn rejected_checkpoint(message: String) -> Self {
+        Self::Rejected(Error::Checkpoint(message))
+    }
+    pub(crate) fn rejected_composition(message: String) -> Self {
+        Self::Rejected(Error::Composition(message))
+    }
+    pub(crate) fn into_error(self) -> Error {
+        match self {
+            Self::Rejected(error) | Self::Pending(error) => error,
+        }
+    }
+}
+#[cfg(feature = "sqlite")]
+impl From<Error> for ControlPreflightError {
+    fn from(error: Error) -> Self {
+        Self::Pending(error)
+    }
+}
+
 #[cfg(feature = "workflow")]
 #[derive(Clone)]
 pub(crate) struct ExecutionCheckpoint {
@@ -147,54 +175,70 @@ impl ControllerBinding {
         }
     }
     #[cfg(feature = "sqlite")]
-    pub async fn accepted(&self, command: &ModelRetryCommand) -> Result<bool, Error> {
-        let (_, saved) = self.load().await?;
+    fn retry_accepted(
+        saved: &Saved,
+        command: &ModelRetryCommand,
+    ) -> Result<bool, ControlPreflightError> {
         if saved.cancel_commands.contains_key(&command.command_id) {
-            return Err(Error::Checkpoint(
+            return Err(ControlPreflightError::rejected_checkpoint(
                 "control command ID belongs to another command kind".into(),
             ));
         }
         match saved.commands.get(&command.command_id) {
             None => Ok(false),
             Some(old) if old == command => Ok(true),
-            Some(_) => Err(Error::Checkpoint(
+            Some(_) => Err(ControlPreflightError::rejected_checkpoint(
                 "child retry command ID reused with another ticket".into(),
             )),
         }
     }
     #[cfg(feature = "sqlite")]
-    pub async fn authorize(
+    pub async fn accepted_preflight(
+        &self,
+        command: &ModelRetryCommand,
+    ) -> Result<bool, ControlPreflightError> {
+        let (_, saved) = self.load().await?;
+        Self::retry_accepted(&saved, command)
+    }
+    #[cfg(feature = "sqlite")]
+    pub async fn prepared_retry_replay(
+        &self,
+        command: &ModelRetryCommand,
+    ) -> Result<Option<crate::runtime_contract::PreparedControl>, ControlPreflightError> {
+        let (revision, saved) = self.load().await?;
+        Ok(Self::retry_accepted(&saved, command)?.then(|| {
+            self.prepared_control(
+                crate::runtime_contract::RunControlCommand::RetryModel(command.clone()),
+                revision,
+                None,
+            )
+        }))
+    }
+    #[cfg(feature = "sqlite")]
+    pub async fn prepare_retry(
         &self,
         command: &ModelRetryCommand,
         root: &str,
         path: &[String],
         routes: &[GraphRoute],
         hook_routes: &[HookRoute],
-    ) -> Result<(), Error> {
+    ) -> Result<crate::runtime_contract::PreparedControl, ControlPreflightError> {
         if command.command_id.trim().is_empty()
             || command.command_id.len() > 256
             || path.is_empty()
             || path.len() > 128
         {
-            return Err(Error::Checkpoint("invalid child retry command/path".into()));
-        }
-        let (revision, mut saved) = self.load().await?;
-        if saved.cancel_commands.contains_key(&command.command_id) {
-            return Err(Error::Checkpoint(
-                "control command ID belongs to another command kind".into(),
+            return Err(ControlPreflightError::rejected_checkpoint(
+                "invalid child retry command/path".into(),
             ));
         }
-        if let Some(old) = saved.commands.get(&command.command_id) {
-            return if old == command {
-                Ok(())
-            } else {
-                Err(Error::Checkpoint(
-                    "child retry command cannot change".into(),
-                ))
-            };
+        let (revision, mut saved) = self.load().await?;
+        let control = crate::runtime_contract::RunControlCommand::RetryModel(command.clone());
+        if Self::retry_accepted(&saved, command)? {
+            return Ok(self.prepared_control(control, revision, None));
         }
         if saved.commands.len() + saved.cancel_commands.len() >= 8192 {
-            return Err(Error::Checkpoint(
+            return Err(ControlPreflightError::rejected_checkpoint(
                 "child retry command capacity exceeded".into(),
             ));
         }
@@ -206,33 +250,46 @@ impl ControllerBinding {
         saved
             .commands
             .insert(command.command_id.clone(), command.clone());
-        self.write(revision, saved).await
+        let checkpoint = self.build_checkpoint(revision, saved)?;
+        Ok(self.prepared_control(control, revision, Some(checkpoint)))
     }
-    async fn write(&self, revision: Option<u64>, saved: Saved) -> Result<(), Error> {
+    #[cfg(feature = "sqlite")]
+    fn prepared_control(
+        &self,
+        command: crate::runtime_contract::RunControlCommand,
+        expected_revision: Option<u64>,
+        next: Option<Checkpoint>,
+    ) -> crate::runtime_contract::PreparedControl {
+        crate::runtime_contract::PreparedControl {
+            command,
+            key: self.key.clone(),
+            expected_revision,
+            next,
+        }
+    }
+    fn build_checkpoint(&self, revision: Option<u64>, saved: Saved) -> Result<Checkpoint, Error> {
         let data = serde_json::to_value(saved).map_err(|e| Error::Checkpoint(e.to_string()))?;
         if serde_json::to_vec(&data).map_or(true, |bytes| bytes.len() > 16 * 1024 * 1024) {
             return Err(Error::Checkpoint(
                 "controller journal exceeds 16 MiB".into(),
             ));
         }
-        self.store
-            .save(
-                &self.key,
-                revision,
-                Checkpoint {
-                    version: 1,
-                    revision: revision
-                        .unwrap_or(0)
-                        .checked_add(1)
-                        .ok_or_else(|| Error::Checkpoint("controller revision exhausted".into()))?,
-                    composition: self.composition.clone(),
-                    state: RunState {
-                        data,
-                        ..Default::default()
-                    },
-                },
-            )
-            .await
+        Ok(Checkpoint {
+            version: 1,
+            revision: revision
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or_else(|| Error::Checkpoint("controller revision exhausted".into()))?,
+            composition: self.composition.clone(),
+            state: RunState {
+                data,
+                ..Default::default()
+            },
+        })
+    }
+    async fn write(&self, revision: Option<u64>, saved: Saved) -> Result<(), Error> {
+        let checkpoint = self.build_checkpoint(revision, saved)?;
+        self.store.save(&self.key, revision, checkpoint).await
     }
     pub async fn record_failure(
         &self,

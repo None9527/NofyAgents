@@ -834,24 +834,58 @@ impl NetworkRuntimeCore {
     ) -> Result<String, Error> {
         crate::runtime_contract::validate_run_admission(&record, lease.key())?;
         let mut tx = self.begin().await?;
-        self.check_lease(&mut tx, lease).await?;
+        let budget_root = self
+            .begin_execution_in_tx(&mut tx, lease, record, resume, None)
+            .await?;
+        tx.commit().await?;
+        Ok(budget_root)
+    }
+
+    pub(super) async fn begin_controlled_execution_native(
+        &self,
+        lease: &Lease,
+        record: ExecutionRecord,
+        control: crate::runtime_contract::PreparedControl,
+        action: Option<crate::runtime_contract::ActionReceiptIdentity>,
+    ) -> Result<String, Error> {
+        crate::runtime_contract::validate_run_admission(&record, lease.key())?;
+        let mut tx = self.begin().await?;
+        let budget_root = self
+            .begin_execution_in_tx(&mut tx, lease, record, true, Some((control, action)))
+            .await?;
+        tx.commit().await?;
+        Ok(budget_root)
+    }
+
+    async fn begin_execution_in_tx(
+        &self,
+        tx: &mut NativeTransaction<'_>,
+        lease: &Lease,
+        record: ExecutionRecord,
+        resume: bool,
+        controlled: Option<(
+            crate::runtime_contract::PreparedControl,
+            Option<crate::runtime_contract::ActionReceiptIdentity>,
+        )>,
+    ) -> Result<String, Error> {
+        self.check_lease(tx, lease).await?;
         let thread = self
-            .lock_thread(&mut tx, lease.key(), true)
+            .lock_thread(tx, lease.key(), true)
             .await?
             .ok_or_else(|| invalid("root thread missing"))?;
         open_thread(&thread)?;
-        self.lock_run_identity(&mut tx, &record.run_id, lease.key())
+        self.lock_run_identity(tx, &record.run_id, lease.key())
             .await?;
-        let previous = self.read_run(&mut tx, &record.run_id, true).await?;
-        let job = self.read_job(&mut tx, &record.run_id, true).await?;
-        let cp = self.load_checkpoint(&mut tx, lease.key(), true).await?;
+        let previous = self.read_run(tx, &record.run_id, true).await?;
+        let job = self.read_job(tx, &record.run_id, true).await?;
+        let cp = self.load_checkpoint(tx, lease.key(), true).await?;
         if let Some(job) = &job {
             validate_job_run(&record, &job.submission, &job.digest)?;
             if job.status.is_terminal() {
                 return Err(invalid("submitted job start is not authorized"));
             }
             if self
-                .job_on_thread(&mut tx, lease.key(), true)
+                .job_on_thread(tx, lease.key(), true)
                 .await?
                 .as_ref()
                 .map(|head| head.sequence)
@@ -885,6 +919,45 @@ impl NetworkRuntimeCore {
         } else if resume {
             return Err(invalid("no run to resume"));
         }
+        let controlled_admission = controlled.is_some();
+        if let Some((control, action)) = controlled {
+            if !resume || previous.is_none() {
+                return Err(invalid(
+                    "controlled admission requires existing active root",
+                ));
+            }
+            if let Some(identity) = action.as_ref() {
+                let claim = self
+                    .claim_action_in_tx(tx, lease, &identity.command_id)
+                    .await?;
+                control.validate_action(&record, identity, &claim.record)?;
+            }
+            let job_proof = job
+                .as_ref()
+                .map(|job| (&job.submission, job.digest.as_str(), job.status));
+            crate::runtime_contract::validate_controlled_checkpoint(
+                &record,
+                cp.as_ref(),
+                job_proof,
+            )?;
+            let journal = self.load_checkpoint(tx, &control.key, true).await?;
+            control.validate(&record, journal.as_ref())?;
+            if let Some(next) = control.next {
+                self.save_checkpoint_full(
+                    tx,
+                    &control.key,
+                    control.expected_revision,
+                    next,
+                    Some(lease.checkpoint_epoch()),
+                )
+                .await?;
+            }
+            if let Some(job) = &job
+                && job.status != JobStatus::Running
+            {
+                self.update_job_status(tx, job, JobStatus::Running).await?;
+            }
+        }
         if !resume {
             if let Some(cp) = &cp {
                 if cp.state.has_pending_work() {
@@ -893,13 +966,13 @@ impl NetworkRuntimeCore {
                     ));
                 }
                 if cp.composition != record.composition {
-                    self.adopt_session_composition(&mut tx, lease.key(), job.as_ref(), &record, cp)
+                    self.adopt_session_composition(tx, lease.key(), job.as_ref(), &record, cp)
                         .await?;
                 }
             }
             if !thread.active.is_empty() && thread.active != record.run_id {
                 let active = self
-                    .read_run(&mut tx, &thread.active, true)
+                    .read_run(tx, &thread.active, true)
                     .await?
                     .ok_or_else(|| invalid("active run missing"))?;
                 if active.thread != lease.key()
@@ -908,17 +981,17 @@ impl NetworkRuntimeCore {
                     return Err(invalid("a previous run still owns this thread"));
                 }
             }
-        } else if let Some(job) = &job
+        } else if !controlled_admission
+            && let Some(job) = &job
             && matches!(job.status, JobStatus::Waiting | JobStatus::Failed)
         {
-            self.update_job_status(&mut tx, job, JobStatus::Running)
-                .await?;
+            self.update_job_status(tx, job, JobStatus::Running).await?;
         }
-        let now = u64::try_from(self.now(&mut tx).await?)
-            .map_err(|_| invalid("negative database time"))?;
+        let now =
+            u64::try_from(self.now(tx).await?).map_err(|_| invalid("negative database time"))?;
         let budget_root = self
             .bind_session_execution(
-                &mut tx,
+                tx,
                 lease.key(),
                 &record,
                 job.as_ref(),
@@ -926,7 +999,7 @@ impl NetworkRuntimeCore {
                 now,
             )
             .await?;
-        self.guard_reclaimed_outcome(&mut tx, record.outcome.as_ref())
+        self.guard_reclaimed_outcome(tx, record.outcome.as_ref())
             .await?;
         let stmt = if previous.is_some() {
             self.query(
@@ -956,7 +1029,7 @@ impl NetworkRuntimeCore {
         if previous.is_none() {
             query = query.bind(&record.run_id).bind(lease.key());
         }
-        query.execute(&mut *tx).await.map_err(db_error)?;
+        query.execute(&mut **tx).await.map_err(db_error)?;
         if previous
             .as_ref()
             .is_none_or(|old| old.record.status != record.status)
@@ -970,11 +1043,10 @@ impl NetworkRuntimeCore {
         sqlx::query(active)
             .bind(&record.run_id)
             .bind(digest_key(lease.key()))
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(db_error)?;
-        self.check_lease(&mut tx, lease).await?;
-        tx.commit().await?;
+        self.check_lease(tx, lease).await?;
         Ok(budget_root)
     }
 

@@ -409,6 +409,20 @@ pub trait RecoveryLifecycle: crate::lease::LeaseAuthority {
         address: &crate::mailbox::InputAddress,
         through: u64,
     ) -> Result<(), crate::Error>;
+    /// False is a definitive absence of this exact pending cursor. Storage,
+    /// fencing, and decode failures remain errors, not command rejection.
+    /// Legacy authorities can prove presence; their untyped failures remain
+    /// indeterminate until they implement this method explicitly.
+    async fn pending_cancel_matches(
+        &self,
+        proof: &Self::Proof,
+        address: &crate::mailbox::InputAddress,
+        through: u64,
+    ) -> Result<bool, crate::Error> {
+        self.validate_pending_cancel(proof, address, through)
+            .await
+            .map(|_| true)
+    }
     async fn list_hook_recovery(
         &self,
         root: &str,

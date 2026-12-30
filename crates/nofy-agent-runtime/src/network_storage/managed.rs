@@ -474,22 +474,21 @@ impl NetworkRuntimeCore {
             .collect()
     }
 
-    pub async fn claim_managed_action(
+    pub(super) async fn claim_action_in_tx(
         &self,
+        tx: &mut NativeTransaction<'_>,
         lease: &Lease,
         id: &str,
     ) -> Result<ActionClaim, Error> {
-        let mut tx = self.begin().await?;
-        self.check_lease(&mut tx, lease).await?;
-        self.lock_thread(&mut tx, lease.key(), false)
+        self.lock_thread(tx, lease.key(), false)
             .await?
             .ok_or_else(|| invalid("managed thread missing"))?;
         let current = self
-            .read_action(&mut tx, id, true)
+            .read_action(tx, id, true)
             .await?
             .ok_or_else(|| invalid("management command disappeared"))?;
         let job = self
-            .read_job(&mut tx, &current.action.run_id, true)
+            .read_job(tx, &current.action.run_id, true)
             .await?
             .ok_or_else(|| invalid("managed job missing"))?;
         if job.submission.thread_key() != lease.key() {
@@ -524,19 +523,29 @@ impl NetworkRuntimeCore {
                 i64::try_from(current.sequence)
                     .map_err(|_| invalid("management command sequence out of range"))?,
             )
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await
             .map_err(db_error)?
             .is_some();
         if earlier {
             return Err(invalid("earlier management command is pending"));
         }
-        self.check_lease(&mut tx, lease).await?;
-        tx.commit().await?;
         Ok(ActionClaim {
             record: current,
             job_closed: job.status == JobStatus::Closed,
         })
+    }
+    pub async fn claim_managed_action(
+        &self,
+        lease: &Lease,
+        id: &str,
+    ) -> Result<ActionClaim, Error> {
+        let mut tx = self.begin().await?;
+        self.check_lease(&mut tx, lease).await?;
+        let claim = self.claim_action_in_tx(&mut tx, lease, id).await?;
+        self.check_lease(&mut tx, lease).await?;
+        tx.commit().await?;
+        Ok(claim)
     }
 
     async fn settle_action_in_tx(
@@ -623,9 +632,8 @@ impl NetworkRuntimeCore {
     ) -> Result<ManagedActionRecord, Error> {
         let mut tx = self.begin().await?;
         self.check_lease(&mut tx, lease).await?;
-        self.lock_thread(&mut tx, lease.key(), false)
-            .await?
-            .ok_or_else(|| invalid("managed thread missing"))?;
+        self.claim_action_in_tx(&mut tx, lease, &identity.command_id)
+            .await?;
         let result = self
             .settle_action_in_tx(&mut tx, lease, &identity, outcome)
             .await?;
@@ -640,19 +648,13 @@ impl NetworkRuntimeCore {
         identity: ActionReceiptIdentity,
         outcome: Result<RunOutcome, String>,
     ) -> Result<ManagedActionRecord, Error> {
-        if record.run_id != identity.root_run_id {
-            return Err(invalid("management command belongs to another run"));
-        }
-        match (&outcome, &record.outcome, &record.error) {
-            (Ok(result), Some(saved), None) if encode(result)? == encode(saved)? => {}
-            (Err(error), None, Some(saved)) if error == saved => {}
-            _ => {
-                return Err(invalid(
-                    "management outcome differs from terminal root receipt",
-                ));
-            }
-        }
+        crate::runtime_contract::validate_action_outcome(&record, &outcome)?;
         let mut tx = self.begin().await?;
+        self.check_lease(&mut tx, lease).await?;
+        let claim = self
+            .claim_action_in_tx(&mut tx, lease, &identity.command_id)
+            .await?;
+        crate::runtime_contract::validate_action_receipt(&record, &identity, &claim.record)?;
         self.finish_execution_in_tx(&mut tx, lease, record).await?;
         let result = self
             .settle_action_in_tx(&mut tx, lease, &identity, outcome)

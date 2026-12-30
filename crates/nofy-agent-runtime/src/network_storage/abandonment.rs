@@ -430,6 +430,16 @@ impl RunLifecycle for NetworkRuntimeCore {
     ) -> Result<String, Error> {
         NetworkRuntimeCore::begin_execution(self, proof, record, resume).await
     }
+    async fn begin_controlled_execution(
+        &self,
+        proof: &Lease,
+        record: ExecutionRecord,
+        control: crate::runtime_contract::PreparedControl,
+        action: Option<crate::runtime_contract::ActionReceiptIdentity>,
+    ) -> Result<String, Error> {
+        self.begin_controlled_execution_native(proof, record, control, action)
+            .await
+    }
     async fn finish_execution(&self, proof: &Lease, record: ExecutionRecord) -> Result<(), Error> {
         NetworkRuntimeCore::finish_execution(self, proof, record).await
     }
