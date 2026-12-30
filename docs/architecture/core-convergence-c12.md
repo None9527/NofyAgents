@@ -377,3 +377,26 @@ sources: 17 real settled model calls, 200,277 confirmed tokens, 47.808s
 summed task time. All four isolated trial cleanups reported zero remaining
 orphans. One separate actual inference plus one local HTTP400 rejection in
 the stopped fault arm are not counted as passing positive cases.
+
+### Structural convergence at local 73a8921b
+
+- 2085e6a9: the three bounded Rhai/JSON converters now reuse one algorithm
+  in the existing guard. Original model/scope/tool numeric and error
+  policies are preserved. Production Rust minus 284 lines; with added
+  tests, minus 206. Targeted executors/modules 216 passed, 0 failed,
+  5 ignored; Runtime/Host/Executors/Modules/Server all features
+  1,281 passed, 0 failed, 99 ignored; strict Clippy passed.
+- 73a8921b: WorkControl, cancelled-child model recovery and tool evidence
+  admission reuse common deterministic decisions inside each database's
+  original transactional authority. The stricter existing network
+  identity checks now also apply to SQLite, including exact cancelled
+  child execution identity; legacy child tool checkpoints without a run
+  ID remain supported, foreign IDs do not. Production minus 100 lines,
+  new tests +213; net +113. Runtime library 211/0/31, jobs 16/0/0,
+  mailbox 18/0/0; network substrate compiled but 17 native DB cases are
+  ignored here (no disposable PostgreSQL/MySQL). Six-crate strict Clippy
+  passed; no-default Runtime compiled with existing optional-path dead
+  code warnings. The two structural commits together remove 384
+  production lines and 93 total Rust lines; C12's correctness work is
+  measured separately, not claimed as a repository-wide net decrease.
+  Three-platform CI and real network database validation remain pending.
