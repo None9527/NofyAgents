@@ -241,7 +241,7 @@ impl AgentHost<'_> {
             && let Some(ticket) = recovery.failure_ticket().await?
             && ticket.operation_scope.is_none()
             && ticket.operation_id == pending.operation_id
-            && let Some(control) = self.drain_inputs_with_replan(Some(&ticket)).await?
+            && let Some(control) = self.drain_inputs_with_replan(Some(&ticket), None).await?
         {
             return Ok(control);
         }

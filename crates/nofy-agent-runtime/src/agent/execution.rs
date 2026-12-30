@@ -199,6 +199,7 @@ impl Agent {
         } else {
             None
         };
+        let mut deferred_retry = None;
         if let Some(command) = input.retry_model.as_ref().or(cancel_retry.as_ref()) {
             if !crate::governance::is_governed(&context) && !crate::model_journal::enabled(&context)
             {
@@ -223,20 +224,51 @@ impl Agent {
                 .is_some_and(|pending| {
                     ticket.operation_scope.as_deref() == Some(pending.scope.as_str())
                 });
-            let completed_replay = state.complete && recovery.accepted(command).await?;
-            if (!matches_pending && !completed_replay)
-                || state.in_flight.is_some()
-                || !state.pending_tools.is_empty()
+            let already_accepted = recovery.accepted(command).await?;
+            let completed_replay = state.complete && already_accepted;
+            let accepted_steering = recovery.accepted_steering(command).await?;
+            let steering_replay = if let Some((cursor, sequence, digest)) = &accepted_steering {
+                state.input_progress.delivered.get(sequence) == Some(digest)
+                    && recovery.sequence().await? == *cursor
+            } else {
+                false
+            };
+            if (!matches_pending && !completed_replay && !steering_replay)
+                || (!steering_replay
+                    && (state.in_flight.is_some() || !state.pending_tools.is_empty()))
             {
                 return Err(Error::Checkpoint(
                     "model retry does not match the pending model/context operation".into(),
                 ));
             }
-            state.control_sequence = recovery
-                .authorize(command)
-                .await?
-                .checked_add(crate::controllers::epoch(&context).await?)
-                .ok_or_else(|| Error::Checkpoint("control sequence exhausted".into()))?;
+            let primary_local = ticket.operation_scope.is_none()
+                && state.pending_model.as_ref().is_some_and(|pending| {
+                    pending.operation_id == ticket.operation_id
+                        && !crate::model::has_hosted_tools(&pending.request)
+                });
+            // Only a fresh exact settled primary retry or replay of its
+            // already accepted steering receipt may inspect this mailbox
+            // before allocating a retry generation. Context/child/hosted
+            // recovery retains the original protocol.
+            if input.retry_model.is_some()
+                && primary_local
+                && !steering_replay
+                && context
+                    .capabilities
+                    .get::<crate::mailbox::MailboxBinding>()
+                    .is_some()
+                && (accepted_steering.is_some()
+                    || !already_accepted
+                        && recovery.failure_ticket().await?.as_ref() == Some(ticket))
+            {
+                deferred_retry = Some(command.clone());
+            } else {
+                state.control_sequence = recovery
+                    .authorize(command)
+                    .await?
+                    .checked_add(crate::controllers::epoch(&context).await?)
+                    .ok_or_else(|| Error::Checkpoint("control sequence exhausted".into()))?;
+            }
         }
         let mut tools = self.tools.clone();
         let mut revisions = Vec::new();
@@ -445,6 +477,41 @@ impl Agent {
             initial.0.acknowledge().await?;
         }
         *driver_started = true;
+        if let Some(command) = deferred_retry {
+            loop {
+                match host
+                    .drain_inputs_with_replan(Some(&command.ticket), Some(&command))
+                    .await?
+                {
+                    Some(Step::Complete(outcome)) => return Ok(outcome),
+                    Some(Step::Continue) if host.state.pending_model.is_none() => break,
+                    Some(Step::Continue) => continue,
+                    None => {
+                        let recovery = host
+                            .context
+                            .capabilities
+                            .get::<crate::governance::ModelRecovery>()
+                            .ok_or_else(|| {
+                                Error::Checkpoint("model retry recovery disappeared".into())
+                            })?;
+                        if recovery.accepted_steering(&command).await?.is_some() {
+                            return Err(Error::Checkpoint(
+                                "accepted retry steering was not restored".into(),
+                            ));
+                        }
+                        *host.state.control_sequence_mut() = recovery
+                            .authorize(&command)
+                            .await?
+                            .checked_add(crate::controllers::epoch(&host.context).await?)
+                            .ok_or_else(|| {
+                                Error::Checkpoint("control sequence exhausted".into())
+                            })?;
+                        host.commit().await?;
+                        break;
+                    }
+                }
+            }
+        }
         let result = drive(&mut host).await;
         if self.workflow_entry
             && let Some(call) = &self.direct_tool

@@ -177,6 +177,7 @@ impl LiveState {
         pending_model_mut, pending_model: Option<crate::model::PendingModel>;
         last_model_discard_mut, last_model_discard: Option<ModelDiscardProgress>;
         model_sequence_mut, model_sequence: u64;
+        control_sequence_mut, control_sequence: u64;
         native_exchanges_mut, native_exchanges: Vec<crate::model::native_epoch::NativeExchangeBoundary>;
         native_epoch_projections_mut, native_epoch_projections: Vec<crate::context_policy::NativeEpochProjection>;
         native_scope_proofs_mut, native_scope_proofs: Vec<crate::context_policy::PreparedNativeEpoch>;

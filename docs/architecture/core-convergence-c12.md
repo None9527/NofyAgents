@@ -207,3 +207,29 @@ ignored**, 92 suite summaries across Runtime/Host/Eval/modules/memory.
 Dependency and platform boundaries passed. This is a checkpoint of only the
 active-failure boundary; late submitted steer with an explicit retry remains
 open, as do independent crash and real-model controls.
+
+### Late accepted steer + explicit retry
+
+The matched Host fixture also queued the revised goal **after** the old 503
+had been reported. With only the active-failure fix this failed (four model
+calls, obsolete tool reachable). The same test now passes with three model
+calls, one observation effect, and idempotent replay of the retry control.
+Only primary local-only settled failure tickets can defer authorization
+until the already-accepted steering input is validated; no steer continues
+exact existing retry semantics. The existing Accepted journal optionally
+binds the exact steering sequence/digest and its control cursor; no new
+logical sample reuses the old operation ID or increments its generation.
+A matching accepted receipt can recover the same command without granting
+authority to any different pending model. A separate real SQLite guarded
+mailbox test passed both lost transcript CAS and lost ACK checkpoint
+variants, releasing/reopening the lease/database. Exactly one applied input,
+two model invocations (original failure and new goal), and duplicate control
+returns original completed state. Full regression, additional successful
+sample-to-dispatch control, and real multi-domain work remain.
+
+Late-boundary full local validation: **1,263 passed, 0 failed, 89 ignored
+(92 suite result summaries)**, with both active and late steering HTTP
+fixtures, real SQLite lost-transcript/ACK fault cases, previous exact
+retry, descendant and unknown-effect recovery tests. Dependency and
+platform guards passed. Local only; no CI or external model calls in this
+regression.

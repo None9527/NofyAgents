@@ -97,7 +97,7 @@ impl AgentHost<'_> {
         Ok(())
     }
     pub(super) async fn drain_inputs(&mut self) -> Result<Option<Step<RunOutcome>>, Error> {
-        self.drain_inputs_with_replan(None).await
+        self.drain_inputs_with_replan(None, None).await
     }
 
     /// A settled, unselected primary response has no local tool to dispatch.
@@ -106,6 +106,7 @@ impl AgentHost<'_> {
     pub(super) async fn drain_inputs_with_replan(
         &mut self,
         replan: Option<&crate::governance::ModelRetryTicket>,
+        retry: Option<&crate::governance::ModelRetryCommand>,
     ) -> Result<Option<Step<RunOutcome>>, Error> {
         // Model-free roots watch their own cancellation channel but cannot
         // turn ordinary Agent mail into extra executable calls.
@@ -128,6 +129,18 @@ impl AgentHost<'_> {
             ));
         }
         let address = InputAddress::for_run(&self.agent.name, &self.context);
+        let expected_steering = if let Some(command) = retry {
+            let recovery = self
+                .context
+                .capabilities
+                .get::<crate::governance::ModelRecovery>()
+                .ok_or_else(|| {
+                    Error::Checkpoint("steering retry requires model recovery".into())
+                })?;
+            recovery.accepted_steering(command).await?
+        } else {
+            None
+        };
         if let Some(ack) = self.state.input_progress.unacknowledged.clone() {
             if ack.delivery.envelope.address != address {
                 return Err(Error::Checkpoint("mailbox ack recipient changed".into()));
@@ -220,6 +233,11 @@ impl AgentHost<'_> {
                         == Some(self.state.model_sequence));
             let delivery = match steering {
                 Some(delivery) => delivery,
+                None if expected_steering.is_some() => {
+                    return Err(Error::Checkpoint(
+                        "accepted retry steering receipt disappeared".into(),
+                    ));
+                }
                 None if replan.is_some() => return Ok(None),
                 None => {
                     let follow_up = if follow_up_ready {
@@ -246,6 +264,13 @@ impl AgentHost<'_> {
             self.commit().await?;
             delivery
         };
+        if let Some((_, sequence, digest)) = expected_steering
+            && (sequence != delivery.sequence || digest != delivery.digest)
+        {
+            return Err(Error::Checkpoint(
+                "accepted retry steering receipt changed".into(),
+            ));
+        }
         if self
             .state
             .input_progress
@@ -396,14 +421,21 @@ impl AgentHost<'_> {
             // Closing eligibility before the input CAS is recoverable: if
             // the CAS is lost, replaying the old settled failure recreates
             // its ticket, never dispatches it, and reclaims this same input.
-            recovery
-                .completed(
-                    &self.context,
-                    &ticket.operation_id,
-                    &ticket.request_fingerprint,
-                    ticket.generation,
-                )
-                .await?;
+            if let Some(command) = retry {
+                let sequence = recovery.authorize_steering(command, &delivery).await?;
+                *self.state.control_sequence_mut() = sequence
+                    .checked_add(crate::controllers::epoch(&self.context).await?)
+                    .ok_or_else(|| Error::Checkpoint("control sequence exhausted".into()))?;
+            } else {
+                recovery
+                    .completed(
+                        &self.context,
+                        &ticket.operation_id,
+                        &ticket.request_fingerprint,
+                        ticket.generation,
+                    )
+                    .await?;
+            }
             *self.state.pending_model_mut() = None;
             self.state.hook_progress_mut().prepared_model = None;
         }

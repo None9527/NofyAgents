@@ -74,6 +74,11 @@ struct WindowEpisode {
 struct Accepted {
     ticket: ModelRetryTicket,
     sequence: u64,
+    // A retry command may instead continue a newly accepted steer. Bind
+    // exactly that durable mailbox receipt and never advance the old model
+    // generation. Old journals without this field retain exact retry behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    steering: Option<(u64, String)>,
 }
 
 impl Agent {
@@ -423,7 +428,7 @@ impl ModelRecovery {
         }
         Ok(())
     }
-    pub(crate) async fn authorize(&self, command: &ModelRetryCommand) -> Result<u64, Error> {
+    fn validate_command_identity(&self, command: &ModelRetryCommand) -> Result<(), Error> {
         if command.command_id.trim().is_empty()
             || command.command_id.len() > 256
             || command.ticket.thread_id != self.thread_id
@@ -433,9 +438,64 @@ impl ModelRecovery {
                 "invalid model retry command identity".into(),
             ));
         }
+        Ok(())
+    }
+
+    /// Retain the accepted control sequence and exact input coordinate for
+    /// recovery of a lost acknowledgement, not authority to retry a new op.
+    pub(crate) async fn accepted_steering(
+        &self,
+        command: &ModelRetryCommand,
+    ) -> Result<Option<(u64, u64, String)>, Error> {
+        self.validate_command_identity(command)?;
+        let (_, saved) = self.load().await?;
+        match saved.commands.get(&command.command_id) {
+            Some(accepted) if accepted.ticket != command.ticket => Err(Error::Checkpoint(
+                "model retry command ID reused with different ticket".into(),
+            )),
+            Some(accepted) => Ok(accepted
+                .steering
+                .as_ref()
+                .map(|(sequence, digest)| (accepted.sequence, *sequence, digest.clone()))),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) async fn authorize_steering(
+        &self,
+        command: &ModelRetryCommand,
+        delivery: &crate::mailbox::MailDelivery,
+    ) -> Result<u64, Error> {
+        delivery.validate()?;
+        if delivery.envelope.address.thread_id != self.thread_id
+            || delivery.envelope.address.run_id != self.run_id
+            || delivery.envelope.input.kind() != crate::mailbox::InputKind::Interject
+            || delivery.status != crate::mailbox::InputStatus::Claimed
+            || command.ticket.operation_scope.is_some()
+        {
+            return Err(Error::Checkpoint(
+                "invalid model retry steering receipt".into(),
+            ));
+        }
+        self.authorize_inner(command, Some((delivery.sequence, delivery.digest.clone())))
+            .await
+    }
+
+    pub(crate) async fn authorize(&self, command: &ModelRetryCommand) -> Result<u64, Error> {
+        self.authorize_inner(command, None).await
+    }
+
+    async fn authorize_inner(
+        &self,
+        command: &ModelRetryCommand,
+        steering: Option<(u64, String)>,
+    ) -> Result<u64, Error> {
+        self.validate_command_identity(command)?;
         let (revision, mut saved) = self.load().await?;
         if let Some(accepted) = saved.commands.get(&command.command_id) {
-            return if accepted.ticket == command.ticket {
+            return if accepted.ticket == command.ticket
+                && (steering.is_none() || accepted.steering == steering)
+            {
                 // Replaying an older command never lowers the current cursor.
                 Ok(saved.sequence)
             } else {
@@ -462,11 +522,17 @@ impl ModelRecovery {
                 "model retry requires a settled failure".into(),
             ));
         }
-        entry.generation = entry
-            .generation
-            .checked_add(1)
-            .filter(|generation| *generation <= 8192)
-            .ok_or_else(|| Error::Checkpoint("model retry generation exhausted".into()))?;
+        if steering.is_none() {
+            entry.generation = entry
+                .generation
+                .checked_add(1)
+                .filter(|generation| *generation <= 8192)
+                .ok_or_else(|| Error::Checkpoint("model retry generation exhausted".into()))?;
+        } else if entry.cancelled {
+            return Err(Error::Checkpoint(
+                "cancelled model is not a settled steering replan".into(),
+            ));
+        }
         entry.failed = false;
         entry.cancelled = false;
         saved.failure = None;
@@ -479,6 +545,7 @@ impl ModelRecovery {
             Accepted {
                 ticket: command.ticket.clone(),
                 sequence: saved.sequence,
+                steering,
             },
         );
         let sequence = saved.sequence;

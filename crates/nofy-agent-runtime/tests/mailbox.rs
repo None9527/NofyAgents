@@ -1269,3 +1269,177 @@ async fn user_command_still_requires_exact_permission_and_survives_approval_paus
     ));
     assert_eq!(*seen.lock().unwrap(), vec![true]);
 }
+
+#[tokio::test]
+async fn late_steer_retry_recovers_lost_transcript_or_ack_without_old_generation() {
+    use nofy_agent_runtime::governance::ModelRetryCommand;
+    struct FailureThenRevised(Arc<Mutex<Vec<ModelRequest>>>);
+    #[async_trait::async_trait]
+    impl Model for FailureThenRevised {
+        async fn complete(
+            &self,
+            request: ModelRequest,
+            _: &RunContext,
+        ) -> Result<ModelResponse, Error> {
+            let index = {
+                let mut requests = self.0.lock().unwrap();
+                requests.push(request.clone());
+                requests.len()
+            };
+            if index == 1 {
+                return Err(model::ModelFailure {
+                    category: "auth".into(),
+                    message: "settled".into(),
+                    status: Some(401),
+                    retryable: false,
+                    retry_after_ms: None,
+                    code: None,
+                    details: Value::Null,
+                }
+                .into());
+            }
+            assert!(
+                serde_json::to_string(&request.messages)
+                    .unwrap()
+                    .contains("late revised goal")
+            );
+            Ok(ModelResponse {
+                output: "revised".into(),
+                ..Default::default()
+            })
+        }
+    }
+    for after_ack in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("runtime.db");
+        let store = SqliteStore::open(&path).unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut registry = ModuleRegistry::default();
+        registry
+            .register_factory(Arc::new(StaticPromptFactory))
+            .unwrap();
+        registry
+            .register_factory(Arc::new(model_journal::ModelJournalFactory))
+            .unwrap();
+        registry
+            .register_factory(Arc::new(InstanceFactory::new(
+                "test.model",
+                "1",
+                ModuleInstance::Model(Arc::new(FailureThenRevised(requests.clone()))),
+            )))
+            .unwrap();
+        let compiled = nofy_agent_runtime::program::CompiledProgram::for_agent(&compile_document(
+            serde_json::from_value(json!({"modules":[
+                {"reference":{"id":"m","version":"1"},"factory":"test.model","config":{}},
+                {"reference":{"id":"p","version":"1"},"factory":"prompt.static","config":{"text":"system"}},
+                {"reference":{"id":"j","version":"1"},"factory":"binding.model_journal","config":{}}
+            ],"agent":{"name":"mail","model":{"id":"m","version":"1"},"prompt":{"id":"p","version":"1"},"bindings":[{"id":"j","version":"1"}]}})).unwrap(),
+            &registry).unwrap()).unwrap();
+        assert!(matches!(
+            RunSupervisor::new(store.clone())
+                .execute_program(&compiled, RunInput::new("old goal"), context())
+                .await,
+            Err(Error::ModelFailure(_))
+        ));
+        let steer = store
+            .submit(envelope("late-steer", "late revised goal"))
+            .await
+            .unwrap();
+        let (lease, guarded) = consumer(&store).await;
+        let agent = compiled
+            .agent
+            .clone()
+            .with_checkpointer(Arc::new(FaultCheckpoint {
+                inner: guarded.clone(),
+                after_ack,
+                fail: AtomicBool::new(true),
+            }));
+        let retry = ModelRetryCommand {
+            command_id: "late-retry".into(),
+            ticket: agent
+                .model_retry_ticket("thread", "run")
+                .await
+                .unwrap()
+                .unwrap(),
+        };
+        let mut ctx = context();
+        ctx.capabilities
+            .insert(MailboxBinding(Arc::new(guarded.clone())));
+        assert!(matches!(
+            agent
+                .invoke(RunInput::retry_model(retry.clone()), ctx)
+                .await,
+            Err(Error::Checkpoint(_))
+        ));
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            1,
+            "failed input commit must not send any retry"
+        );
+        let receipt = store
+            .input_status(&address(), "late-steer")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.sequence, steer.sequence);
+        assert_eq!(
+            receipt.status,
+            if after_ack {
+                InputStatus::Delivered
+            } else {
+                InputStatus::Claimed
+            }
+        );
+        drop(agent);
+        drop(guarded);
+        store.release(&lease).await.unwrap();
+        drop(store);
+        let reopened = SqliteStore::open(&path).unwrap();
+        let (lease, guarded) = consumer(&reopened).await;
+        let agent = compiled.agent.with_checkpointer(Arc::new(guarded.clone()));
+        let mut ctx = context();
+        ctx.capabilities
+            .insert(MailboxBinding(Arc::new(guarded.clone())));
+        let result = agent
+            .invoke(RunInput::retry_model(retry.clone()), ctx.clone())
+            .await
+            .unwrap();
+        let RunOutcome::Completed { output, state } = result else {
+            panic!("expected completed after restart")
+        };
+        assert_eq!(output, "revised");
+        assert_eq!(
+            state
+                .messages
+                .iter()
+                .filter(
+                    |m| matches!(m,Message::User{content} if content.contains("late revised goal"))
+                )
+                .count(),
+            1
+        );
+        assert_eq!(state.model_sequence, 2);
+        assert_eq!(state.control_sequence, 1);
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert_eq!(
+            reopened
+                .input_status(&address(), "late-steer")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            InputStatus::Delivered
+        );
+        assert!(matches!(
+            agent
+                .invoke(RunInput::retry_model(retry), ctx)
+                .await
+                .unwrap(),
+            RunOutcome::Completed { .. }
+        ));
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        drop(agent);
+        drop(guarded);
+        reopened.release(&lease).await.unwrap();
+    }
+}

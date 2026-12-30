@@ -469,6 +469,15 @@ async fn retry_model_control_validates_short_ticket_id_and_completes_failed_root
 
 #[tokio::test]
 async fn settled_failed_sample_steer_precedes_stale_effect() {
+    steer_failure_case(false).await;
+}
+
+#[tokio::test]
+async fn steer_after_settled_failure_precedes_explicit_retry() {
+    steer_failure_case(true).await;
+}
+
+async fn steer_failure_case(late: bool) {
     use axum::response::sse::Event;
     let entered = Arc::new(tokio::sync::Notify::new());
     let release_failure = Arc::new(tokio::sync::Notify::new());
@@ -530,13 +539,31 @@ async fn settled_failed_sample_steer_precedes_stale_effect() {
     tokio::time::timeout(Duration::from_secs(10), entered.notified())
         .await
         .expect("after verified observation");
+    if late {
+        release_failure.notify_one();
+        let failed = outcome(&server, "steer-retry").await;
+        assert_eq!(failed["status"], "failed", "{failed}");
+    }
     let steer = post(&server, "/api/v1/runs/steer-retry/inputs",
         json!({"kind":"steer","text":"REVISED_GOAL: do not execute any more effect; report verified observation only","idempotency_key":"revised"})).await;
     assert_eq!(steer["status"], "pending");
     assert_eq!(effects.load(Ordering::SeqCst), 1);
-    release_failure.notify_one();
-    // The accepted steer is a safe fresh sample boundary. No explicit
-    // retry of the old failed request should be necessary.
+    if late {
+        let rec = recovery(&server, "steer-retry").await;
+        let ticket = rec["model_retry"]["ticket_id"]
+            .as_str()
+            .expect("settled failure ticket");
+        let retry = json!({"action":"retry_model","ticket_id":ticket,"idempotency_key":"retry-after-steer"});
+        control(&server, "steer-retry", retry.clone()).await;
+        let settled = action_result(&server, "steer-retry", "retry-after-steer").await;
+        assert!(settled["error"].is_null(), "{settled}");
+        assert_eq!(
+            control(&server, "steer-retry", retry).await["record"],
+            settled
+        );
+    } else {
+        release_failure.notify_one();
+    }
     let result = outcome(&server, "steer-retry").await;
     stop.cancel();
     worker.await.unwrap();
