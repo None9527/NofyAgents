@@ -68,9 +68,10 @@ impl TaskStorage {
         id: &str,
         task: &LaunchTask,
         notify: &Notify,
+        ctx: Option<&ToolCallContext>,
     ) -> Result<Value, Error> {
         match self {
-            Self::Native(tasks) => tasks.admit(id, task, notify).await,
+            Self::Native(tasks) => tasks.admit(id, task, notify, ctx).await,
             Self::Legacy(journal) => {
                 if journal.value.tasks.len() >= 64 {
                     return Err(Error::Tool(

@@ -55,7 +55,7 @@ impl AgentHost<'_> {
         // The original producer certificate is kept verbatim. Before the
         // first new sample, the newly authorized consumer must accept the
         // exact ordinary working view, not a reinterpreted opaque block.
-        let projected = crate::context_policy::projected_messages(&self.state)?;
+        let projected = self.state.projected_messages()?;
         model.validate_live_history(&projected).await?;
         self.state
             .native_epoch_handoff_mut()
@@ -112,6 +112,12 @@ impl AgentHost<'_> {
             };
             if persistent_model {
                 *self.state.pending_model_mut() = Some(pending.clone());
+                // The exact, post-hook and post-policy request is now the
+                // sole retry authority. Publish the handoff in this same
+                // checkpoint, not a second copy of the earlier prepared view.
+                // Legacy/non-journaled requests still retain the prepared
+                // hook state until their original completion boundary.
+                self.state.hook_progress_mut().prepared_model = None;
             }
             self.state.hook_progress_mut().prepared_sources = None;
             self.commit().await?;

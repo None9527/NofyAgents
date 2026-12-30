@@ -4,7 +4,9 @@ use crate::{Error, Message, ToolCall};
 // constructors or mutable access to archived payloads.
 #[cfg(any(feature = "sqlite", feature = "network-storage"))]
 #[doc(hidden)]
-pub use crate::context_policy::history_segments::{NativeHistorySeal, NativeHistoryWrite};
+pub use crate::context_policy::history_segments::{
+    FrozenSnapshotWrite, NativeHistorySeal, NativeHistoryWrite,
+};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -234,6 +236,25 @@ pub trait Checkpointer: Send + Sync {
     async fn save_batch(&self, _writes: Vec<CheckpointWrite>) -> Result<(), Error> {
         Err(Error::Checkpoint(
             "checkpoint store does not support atomic groups".into(),
+        ))
+    }
+    /// Optional native operation: publish a frozen root and ordinary CAS
+    /// records in one transaction. Unsupported stores retain the logical
+    /// full-snapshot batch path; never emulate this with multiple saves.
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    #[doc(hidden)]
+    fn supports_frozen_snapshot_batch(&self) -> bool {
+        false
+    }
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    #[doc(hidden)]
+    async fn save_frozen_snapshot_batch(
+        &self,
+        _snapshot: FrozenSnapshotWrite,
+        _writes: Vec<CheckpointWrite>,
+    ) -> Result<(), Error> {
+        Err(Error::Checkpoint(
+            "checkpoint store does not support frozen snapshot groups".into(),
         ))
     }
     /// Compare-and-swap. `expected=None` creates a previously absent thread.

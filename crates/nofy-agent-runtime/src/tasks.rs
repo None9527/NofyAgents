@@ -22,6 +22,8 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, Weak},
 };
+#[cfg(all(test, any(feature = "sqlite", feature = "network-storage")))]
+pub(crate) use tests::{freeze_media_task, recover_frozen_media_task};
 use tokio::{
     sync::{Mutex as AsyncMutex, Notify},
     task::JoinSet,
@@ -324,7 +326,9 @@ impl Scope {
             },
             false,
         )?;
-        let result = journal.admit(task_id, &task, &self.shared.notify).await?;
+        let result = journal
+            .admit(task_id, &task, &self.shared.notify, Some(ctx))
+            .await?;
         if let Err(error) = self.start_prepared(&owner, prepared) {
             journal.poison(error.to_string());
             self.shared.notify.notify_waiters();

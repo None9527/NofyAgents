@@ -513,7 +513,6 @@ impl NetworkRuntimeCore {
         self.history_put_node(tx, &node).await?;
         Ok(next)
     }
-    #[cfg(test)]
     pub(super) async fn history_fork(
         &self,
         tx: &mut NativeTransaction<'_>,

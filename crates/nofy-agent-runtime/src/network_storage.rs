@@ -802,8 +802,8 @@ impl NetworkRuntimeCore {
                 head = self.history_append(tx, &head, &chunk, proofs).await?;
             }
             plan.finish(head.clone())?;
-            let receipt = epoch.and_then(|epoch| plan.seal(key, epoch));
             let payload = encode(&plan.root)?;
+            let receipt = epoch.and_then(|epoch| plan.seal(key, epoch, &payload));
             let revision = plan.root.checkpoint.revision;
             let composition = plan.root.checkpoint.composition.clone();
             self.save_checkpoint_encoded(tx, key, expected, plan.root.checkpoint, payload)
@@ -1039,6 +1039,60 @@ impl NetworkRuntimeCore {
         tx.commit().await
     }
 
+    async fn save_frozen_snapshot_batch_bound(
+        &self,
+        snapshot: crate::state::FrozenSnapshotWrite,
+        writes: Vec<crate::state::CheckpointWrite>,
+        proof: &Lease,
+    ) -> Result<(), Error> {
+        let writes = crate::state::prepare_checkpoint_batch(writes)?;
+        let (source, _, _) = snapshot.source_binding();
+        if writes
+            .iter()
+            .any(|row| row.key == snapshot.key || row.key == source)
+        {
+            return Err(invalid("frozen snapshot batch key conflicts"));
+        }
+        let mut tx = self.begin().await?;
+        self.check_lease(&mut tx, proof).await?;
+        let epoch = proof.checkpoint_epoch();
+        let (source, revision, composition) = snapshot.source_binding();
+        let (stored_revision, payload) = self
+            .load_checkpoint_payload(&mut tx, source, true)
+            .await?
+            .ok_or_else(|| invalid("frozen source checkpoint missing"))?;
+        let root = crate::context_policy::history_segments::Root::parse(&payload)?;
+        snapshot.validate_source(
+            &root,
+            &payload,
+            u64::try_from(stored_revision)
+                .map_err(|_| invalid("invalid frozen source revision"))?,
+            &epoch,
+        )?;
+        let head = snapshot.source.catalog_head();
+        self.verify_history_root_with_lock(&mut tx, source, revision, composition, head, true)
+            .await?;
+        let lineage =
+            crate::context_policy::history_catalog::lineage_id(&snapshot.key, 1, "frozen-task");
+        let fork = self
+            .history_fork(&mut tx, head, lineage, head.visible_end())
+            .await?;
+        let plan = snapshot.plan(root, fork)?;
+        self.save_catalog_plan(&mut tx, &snapshot.key, None, None, plan, None)
+            .await?;
+        for write in writes {
+            self.save_checkpoint_full(
+                &mut tx,
+                &write.key,
+                write.expected,
+                write.checkpoint,
+                Some(epoch.clone()),
+            )
+            .await?;
+        }
+        self.check_lease(&mut tx, proof).await?;
+        tx.commit().await
+    }
     async fn save_bound(
         &self,
         key: &str,
@@ -1119,6 +1173,19 @@ impl Checkpointer for NetworkRuntimeCore {
 }
 #[async_trait::async_trait]
 impl Checkpointer for NetworkFencedState {
+    fn supports_frozen_snapshot_batch(&self) -> bool {
+        true
+    }
+    async fn save_frozen_snapshot_batch(
+        &self,
+        snapshot: crate::state::FrozenSnapshotWrite,
+        writes: Vec<crate::state::CheckpointWrite>,
+    ) -> Result<(), Error> {
+        self.core
+            .save_frozen_snapshot_batch_bound(snapshot, writes, &self.proof)
+            .await
+    }
+
     fn supports_atomic_batch(&self) -> bool {
         true
     }

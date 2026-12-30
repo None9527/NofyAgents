@@ -13,17 +13,18 @@ use crate::{
 use std::{
     collections::{BTreeMap, VecDeque},
     ops::{Deref, DerefMut},
+    sync::Arc,
 };
 
 pub(super) struct LiveState {
-    state: RunState,
+    state: Arc<RunState>,
     #[cfg(any(feature = "sqlite", feature = "network-storage"))]
     seal: Option<NativeHistorySeal>,
 }
 impl From<RunState> for LiveState {
     fn from(state: RunState) -> Self {
         Self {
-            state,
+            state: Arc::new(state),
             #[cfg(any(feature = "sqlite", feature = "network-storage"))]
             seal: None,
         }
@@ -38,12 +39,12 @@ impl Deref for LiveState {
 impl DerefMut for LiveState {
     fn deref_mut(&mut self) -> &mut RunState {
         self.invalidate();
-        &mut self.state
+        Arc::make_mut(&mut self.state)
     }
 }
 macro_rules! metadata_access {
     ($($name:ident, $field:ident : $ty:ty;)*) => {
-        $(pub(super) fn $name(&mut self) -> &mut $ty { &mut self.state.$field })*
+        $(pub(super) fn $name(&mut self) -> &mut $ty { &mut Arc::make_mut(&mut self.state).$field })*
     };
 }
 impl LiveState {
@@ -54,17 +55,39 @@ impl LiveState {
         }
     }
     pub(super) fn into_public(self) -> RunState {
-        self.state
+        Arc::unwrap_or_clone(self.state)
+    }
+    /// An admitted tool borrows the exact immutable state. Ordinary tools
+    /// release it before the next mutation; retained evidence/child contexts
+    /// keep the original while the parent makes its first divergent write.
+    pub(super) fn freeze_tool_state(&self) -> Arc<RunState> {
+        Arc::clone(&self.state)
+    }
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    pub(super) fn frozen_history_source(&self) -> Option<crate::context::FrozenToolHistorySource> {
+        self.seal
+            .clone()
+            .map(|seal| crate::context::FrozenToolHistorySource {
+                seal,
+                state: Arc::downgrade(&self.state),
+            })
+    }
+    pub(super) fn projected_messages(&self) -> Result<Vec<Message>, crate::Error> {
+        #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+        if let Some(seal) = &self.seal {
+            return crate::context_policy::projected_messages_sealed(self, seal);
+        }
+        crate::context_policy::projected_messages(self)
     }
     pub(super) fn append(&mut self, message: Message) {
-        self.state.messages.push(message);
+        Arc::make_mut(&mut self.state).messages.push(message);
     }
     pub(super) fn extend(&mut self, messages: impl IntoIterator<Item = Message>) {
-        self.state.messages.extend(messages);
+        Arc::make_mut(&mut self.state).messages.extend(messages);
     }
     pub(super) fn replace_history(&mut self, messages: Vec<Message>) {
         self.invalidate();
-        self.state.messages = messages;
+        Arc::make_mut(&mut self.state).messages = messages;
     }
     #[cfg(any(feature = "sqlite", feature = "network-storage"))]
     pub(super) fn prepare_write(
@@ -97,7 +120,7 @@ impl LiveState {
                 version: 1,
                 revision,
                 composition: composition.into(),
-                state: self.state.clone(),
+                state: self.state.as_ref().clone(),
             }))
         }
     }
@@ -123,11 +146,9 @@ impl LiveState {
                 self.state.messages = std::mem::take(&mut self.messages);
             }
         }
-        let messages = std::mem::take(&mut self.state.messages);
-        let detached = Detached {
-            state: &mut self.state,
-            messages,
-        };
+        let state = Arc::make_mut(&mut self.state);
+        let messages = std::mem::take(&mut state.messages);
+        let detached = Detached { state, messages };
         let mut tail = detached.state.clone();
         tail.messages = detached
             .messages
@@ -141,10 +162,11 @@ impl LiveState {
         call_id: &str,
         is_error: bool,
     ) -> Result<(), crate::Error> {
+        let state = Arc::make_mut(&mut self.state);
         crate::mailbox::finish_user_command(
-            &self.state.messages,
-            &mut self.state.input_progress,
-            &mut self.state.hook_progress,
+            &state.messages,
+            &mut state.input_progress,
+            &mut state.hook_progress,
             call_id,
             is_error,
         )
@@ -157,9 +179,10 @@ impl LiveState {
         call: &ToolCall,
         revision: u64,
     ) -> Result<(), crate::Error> {
+        let state = Arc::make_mut(&mut self.state);
         crate::task_evidence::CommittedToolEvidence::record(
-            &self.state.messages,
-            &mut self.state.committed_tool_evidence,
+            &state.messages,
+            &mut state.committed_tool_evidence,
             scope,
             composition,
             operation_id,
@@ -168,7 +191,8 @@ impl LiveState {
         )
     }
     pub(super) fn recipe_output_parts(&mut self) -> (&str, &mut crate::recipe::RecipeProgress) {
-        (&self.state.output, &mut self.state.recipe_progress)
+        let state = Arc::make_mut(&mut self.state);
+        (&state.output, &mut state.recipe_progress)
     }
     metadata_access! {
         agent_message_cursor_mut, agent_message_cursor: u64;

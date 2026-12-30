@@ -1,7 +1,7 @@
 {
   "format": "nofy.module-package/v1",
   "name": "context-compaction",
-  "version": "0.3.8",
+  "version": "0.3.9",
   "description": "Recoverable historical working scopes, native epochs, original-media recall and metadata-only compaction.",
   "parameters_schema": {
     "type": "object",
@@ -15,6 +15,7 @@
         "default": "tail_keep"
       },
       "context_window": {
+        "description": "Compaction planning target; estimates do not override actual model or provider capacity.",
         "type": "integer",
         "minimum": 256,
         "maximum": 10000000,
@@ -72,7 +73,7 @@
         "native_epoch_selection": true,
         "historical_scopes": true,
         "media_projection": true,
-        "native_policy": "indexed_compaction_v1"
+        "native_policy": "indexed_compaction_v2"
       },
       "dependencies": {
         "model": {

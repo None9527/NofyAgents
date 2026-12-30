@@ -183,3 +183,112 @@ async fn explicit_persistence_cannot_be_erased_and_missing_checkpoint_fails_befo
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
+
+struct MarkPrepared(Arc<AtomicUsize>);
+#[async_trait::async_trait]
+impl hooks::HookHandler for MarkPrepared {
+    async fn handle(
+        &self,
+        event: &hooks::HookEvent,
+        _: &RunContext,
+    ) -> Result<hooks::HookDecision, Error> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let mut payload = event.payload.clone();
+        payload["request"]["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "role": "system", "content": "exact hook-added context"
+            }));
+        Ok(hooks::HookDecision::Patch { payload })
+    }
+}
+
+struct ObservePrepared(Arc<std::sync::Mutex<Vec<serde_json::Value>>>);
+#[async_trait::async_trait]
+impl Model for ObservePrepared {
+    async fn complete(
+        &self,
+        request: ModelRequest,
+        _: &RunContext,
+    ) -> Result<ModelResponse, Error> {
+        self.0
+            .lock()
+            .unwrap()
+            .push(serde_json::to_value(request).unwrap());
+        Ok(ModelResponse {
+            output: "done".into(),
+            ..Default::default()
+        })
+    }
+}
+
+#[tokio::test]
+async fn pending_model_owns_one_exact_hooked_request_after_lost_primary_commit() {
+    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hooks_called = Arc::new(AtomicUsize::new(0));
+    let catalog = hooks::EventCatalog::runtime();
+    let registration = Arc::new(
+        hooks::HookRegistration::new(
+            "mark-prepared".into(),
+            catalog.get("before_model").unwrap().clone(),
+            hooks::HookRule {
+                event: "before_model".into(),
+                priority: 0,
+                timeout_ms: 5000,
+                failure: hooks::FailurePolicy::Closed,
+                matches: None,
+            },
+            Arc::new(MarkPrepared(hooks_called.clone())),
+        )
+        .unwrap(),
+    );
+    let mut components = Components::default();
+    components
+        .models
+        .insert("model".into(), Arc::new(ObservePrepared(observed.clone())));
+    components
+        .prompts
+        .insert("prompt".into(), Arc::new(StaticPrompt("act".into())));
+    let store = Arc::new(InMemoryCheckpointer::default());
+    let agent = AgentBuilder::new("one-physical-request")
+        .model("model")
+        .prompt("prompt")
+        .compile(&components)
+        .unwrap()
+        .with_hooks(hooks::HookBus::new(catalog, vec![registration]).unwrap())
+        .with_binding("journal", Arc::new(ModelJournalBinding))
+        .with_checkpointer(Arc::new(LoseResult {
+            inner: store.clone(),
+            failed: AtomicBool::new(false),
+        }));
+    let key = format!(
+        "{}:{}thread",
+        "one-physical-request".len(),
+        "one-physical-request"
+    );
+    let large = "original context ".repeat(100_000);
+    assert!(matches!(
+        agent.invoke(RunInput::new(&large), context()).await,
+        Err(Error::Checkpoint(_))
+    ));
+    let checkpoint = store.load(&key).await.unwrap().unwrap();
+    let pending = checkpoint.state.pending_model.as_ref().unwrap();
+    assert!(checkpoint.state.hook_progress.prepared_model.is_none());
+    assert_eq!(
+        serde_json::to_value(&pending.request).unwrap(),
+        observed.lock().unwrap()[0]
+    );
+    assert!(pending.request.messages.iter().any(
+        |m| matches!(m, Message::System { content } if content == "exact hook-added context")
+    ));
+    let RunOutcome::Completed { output, state } =
+        agent.invoke(RunInput::resume(), context()).await.unwrap()
+    else {
+        panic!("physical model receipt must recover");
+    };
+    assert_eq!(output, "done");
+    assert_eq!(observed.lock().unwrap().len(), 1);
+    assert_eq!(hooks_called.load(Ordering::SeqCst), 1);
+    assert!(state.pending_model.is_none() && state.hook_progress.prepared_model.is_none());
+}

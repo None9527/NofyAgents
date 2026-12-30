@@ -172,9 +172,10 @@ fn save_catalog_plan(
                 head = history_catalog::append(tx, &head, &chunk, proofs)?;
             }
             plan.finish(head.clone())?;
-            let receipt = epoch.and_then(|epoch| plan.seal(key, epoch));
+            let payload = serde_json::to_string(&plan.root).map_err(db_error)?;
+            let receipt = epoch.and_then(|epoch| plan.seal(key, epoch, &payload));
             (
-                serde_json::to_string(&plan.root).map_err(db_error)?,
+                payload,
                 Some(head),
                 receipt,
                 plan.root.checkpoint.composition,
@@ -1220,6 +1221,56 @@ impl SqliteStore {
         })
         .await
     }
+    async fn save_frozen_snapshot_batch_guarded(
+        &self,
+        snapshot: crate::state::FrozenSnapshotWrite,
+        writes: Vec<crate::state::CheckpointWrite>,
+        lease: Lease,
+    ) -> Result<(), Error> {
+        let writes = crate::state::prepare_checkpoint_batch(writes)?;
+        let (source, _, _) = snapshot.source_binding();
+        if writes
+            .iter()
+            .any(|row| row.key == snapshot.key || row.key == source)
+        {
+            return Err(db_error("frozen snapshot batch key conflicts"));
+        }
+        let clock = self.clock.clone();
+        self.transaction_scoped(Some(lease.clone()), move |tx| {
+            check_lease(tx, &lease, clock.now_ms())?;
+            let epoch = lease.checkpoint_epoch();
+            let (source, revision, composition) = snapshot.source_binding();
+            let (stored_revision, payload): (u64, String) = tx
+                .query_row(
+                    "SELECT revision,payload FROM agent_runtime_checkpoints WHERE key=?1",
+                    [source],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(db_error)?;
+            let root = crate::context_policy::history_segments::Root::parse(&payload)?;
+            snapshot.validate_source(&root, &payload, stored_revision, &epoch)?;
+            let head = snapshot.source.catalog_head();
+            history_catalog::verify_root(tx, source, revision, composition, head)?;
+            let lineage =
+                crate::context_policy::history_catalog::lineage_id(&snapshot.key, 1, "frozen-task");
+            let fork = history_catalog::fork(tx, head, lineage, head.visible_end())?;
+            let plan = snapshot.plan(root, fork)?;
+            let version = history_catalog::require_marked(tx)?;
+            save_catalog_plan(tx, &snapshot.key, None, None, plan, None, version)?;
+            for write in writes {
+                save_full_checkpoint(
+                    tx,
+                    &write.key,
+                    write.expected,
+                    write.checkpoint,
+                    Some(epoch.clone()),
+                )?;
+            }
+            check_lease(tx, &lease, clock.now_ms())?;
+            Ok(())
+        })
+        .await
+    }
     async fn save_guarded(
         &self,
         key: &str,
@@ -1473,6 +1524,19 @@ impl Checkpointer for SqliteStore {
 }
 #[async_trait::async_trait]
 impl Checkpointer for GuardedCheckpointer {
+    fn supports_frozen_snapshot_batch(&self) -> bool {
+        true
+    }
+    async fn save_frozen_snapshot_batch(
+        &self,
+        snapshot: crate::state::FrozenSnapshotWrite,
+        writes: Vec<crate::state::CheckpointWrite>,
+    ) -> Result<(), Error> {
+        self.store
+            .save_frozen_snapshot_batch_guarded(snapshot, writes, self.lease.clone())
+            .await
+    }
+
     fn supports_atomic_batch(&self) -> bool {
         true
     }

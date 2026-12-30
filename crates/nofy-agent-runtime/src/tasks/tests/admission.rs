@@ -670,12 +670,12 @@ async fn mysql_native_task_and_message_scale() {
     native_network_collaboration_contract("NOFY_TEST_RUNTIME_MYSQL_URL").await;
 }
 
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
 struct SnapshotChild {
     observed: Arc<Mutex<Vec<Arc<RunState>>>>,
     count: Arc<AtomicUsize>,
 }
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
 #[async_trait::async_trait]
 impl ToolDispatch for SnapshotChild {
     fn is_resumable(&self) -> bool {
@@ -750,6 +750,7 @@ async fn native_same_snapshot_recovery_cut_reuses_exact_arc_across_distinct_task
                     identity: "snapshot-child/v1".into(),
                 },
                 &Notify::new(),
+                None,
             )
             .await
             .unwrap();
@@ -872,7 +873,7 @@ async fn native_settled_outcome_is_immutable_and_exact_replay_is_noop() {
         identity: "identity".into(),
     };
     let notify = Notify::new();
-    tasks.admit("one", &task, &notify).await.unwrap();
+    tasks.admit("one", &task, &notify, None).await.unwrap();
     let outcome = TaskOutcome::Completed(json!({"value":7}));
     tasks.settle("one", outcome.clone(), &notify).await.unwrap();
     let before = store.load(&key).await.unwrap().unwrap();
@@ -891,7 +892,7 @@ async fn native_settled_outcome_is_immutable_and_exact_replay_is_noop() {
         call_id: "other".into(),
         ..task
     };
-    tasks.admit("two", &other, &notify).await.unwrap();
+    tasks.admit("two", &other, &notify, None).await.unwrap();
     tasks
         .settle(
             "two",
@@ -919,4 +920,531 @@ async fn native_settled_outcome_is_immutable_and_exact_replay_is_noop() {
         tasks.view(Some("two")).await.unwrap()["result"]["after"],
         true
     );
+}
+
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+async fn exercise_frozen_task_snapshot_native(
+    handle: &crate::runtime_contract::RuntimeHandle,
+    path: Option<&std::path::Path>,
+    mib: usize,
+    fork_enabled: bool,
+) {
+    use crate::{
+        lease::LeaseAuthority,
+        state::{CheckpointWrite, FrozenSnapshotWrite, NativeHistoryWrite},
+    };
+    use std::time::{Duration, Instant};
+
+    let suffix = uuid::Uuid::new_v4().to_string();
+    let source_key = format!("frozen-source-{suffix}");
+    let context = RunContext::new(format!("thread-{suffix}"), format!("root-{suffix}"));
+    let journal_key =
+        serde_json::to_string(&("agent-tasks/v1", &context.thread_id, &context.run_id)).unwrap();
+    let lease = handle
+        .acquire_lease(
+            source_key.clone(),
+            "frozen-test".into(),
+            Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
+    let store = Arc::new(handle.fenced_state(&lease).unwrap());
+    assert!(store.supports_frozen_snapshot_batch());
+
+    let mut state = RunState {
+        complete: true,
+        messages: vec![
+            Message::User {
+                content: "seed".into(),
+            },
+            Message::Assistant {
+                content: "h".repeat(mib * 1024 * 1024),
+                tool_calls: vec![],
+            },
+        ],
+        ..Default::default()
+    };
+    let checkpoint = |revision, state| Checkpoint {
+        version: 1,
+        revision,
+        composition: "fixture".into(),
+        state,
+    };
+    let mut seal = store
+        .save_native(
+            &source_key,
+            None,
+            NativeHistoryWrite::full(checkpoint(1, state.clone())),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let mut ledger = TaskStorage::open(Some(store.clone()), journal_key.clone(), "fixture".into())
+        .await
+        .unwrap();
+    let mut originals = Vec::new();
+    let mut measurements = Vec::new();
+    for step in 2..=3u64 {
+        state.complete = false;
+        state.model_sequence = step;
+        let call = ToolCall {
+            id: format!("call-{step}"),
+            name: "agent_tasks".into(),
+            arguments: json!({"step":step}),
+        };
+        state.in_flight = Some(call.clone());
+        state.messages.push(Message::User {
+            content: format!("new input {step}"),
+        });
+        let mut tail = RunState {
+            complete: false,
+            model_sequence: step,
+            in_flight: Some(call.clone()),
+            ..Default::default()
+        };
+        tail.messages = state.messages[2..].to_vec();
+        let write = NativeHistoryWrite::delta(seal, &state, checkpoint(step, tail)).unwrap();
+        seal = store
+            .save_native(&source_key, Some(step - 1), write)
+            .await
+            .unwrap()
+            .unwrap();
+        // Confirm the logical source is exactly the one supplied at the
+        // admitted tool boundary before exercising native fork admission.
+        let snapshot = Arc::new(state.clone());
+        let mut ctx = crate::tools::call_context(&call.id, &context).unwrap();
+        ctx.insert(crate::context::ToolInvocationState(snapshot.clone()));
+        ctx.insert(crate::context::FrozenToolHistorySource {
+            seal: seal.clone(),
+            state: Arc::downgrade(&snapshot),
+        });
+        let task = LaunchTask {
+            tool: "child".into(),
+            arguments: json!({"step":step}),
+            call_id: call.id,
+            state: snapshot.clone(),
+            identity: "fixture-child/v1".into(),
+        };
+        let id = format!("task-{step}");
+        let start = Instant::now();
+        ledger
+            .admit(&id, &task, &Notify::new(), fork_enabled.then_some(&ctx))
+            .await
+            .unwrap();
+        measurements.push(start.elapsed().as_micros());
+        originals.push((id, snapshot));
+    }
+    // An invalid sibling CAS rolls back the published head and destination
+    // checkpoint, not merely the task marker.
+    let rejected = format!("rejected-{suffix}");
+    assert!(
+        store
+            .save_frozen_snapshot_batch(
+                FrozenSnapshotWrite {
+                    source: seal.clone(),
+                    key: rejected.clone(),
+                    composition: "fixture".into()
+                },
+                vec![CheckpointWrite {
+                    key: journal_key.clone(),
+                    expected: None,
+                    checkpoint: checkpoint(1, RunState::default())
+                }],
+            )
+            .await
+            .is_err()
+    );
+    assert!(store.load(&rejected).await.unwrap().is_none());
+
+    #[cfg(feature = "sqlite")]
+    if let Some(path) = path {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        let original: String = conn
+            .query_row(
+                "SELECT payload FROM agent_runtime_checkpoints WHERE key=?1",
+                [&source_key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut corrupted: Value = serde_json::from_str(&original).unwrap();
+        corrupted["state"]["data"] = json!({"different":"same revision and head"});
+        conn.execute(
+            "UPDATE agent_runtime_checkpoints SET payload=?1 WHERE key=?2",
+            rusqlite::params![serde_json::to_string(&corrupted).unwrap(), source_key],
+        )
+        .unwrap();
+        let corrupted_dest = format!("corrupted-snapshot-{suffix}");
+        let corrupted_marker = format!("corrupted-marker-{suffix}");
+        assert!(
+            store
+                .save_frozen_snapshot_batch(
+                    FrozenSnapshotWrite {
+                        source: seal.clone(),
+                        key: corrupted_dest.clone(),
+                        composition: "fixture".into()
+                    },
+                    vec![CheckpointWrite {
+                        key: corrupted_marker.clone(),
+                        expected: None,
+                        checkpoint: checkpoint(1, RunState::default())
+                    }],
+                )
+                .await
+                .is_err()
+        );
+        assert!(store.load(&corrupted_dest).await.unwrap().is_none());
+        assert!(store.load(&corrupted_marker).await.unwrap().is_none());
+        conn.execute(
+            "UPDATE agent_runtime_checkpoints SET payload=?1 WHERE key=?2",
+            rusqlite::params![original, source_key],
+        )
+        .unwrap();
+    }
+
+    // Replace the parent entirely, then recover each immutable admission.
+    store
+        .save(&source_key, Some(3), checkpoint(4, RunState::default()))
+        .await
+        .unwrap();
+    let stale_snapshot = format!("stale-snapshot-{suffix}");
+    let stale_marker = format!("stale-marker-{suffix}");
+    assert!(
+        store
+            .save_frozen_snapshot_batch(
+                FrozenSnapshotWrite {
+                    source: seal,
+                    key: stale_snapshot.clone(),
+                    composition: "fixture".into()
+                },
+                vec![CheckpointWrite {
+                    key: stale_marker.clone(),
+                    expected: None,
+                    checkpoint: checkpoint(1, RunState::default())
+                }],
+            )
+            .await
+            .is_err()
+    );
+    assert!(store.load(&stale_snapshot).await.unwrap().is_none());
+    assert!(store.load(&stale_marker).await.unwrap().is_none());
+    drop(ledger);
+    let ledger = TaskStorage::open(Some(store.clone()), journal_key, "fixture".into())
+        .await
+        .unwrap();
+    let restored = ledger.recoverable().await.unwrap();
+    assert_eq!(restored.len(), 2);
+    for ((id, actual), (expected_id, expected)) in restored.into_iter().zip(originals.iter()) {
+        assert_eq!(&id, expected_id);
+        assert_eq!(actual.state.model_sequence, expected.model_sequence);
+        assert_eq!(actual.state.messages, expected.messages);
+        assert_eq!(
+            serde_json::to_value(&*actual.state).unwrap(),
+            serde_json::to_value(&**expected).unwrap()
+        );
+    }
+    #[cfg(feature = "sqlite")]
+    if let Some(path) = path {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        let (roots, blob_count, bytes, checkpoint_bytes): (u64,u64,u64,u64) = conn.query_row(
+            "SELECT (SELECT count(*) FROM agent_runtime_history_roots_v1), (SELECT count(*) FROM agent_runtime_history_blobs_v1), (SELECT COALESCE(sum(byte_len),0) FROM agent_runtime_history_blobs_v1), (SELECT COALESCE(sum(length(CAST(payload AS BLOB))),0) FROM agent_runtime_checkpoints)",
+            [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+        // Source replacement retires its root, not the two task snapshot
+        // roots. The original two messages were one oversized whole chunk
+        // or two chunks; no new copy of the large original bytes.
+        assert_eq!(roots, if fork_enabled { 2 } else { 0 });
+        if fork_enabled {
+            assert!(checkpoint_bytes < 64 * 1024);
+        } else {
+            assert!(checkpoint_bytes >= (2 * mib * 1024 * 1024) as u64);
+        }
+        assert!(blob_count <= 2);
+        assert!(bytes < (mib * 1024 * 1024 + 4096) as u64);
+        eprintln!(
+            "native_frozen_snapshot mib={mib} fork={fork_enabled} roots={roots} chunks={blob_count} stored_blob_bytes={bytes} checkpoint_bytes={checkpoint_bytes} admission_us={measurements:?}"
+        );
+    }
+    #[cfg(not(feature = "sqlite"))]
+    let _ = (path, measurements);
+    handle.release_lease(&lease).await.unwrap();
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_frozen_task_snapshot_native() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frozen.sqlite");
+    let native = crate::durable::SqliteStore::open(&path).unwrap();
+    exercise_frozen_task_snapshot_native(
+        &crate::runtime_contract::RuntimeHandle::erase(native),
+        Some(&path),
+        1,
+        true,
+    )
+    .await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+#[ignore = "explicit distinct-state native snapshot storage profile"]
+async fn sqlite_frozen_task_snapshot_native_profile() {
+    for mib in [1, 10, 100] {
+        for fork_enabled in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("frozen.sqlite");
+            let native = crate::durable::SqliteStore::open(&path).unwrap();
+            exercise_frozen_task_snapshot_native(
+                &crate::runtime_contract::RuntimeHandle::erase(native),
+                Some(&path),
+                mib,
+                fork_enabled,
+            )
+            .await;
+        }
+    }
+}
+
+#[cfg(feature = "network-storage")]
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL database"]
+async fn postgres_frozen_task_snapshot_native() {
+    let native = crate::network_storage::NetworkRuntimeCore::connect(
+        &std::env::var("NOFY_TEST_RUNTIME_POSTGRES_URL").unwrap(),
+    )
+    .await
+    .unwrap();
+    exercise_frozen_task_snapshot_native(
+        &crate::runtime_contract::RuntimeHandle::erase(native),
+        None,
+        1,
+        true,
+    )
+    .await;
+}
+
+#[cfg(feature = "network-storage")]
+#[tokio::test]
+#[ignore = "requires dedicated MySQL database"]
+async fn mysql_frozen_task_snapshot_native() {
+    let native = crate::network_storage::NetworkRuntimeCore::connect(
+        &std::env::var("NOFY_TEST_RUNTIME_MYSQL_URL").unwrap(),
+    )
+    .await
+    .unwrap();
+    exercise_frozen_task_snapshot_native(
+        &crate::runtime_contract::RuntimeHandle::erase(native),
+        None,
+        1,
+        true,
+    )
+    .await;
+}
+
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) struct FrozenMediaTask {
+    pub(crate) source_key: String,
+    context: RunContext,
+    expected: Arc<RunState>,
+}
+
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) async fn freeze_media_task(
+    handle: &crate::runtime_contract::RuntimeHandle,
+    reference: crate::media::MediaReference,
+) -> FrozenMediaTask {
+    use crate::{lease::LeaseAuthority, state::NativeHistoryWrite};
+    let suffix = uuid::Uuid::new_v4().to_string();
+    let source_key = format!("frozen-media-parent-{suffix}");
+    let context = RunContext::new(
+        format!("media-thread-{suffix}"),
+        format!("media-root-{suffix}"),
+    );
+    let key =
+        serde_json::to_string(&("agent-tasks/v1", &context.thread_id, &context.run_id)).unwrap();
+    let lease = handle
+        .acquire_lease(
+            source_key.clone(),
+            "media-seed".into(),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    let store = Arc::new(handle.fenced_state(&lease).unwrap());
+    let mut initial = RunState {
+        messages: vec![
+            Message::System {
+                content: "system authority".into(),
+            },
+            Message::UserParts {
+                content: vec![crate::InputPart::Media { reference }],
+            },
+            Message::Assistant {
+                content: "A".repeat(300_000),
+                tool_calls: vec![],
+            },
+            Message::User {
+                content: "ordered follow-up".into(),
+            },
+            Message::Assistant {
+                content: "B".repeat(300_000),
+                tool_calls: vec![],
+            },
+        ],
+        complete: true,
+        ..Default::default()
+    };
+    let seal = store
+        .save_native(
+            &source_key,
+            None,
+            NativeHistoryWrite::full(Checkpoint {
+                version: 1,
+                revision: 1,
+                composition: "fixture".into(),
+                state: initial.clone(),
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let call = ToolCall {
+        id: "spawn-media-child".into(),
+        name: "agent_tasks".into(),
+        arguments: json!({}),
+    };
+    initial.complete = false;
+    initial.in_flight = Some(call.clone());
+    initial.model_sequence = 7;
+    let tail = RunState {
+        complete: false,
+        in_flight: Some(call.clone()),
+        model_sequence: 7,
+        ..Default::default()
+    };
+    let write = NativeHistoryWrite::delta(
+        seal,
+        &initial,
+        Checkpoint {
+            version: 1,
+            revision: 2,
+            composition: "fixture".into(),
+            state: tail,
+        },
+    )
+    .unwrap();
+    let seal = store
+        .save_native(&source_key, Some(1), write)
+        .await
+        .unwrap()
+        .unwrap();
+    let expected = Arc::new(initial);
+    let mut ctx = crate::tools::call_context(&call.id, &context).unwrap();
+    ctx.insert(crate::context::ToolInvocationState(expected.clone()));
+    ctx.insert(crate::context::FrozenToolHistorySource {
+        seal,
+        state: Arc::downgrade(&expected),
+    });
+    let mut ledger = TaskStorage::open(Some(store.clone()), key, "fixture".into())
+        .await
+        .unwrap();
+    ledger
+        .admit(
+            "media-child",
+            &LaunchTask {
+                tool: "child".into(),
+                arguments: json!({}),
+                call_id: call.id,
+                state: expected.clone(),
+                identity: "snapshot-child/v1".into(),
+            },
+            &Notify::new(),
+            Some(&ctx),
+        )
+        .await
+        .unwrap();
+    // Simulate a committed parent replacement. Its logical checkpoint
+    // contains no remaining history or media reference.
+    store
+        .save(
+            &source_key,
+            Some(2),
+            Checkpoint {
+                version: 1,
+                revision: 3,
+                composition: "fixture".into(),
+                state: RunState::default(),
+            },
+        )
+        .await
+        .unwrap();
+    drop(ledger);
+    handle.release_lease(&lease).await.unwrap();
+    FrozenMediaTask {
+        source_key,
+        context,
+        expected,
+    }
+}
+
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) async fn recover_frozen_media_task(
+    handle: &crate::runtime_contract::RuntimeHandle,
+    mut fixture: FrozenMediaTask,
+) {
+    use crate::lease::LeaseAuthority;
+    let lease = handle
+        .acquire_lease(
+            fixture.source_key.clone(),
+            "media-recover".into(),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    let fenced = Arc::new(handle.fenced_state(&lease).unwrap());
+    let count = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let mut drivers = ToolCatalog::new();
+    drivers
+        .insert(ToolEntry {
+            definition: nofy_tool::types::ToolDefinition::function(
+                "child",
+                Some("media snapshot fixture"),
+                json!({"type":"object"}),
+            ),
+            dispatch: Arc::new(SnapshotChild {
+                observed: observed.clone(),
+                count: count.clone(),
+            }),
+        })
+        .unwrap();
+    fixture.context.capabilities.insert(Drivers(drivers));
+    let (scope, owner) = Scope::open(&fixture.context, Some(fenced.clone()), "fixture", None)
+        .await
+        .unwrap();
+    scope.recover().await.unwrap();
+    scope.finish().await.unwrap();
+    assert_eq!(
+        scope.read(Some("media-child"), 0).await.unwrap()["result"]["count"],
+        1
+    );
+    owner.shutdown().await;
+    drop(scope);
+    // Reopen the attached-task journal again under the same live authority.
+    let (scope, owner) = Scope::open(&fixture.context, Some(fenced), "fixture", None)
+        .await
+        .unwrap();
+    scope.recover().await.unwrap();
+    scope.finish().await.unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    {
+        let observed = observed.lock().unwrap();
+        let [actual] = observed.as_slice() else {
+            panic!("one recovered execution")
+        };
+        assert_eq!(
+            serde_json::to_value(actual.as_ref()).unwrap(),
+            serde_json::to_value(fixture.expected.as_ref()).unwrap()
+        );
+    }
+    owner.shutdown().await;
+    handle.release_lease(&lease).await.unwrap();
 }

@@ -661,3 +661,166 @@ async fn mysql_native_tail_contract() {
     )
     .await;
 }
+
+// A tool which consumes but does not retain its view must not cause even a
+// single clone of an existing large message. A retaining tool must see the
+// exact admitted state after the parent diverges, including metadata.
+#[test]
+fn tool_state_freeze_is_shared_until_a_retained_view_requires_divergence() {
+    fn data(state: &RunState) -> *const u8 {
+        let Some(Message::Assistant { content, .. }) = state.messages.get(1) else {
+            panic!("expected original response");
+        };
+        content.as_ptr()
+    }
+    let mut live = LiveState::from(closed_state(1024 * 1024));
+    let original_data = data(&live);
+    {
+        let left = live.freeze_tool_state();
+        let right = live.freeze_tool_state();
+        assert!(Arc::ptr_eq(&left, &right));
+        assert_eq!(data(&left), original_data);
+    }
+    *live.steps_mut() = 9;
+    live.append(Message::User {
+        content: "next turn".into(),
+    });
+    assert_eq!(data(&live), original_data);
+    let retained = live.freeze_tool_state();
+    *live.steps_mut() = 10;
+    live.replace_history(vec![Message::User {
+        content: "replacement".into(),
+    }]);
+    assert_eq!(retained.steps, 9);
+    assert_eq!(retained.messages.len(), 3);
+    assert_eq!(data(&retained), original_data);
+    assert_eq!(live.steps, 10);
+    assert_eq!(live.messages.len(), 1);
+    assert!(!Arc::ptr_eq(&retained, &live.freeze_tool_state()));
+}
+
+#[test]
+#[ignore = "explicit 1/10/100 MiB tool snapshot copy profile"]
+fn tool_state_freeze_profile() {
+    use std::{hint::black_box, time::Instant};
+    for mib in [1, 10, 100] {
+        let live = LiveState::from(closed_state(mib * 1024 * 1024));
+        let mut baseline_ns = Vec::new();
+        let mut shared_ns = Vec::new();
+        for _ in 0..12 {
+            let start = Instant::now();
+            let old = Arc::new(black_box((*live).clone()));
+            baseline_ns.push(start.elapsed().as_nanos());
+            black_box(old);
+            let start = Instant::now();
+            let new = black_box(live.freeze_tool_state());
+            shared_ns.push(start.elapsed().as_nanos());
+            assert_eq!(new.messages.len(), live.messages.len());
+            assert!(Arc::ptr_eq(&new, &live.state));
+        }
+        baseline_ns.sort_unstable();
+        shared_ns.sort_unstable();
+        eprintln!(
+            "tool_snapshot_profile mib={mib} old_median_ns={} old_p95_ns={} shared_median_ns={} shared_p95_ns={}",
+            baseline_ns[baseline_ns.len() / 2],
+            baseline_ns[baseline_ns.len() - 1],
+            shared_ns[shared_ns.len() / 2],
+            shared_ns[shared_ns.len() - 1],
+        );
+    }
+}
+
+#[cfg(feature = "sqlite")]
+async fn exercise_sealed_projection_view(mib: usize) {
+    use crate::context_policy::{ActiveContextProjection, ContextUpdate, projected_messages};
+    let dir = tempfile::tempdir().unwrap();
+    let handle = RuntimeHandle::erase(
+        crate::durable::SqliteStore::open(&dir.path().join("projection.sqlite")).unwrap(),
+    );
+    let key = "sealed-projection-view";
+    let lease = handle
+        .acquire_lease(key.into(), "fixture".into(), Duration::from_secs(120))
+        .await
+        .unwrap();
+    let store = handle.fenced_state(&lease).unwrap();
+    let mut state = closed_state(mib * 1024 * 1024);
+    state.hook_progress.input_start_index = Some(0);
+    let projection = ActiveContextProjection::from_update(
+        &state,
+        &ContextUpdate {
+            messages: vec![
+                state.messages.first().unwrap().clone(),
+                Message::Assistant {
+                    content: "working summary".into(),
+                    tool_calls: vec![],
+                },
+            ],
+            retained_from: 2,
+            retained_at: 2,
+            input_tokens: 0,
+            output_tokens: 0,
+            metadata: serde_json::json!({}),
+        },
+    )
+    .unwrap();
+    projection.install(&mut state);
+    let mut live = LiveState::from(state);
+    save(&mut live, &store, key, None, false).await;
+    assert!(
+        live.seal
+            .as_ref()
+            .unwrap()
+            .certifies_projection(live.context_progress.active_projections.first().unwrap())
+    );
+    live.append(Message::User {
+        content: "new task".into(),
+    });
+    *live.complete_mut() = false;
+    live.hook_progress_mut().input_start_index = Some(2);
+    let mut fresh = Vec::new();
+    let mut sealed = Vec::new();
+    for _ in 0..6 {
+        let start = std::time::Instant::now();
+        let strict = projected_messages(&live).unwrap();
+        fresh.push(start.elapsed().as_micros());
+        let start = std::time::Instant::now();
+        let verified = live.projected_messages().unwrap();
+        sealed.push(start.elapsed().as_micros());
+        assert_eq!(strict, verified);
+    }
+    assert_eq!(live.messages.len(), 3);
+    // Still validate the live input boundary, not merely the prior digest.
+    live.hook_progress_mut().input_start_index = Some(1);
+    assert!(live.seal.is_some());
+    assert!(live.projected_messages().is_err());
+    live.hook_progress_mut().input_start_index = Some(2);
+    // Even an arbitrary same-position rewrite invalidates the prior proof.
+    let Some(message) = live.messages.get_mut(1) else {
+        panic!("original evidence missing")
+    };
+    *message = Message::Assistant {
+        content: "tampered".into(),
+        tool_calls: vec![],
+    };
+    assert!(live.seal.is_none());
+    assert!(live.projected_messages().is_err());
+    fresh.sort_unstable();
+    sealed.sort_unstable();
+    eprintln!("sealed_projection_view mib={mib} strict_us={fresh:?} sealed_us={sealed:?}");
+    handle.release_lease(&lease).await.unwrap();
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sealed_projection_view_remains_exact_and_fails_on_changed_shape_or_raw_source() {
+    exercise_sealed_projection_view(1).await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+#[ignore = "explicit large sealed projection materialization profile"]
+async fn sealed_projection_view_profile() {
+    for mib in [1, 10, 100] {
+        exercise_sealed_projection_view(mib).await;
+    }
+}

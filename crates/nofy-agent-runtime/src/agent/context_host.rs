@@ -309,7 +309,7 @@ impl AgentHost<'_> {
                         .or_default()
                         .insert(format!("scope:{start}:{end}"));
                 }
-                let count = projected_messages(&self.state)?.len();
+                let count = self.state.projected_messages()?.len();
                 self.finish_context_inner(
                     identity,
                     prepared.operation,
@@ -381,7 +381,7 @@ impl AgentHost<'_> {
         mut update: ContextUpdate,
         governance: Option<Value>,
     ) -> Result<(), Error> {
-        let current = projected_messages(&self.state)?;
+        let current = self.state.projected_messages()?;
         let start = plan
             .get("start")
             .and_then(Value::as_u64)
@@ -464,7 +464,7 @@ impl AgentHost<'_> {
         kind: ContextUpdateKind,
         epoch: PreparedNativeEpoch,
     ) -> Result<(), Error> {
-        let current = projected_messages(&self.state)?;
+        let current = self.state.projected_messages()?;
         let before = current.len();
         if kind == ContextUpdateKind::History {
             if update.messages != self.state.messages {
@@ -630,7 +630,7 @@ impl AgentHost<'_> {
                     "context projection requires explicit policy permission".into(),
                 ));
             }
-            let before = projected_messages(&self.state)?.len();
+            let before = self.state.projected_messages()?.len();
             let projection = ActiveContextProjection::from_update(&self.state, &update)?;
             // Validate the prospective view before mutating the live state.
             let mut candidate = self.state.clone();
@@ -673,7 +673,7 @@ impl AgentHost<'_> {
                     "historical replacement would invalidate an active context projection".into(),
                 ));
             }
-            let count = projected_messages(&self.state)?.len();
+            let count = self.state.projected_messages()?.len();
             return self
                 .finish_context(identity, operation, count, count, update, governance, false)
                 .await;

@@ -300,6 +300,17 @@ impl $($generics)* BudgetStore for $target {
     };
 }
 delegate_checkpoint!(FencedRuntimeState, [], [
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    fn supports_frozen_snapshot_batch(&self) -> bool {
+        Checkpointer::supports_frozen_snapshot_batch(self.0.as_ref())
+    }
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    async fn save_frozen_snapshot_batch(
+        &self, snapshot: crate::state::FrozenSnapshotWrite, writes: Vec<crate::state::CheckpointWrite>,
+    ) -> Result<(), Error> {
+        Checkpointer::save_frozen_snapshot_batch(self.0.as_ref(), snapshot, writes).await
+    }
+
     fn fencing_epoch(&self) -> Option<crate::state::CheckpointEpoch> {
         Checkpointer::fencing_epoch(self.0.as_ref())
     }

@@ -30,6 +30,24 @@ impl ToolInvocationState {
     }
 }
 
+/// Internal proof attached only at the admitted, committed tool boundary.
+/// The weak identity prevents a different or substituted tool state from
+/// using the source reference. The actual lease/revision is checked again
+/// in the native storage transaction.
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) struct FrozenToolHistorySource {
+    pub(crate) seal: crate::state::NativeHistorySeal,
+    pub(crate) state: std::sync::Weak<crate::RunState>,
+}
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+impl FrozenToolHistorySource {
+    pub(crate) fn matches(&self, state: &std::sync::Arc<crate::RunState>) -> bool {
+        self.state
+            .upgrade()
+            .is_some_and(|original| std::sync::Arc::ptr_eq(&original, state))
+    }
+}
+
 /// Explicit, compiled capability bindings. No discovery or IO is performed by
 /// the runtime; applications supply immutable handles scoped to this agent.
 /// Bindings cannot replace run/thread identity, cancellation, or services

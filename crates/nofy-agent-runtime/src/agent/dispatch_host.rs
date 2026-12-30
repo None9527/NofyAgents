@@ -326,10 +326,14 @@ impl AgentHost<'_> {
         {
             ctx.insert(crate::mailbox::UserToolInvocation::issue(command)?);
         }
-        let invocation_state = Arc::new(self.state.clone());
+        let invocation_state = self.state.freeze_tool_state();
         ctx.insert(crate::context::ToolInvocationState(
             invocation_state.clone(),
         ));
+        #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+        if let Some(source) = self.state.frozen_history_source() {
+            ctx.insert(source);
+        }
         // A read-only snapshot is authoritative only when its current
         // checkpoint revision has already been committed to durable storage.
         if crate::task_evidence::enabled(&self.context)
@@ -340,12 +344,14 @@ impl AgentHost<'_> {
             && let Some(revision) = self.revision
         {
             ctx.insert(crate::task_evidence::TaskEvidenceView::new(
-                invocation_state,
+                invocation_state.clone(),
                 crate::events::EventScope::new(&self.agent.name, &self.context),
                 self.agent.composition.clone(),
                 revision,
             ));
         }
+        // Do not hold an extra strong reference after dispatch returns.
+        drop(invocation_state);
         ctx.insert(nofy_tool::runtime::ResumeInvocation(resume && resumable));
         let control = crate::composition::ChildControl::default();
         ctx.insert(control.clone());

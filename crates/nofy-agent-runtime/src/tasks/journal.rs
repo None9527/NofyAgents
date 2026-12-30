@@ -225,9 +225,55 @@ impl NativeJournal {
     pub async fn commit<M: Serialize>(
         &mut self,
         header: &M,
-        mut writes: Vec<CheckpointWrite>,
+        writes: Vec<CheckpointWrite>,
         notify: &Notify,
     ) -> Result<(), Error> {
+        self.commit_using(header, writes, notify, |store, writes| async move {
+            store.save_batch(writes).await
+        })
+        .await
+    }
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    pub fn supports_frozen_snapshot(&self) -> bool {
+        self.store.supports_frozen_snapshot_batch()
+    }
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    pub fn frozen_write(
+        &self,
+        key: String,
+        source: &crate::context::FrozenToolHistorySource,
+    ) -> crate::state::FrozenSnapshotWrite {
+        crate::state::FrozenSnapshotWrite {
+            source: source.seal.clone(),
+            key,
+            composition: self.composition.clone(),
+        }
+    }
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    pub async fn commit_frozen<M: Serialize>(
+        &mut self,
+        header: &M,
+        writes: Vec<CheckpointWrite>,
+        notify: &Notify,
+        snapshot: crate::state::FrozenSnapshotWrite,
+    ) -> Result<(), Error> {
+        self.commit_using(header, writes, notify, |store, writes| async move {
+            store.save_frozen_snapshot_batch(snapshot, writes).await
+        })
+        .await
+    }
+    async fn commit_using<M, F, Fut>(
+        &mut self,
+        header: &M,
+        mut writes: Vec<CheckpointWrite>,
+        notify: &Notify,
+        persist: F,
+    ) -> Result<(), Error>
+    where
+        M: Serialize,
+        F: FnOnce(Arc<dyn Checkpointer>, Vec<CheckpointWrite>) -> Fut,
+        Fut: std::future::Future<Output = Result<(), Error>>,
+    {
         self.check()?;
         let marker = self.write(
             self.key.clone(),
@@ -246,7 +292,7 @@ impl NativeJournal {
             }
         }
         let _wake = Wake(notify);
-        match self.store.save_batch(writes).await {
+        match persist(self.store.clone(), writes).await {
             Ok(()) => {
                 self.revision = Some(revision);
                 self.failure = None;

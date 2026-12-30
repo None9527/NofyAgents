@@ -33,12 +33,13 @@ impl Head {
 /// Receipt of an actual fenced native commit, not an external append assertion.
 /// Constructed only after the storage transaction has verified a prefix.
 #[doc(hidden)]
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct NativeHistorySeal {
     owner: String,
     composition: String,
     revision: u64,
     epoch: crate::state::CheckpointEpoch,
+    physical_root_digest: String,
     head: super::history_catalog::Head,
     end: usize,
     proofs: BTreeSet<ProofKey>,
@@ -46,6 +47,14 @@ pub struct NativeHistorySeal {
 impl NativeHistorySeal {
     pub(crate) fn end(&self) -> usize {
         self.end
+    }
+    pub(crate) fn certifies_projection(&self, projection: &super::ActiveContextProjection) -> bool {
+        projection.end <= self.end
+            && self.proofs.contains(&(
+                projection.start,
+                projection.end,
+                projection.source_digest.clone(),
+            ))
     }
     pub(crate) fn catalog_head(&self) -> &super::history_catalog::Head {
         &self.head
@@ -76,6 +85,66 @@ impl NativeHistorySeal {
             return Err(invalid("native history seal head changed"));
         }
         Ok(())
+    }
+}
+
+/// A lease-bound request to publish an independent immutable task snapshot
+/// from the exact, already committed native history root. No public
+/// constructor exposes an arbitrary source/checkpoint reference.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct FrozenSnapshotWrite {
+    pub(crate) source: NativeHistorySeal,
+    pub(crate) key: String,
+    pub(crate) composition: String,
+}
+impl FrozenSnapshotWrite {
+    pub(crate) fn source_binding(&self) -> (&str, u64, &str) {
+        (
+            &self.source.owner,
+            self.source.revision,
+            &self.source.composition,
+        )
+    }
+    pub(crate) fn validate_source(
+        &self,
+        root: &Root,
+        payload: &str,
+        revision: u64,
+        epoch: &crate::state::CheckpointEpoch,
+    ) -> Result<(), Error> {
+        let (key, expected, composition) = self.source_binding();
+        if self.key == key || self.key.is_empty() || self.key.starts_with("history-segment-v1:") {
+            return Err(invalid("invalid frozen snapshot destination"));
+        }
+        self.source
+            .validate_binding(key, Some(expected), composition, epoch)?;
+        self.source.validate_root(root, revision)?;
+        if system::digest_bytes(payload.as_bytes()) != self.source.physical_root_digest {
+            return Err(invalid("frozen source root payload changed"));
+        }
+        Ok(())
+    }
+    pub(crate) fn plan(
+        &self,
+        mut root: Root,
+        head: super::history_catalog::Head,
+    ) -> Result<CatalogPlan, Error> {
+        if head.visible_end() != self.source.head.visible_end()
+            || head.prefix != self.source.head.prefix
+            || head.lineage == self.source.head.lineage
+        {
+            return Err(invalid("frozen snapshot fork changed source range"));
+        }
+        root.checkpoint.revision = 1;
+        root.checkpoint.composition = self.composition.clone();
+        root.history_catalog_head = Some(head);
+        Ok(CatalogPlan {
+            root,
+            chunks: Vec::new(),
+            proofs: self.source.proofs.clone(),
+            sealed_end: self.source.head.visible_end(),
+        })
     }
 }
 
@@ -455,6 +524,7 @@ impl CatalogPlan {
         &self,
         owner: &str,
         epoch: crate::state::CheckpointEpoch,
+        payload: &str,
     ) -> Option<NativeHistorySeal> {
         let head = self.root.history_catalog_head.clone()?;
         let end = usize::try_from(head.visible_end()).ok()?;
@@ -463,6 +533,7 @@ impl CatalogPlan {
             composition: self.root.checkpoint.composition.clone(),
             revision: self.root.checkpoint.revision,
             epoch,
+            physical_root_digest: system::digest_bytes(payload.as_bytes()),
             head,
             end,
             proofs: self.proofs.clone(),

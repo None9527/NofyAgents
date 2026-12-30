@@ -9,6 +9,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod admission;
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) use admission::{freeze_media_task, recover_frozen_media_task};
 #[cfg(feature = "sqlite")]
 mod scale_baseline;
 

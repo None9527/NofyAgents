@@ -408,6 +408,7 @@ impl NativeTasks {
         id: &str,
         task: &LaunchTask,
         notify: &Notify,
+        _ctx: Option<&ToolCallContext>,
     ) -> Result<Value, Error> {
         let ordinal = self
             .header
@@ -424,6 +425,8 @@ impl NativeTasks {
             })
             .map(|(_, key)| key.clone());
         let mut writes = Vec::new();
+        #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+        let mut frozen = None;
         let snapshot = if let Some(snapshot) = cached {
             snapshot
         } else {
@@ -446,6 +449,30 @@ impl NativeTasks {
                     return Err(codec("snapshot identity changed"));
                 }
             } else {
+                #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+                let source = _ctx
+                    .and_then(|ctx| ctx.get::<crate::context::FrozenToolHistorySource>())
+                    .filter(|source| {
+                        source.matches(&task.state) && self.journal.supports_frozen_snapshot()
+                    });
+                #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+                if let Some(source) = source {
+                    frozen = Some(
+                        self.journal
+                            .frozen_write(self.snapshot_key(&snapshot), &source),
+                    );
+                    writes.push(self.journal.write(
+                        self.snapshot_proof_key(&snapshot),
+                        None,
+                        &SnapshotProof {
+                            digest: snapshot.clone(),
+                        },
+                    )?);
+                } else {
+                    writes
+                        .extend(self.new_snapshot_writes(&snapshot, task.state.as_ref().clone())?);
+                }
+                #[cfg(not(any(feature = "sqlite", feature = "network-storage")))]
                 writes.extend(self.new_snapshot_writes(&snapshot, task.state.as_ref().clone())?);
             }
             snapshot
@@ -470,6 +497,15 @@ impl NativeTasks {
         let mut header = self.header.clone();
         header.count = ordinal;
         header.active.insert(id.into(), ordinal);
+        #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+        if let Some(frozen) = frozen {
+            self.journal
+                .commit_frozen(&header, writes, notify, frozen)
+                .await?;
+        } else {
+            self.journal.commit(&header, writes, notify).await?;
+        }
+        #[cfg(not(any(feature = "sqlite", feature = "network-storage")))]
         self.journal.commit(&header, writes, notify).await?;
         self.header = header;
         self.snapshot_cache = Some((Arc::downgrade(&task.state), snapshot));

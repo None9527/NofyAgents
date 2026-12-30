@@ -518,6 +518,7 @@
     },
     "context_window": {
       "default": 262144,
+      "description": "Context organization and compaction target, not a hard model capacity limit.",
       "maximum": 10000000,
       "minimum": 256,
       "type": "integer"

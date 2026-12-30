@@ -1,7 +1,6 @@
 //! Optional executable adapters and bounded model protocol programs.
 //! Factories only bind host-installed resources; compilation never connects,
 //! resolves credentials or launches a process.
-#[cfg(feature = "rhai")]
 pub mod code;
 pub mod config;
 pub mod declarative;

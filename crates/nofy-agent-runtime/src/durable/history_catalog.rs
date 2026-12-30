@@ -395,7 +395,6 @@ pub(crate) fn append(
     put_node(tx, &new_node)?;
     Ok(next)
 }
-#[cfg(test)]
 pub(crate) fn fork(
     tx: &Transaction<'_>,
     head: &Head,

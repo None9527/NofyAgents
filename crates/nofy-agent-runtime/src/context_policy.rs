@@ -30,6 +30,8 @@ pub struct StoredContextSource {
     pub end: usize,
     pub source_digest: String,
 }
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) use active::projected_messages_sealed;
 pub(crate) use active::visible_epoch_tool;
 pub use active::{
     ActiveContextProjection, EvidenceQueryError, ProjectionAnchor, ProjectionSourceIndex,

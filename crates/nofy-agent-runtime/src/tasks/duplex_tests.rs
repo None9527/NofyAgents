@@ -22,6 +22,7 @@ async fn idle_preflight_observes_failure_committed_while_waiting_for_task_journa
                 identity: "fixture".into(),
             },
             &scope.shared.notify,
+            None,
         )
         .await
         .unwrap();
@@ -56,6 +57,7 @@ async fn idle_preflight_and_join_do_not_complete_after_last_child_is_cancelled()
                 identity: "fixture".into(),
             },
             &scope.shared.notify,
+            None,
         )
         .await
         .unwrap();

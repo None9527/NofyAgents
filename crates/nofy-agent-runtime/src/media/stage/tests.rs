@@ -341,7 +341,7 @@ pub(crate) async fn checkpoint_evidence_contract(
 pub(crate) async fn reclamation_contract<C, F, Fut>(catalog: C, authority: String, reopen: F)
 where
     C: MediaStageCatalog + crate::Checkpointer + crate::runtime_contract::RuntimeAuthority,
-    F: FnOnce() -> Fut,
+    F: Fn() -> Fut,
     Fut: std::future::Future<Output = C>,
 {
     use crate::media::{
@@ -683,10 +683,15 @@ where
     // Competing late raw history pin and cut: exactly one wins. The cut
     // re-evaluates a fresh transaction, not an earlier inventory result.
     let racing = make_ticket();
-    let racing_ref =
-        stage_original_bytes(&catalog, storage.as_ref(), &racing, create(payload), None)
-            .await
-            .unwrap();
+    let racing_ref = stage_original_bytes(
+        &catalog,
+        storage.as_ref(),
+        &racing,
+        create(payload.clone()),
+        None,
+    )
+    .await
+    .unwrap();
     catalog
         .mutate_media_stage(&racing, MediaStageCommand::Abandon)
         .await
@@ -725,6 +730,126 @@ where
         );
         assert!(catalog.load(&key).await.unwrap().is_none());
     }
+    // Complete the original late-pin race above under its existing clear
+    // coverage fixture. Stage an independent control before introducing
+    // the task journal's intentionally conservative opaque-data coverage.
+    let control = make_ticket();
+    stage_original_bytes(
+        &catalog,
+        storage.as_ref(),
+        &control,
+        create(b"unrelated eligible control".to_vec()),
+        None,
+    )
+    .await
+    .unwrap();
+    catalog
+        .mutate_media_stage(&control, MediaStageCommand::Abandon)
+        .await
+        .unwrap();
+    let control_cut = catalog.prepare_media_reclamation(&control).await.unwrap();
+
+    // Only a pending child's immutable fork now retains this abandoned
+    // physical object. The parent checkpoint contains no media or history.
+    let frozen_ticket = make_ticket();
+    let frozen_reference = stage_original_bytes(
+        &catalog,
+        storage.as_ref(),
+        &frozen_ticket,
+        create(payload.clone()),
+        None,
+    )
+    .await
+    .unwrap();
+    let frozen_stage = catalog.media_stage(&frozen_ticket).await.unwrap().unwrap();
+    let MediaStageState::Verified { blob: frozen_blob } = frozen_stage.state() else {
+        panic!("verified frozen media");
+    };
+    let frozen_blob = frozen_blob.clone();
+    catalog
+        .mutate_media_stage(&frozen_ticket, MediaStageCommand::Abandon)
+        .await
+        .unwrap();
+    let handle = crate::runtime_contract::RuntimeHandle::erase(catalog.clone());
+    let frozen_task = crate::tasks::freeze_media_task(&handle, frozen_reference.clone()).await;
+    drop(handle);
+    let pins = catalog
+        .audit_media_history(frozen_reference.id())
+        .await
+        .unwrap();
+    assert_eq!(pins.matching_checkpoints.len(), 1);
+    assert!(!pins.matching_checkpoints.contains(&frozen_task.source_key));
+    assert!(!pins.matching_chunks.is_empty());
+    assert!(
+        catalog
+            .prepare_media_reclamation(&frozen_ticket)
+            .await
+            .is_err()
+    );
+
+    // Reopen a real authority after replacing the source parent root.
+    drop(catalog);
+    let catalog = reopen().await;
+    let control_done = reclaim_abandoned_media(&catalog, &resolver, &control)
+        .await
+        .unwrap();
+    assert!(control_done.confirmed());
+    assert_eq!(control_done.permit(), control_cut.permit());
+
+    // The independent control object was actually reclaimed, while the
+    // child-only reference still resolves to the exact immutable bytes.
+    let pins_after = catalog
+        .audit_media_history(frozen_reference.id())
+        .await
+        .unwrap();
+    assert_eq!(pins_after.matching_checkpoints, pins.matching_checkpoints);
+    assert!(
+        catalog
+            .prepare_media_reclamation(&frozen_ticket)
+            .await
+            .is_err()
+    );
+    let original = storage
+        .read_range(&frozen_blob, 0..payload.len() as u64)
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .concat();
+    assert_eq!(original, payload);
+    let handle = crate::runtime_contract::RuntimeHandle::erase(catalog.clone());
+    crate::tasks::recover_frozen_media_task(&handle, frozen_task).await;
+
+    // Existing arbitrary journal data/in-flight tool arguments have no
+    // typed media coverage contract. A brand-new unrelated retirement
+    // must still fail closed, even when directly audited pins are absent.
+    let unknown_control = make_ticket();
+    let unknown_reference = stage_original_bytes(
+        &catalog,
+        storage.as_ref(),
+        &unknown_control,
+        create(b"later opaque coverage control".to_vec()),
+        None,
+    )
+    .await
+    .unwrap();
+    catalog
+        .mutate_media_stage(&unknown_control, MediaStageCommand::Abandon)
+        .await
+        .unwrap();
+    let unknown_audit = catalog
+        .audit_media_history(unknown_reference.id())
+        .await
+        .unwrap();
+    assert!(unknown_audit.matching_checkpoints.is_empty());
+    assert!(unknown_audit.opaque_checkpoints > 0);
+    assert!(
+        catalog
+            .prepare_media_reclamation(&unknown_control)
+            .await
+            .is_err()
+    );
 }
 
 #[cfg(all(test, any(feature = "sqlite", feature = "network-storage")))]

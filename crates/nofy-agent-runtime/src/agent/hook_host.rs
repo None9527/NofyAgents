@@ -583,7 +583,7 @@ impl AgentHost<'_> {
                     ),
                 );
                 let mut request = ModelRequest {
-                    messages: crate::context_policy::projected_messages(&self.state)?,
+                    messages: self.state.projected_messages()?,
                     tools: self.tools.scoped_definitions(&catalog_context),
                     settings: self.agent.settings.model.clone(),
                 };

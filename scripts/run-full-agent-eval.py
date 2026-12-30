@@ -25,6 +25,7 @@ from live_eval.autonomy_runner import run_autonomy
 from live_eval.snapshot_cold_runner import run_snapshot_cold
 from live_eval.security import SecretScrubber
 from live_eval.telemetry import measured_run_stats
+from live_eval.physical_call_receipts import measured_physical_calls, physical_dispatch_matches
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL_KEY_ENV = "NOFY_EVAL_GATEWAY_TOKEN"
@@ -207,25 +208,32 @@ def finish_task_result(client, gateway, manifest_case, deploy, out, scrubber, *,
     elif isinstance(observed, str):
         match = observed.strip() == expected
     mode = manifest_case.get("mode")
+    # Logical model_started events omit context samples and internal repair
+    # attempts. Compare the exact reconciled native physical ledger against
+    # the independent gateway; missing or unreconciled data must fail.
+    try:
+        physical_calls = measured_physical_calls(stats)
+    except ValueError:
+        physical_calls = None
     checks = {"goal": match, "terminal": result.get("status") == "completed" and not timed_out,
               "ledger": stats["budget_accounting_error"] == 0,
               "confirmed_usage": stats["confirmed_input_tokens"] == after["confirmed_input_tokens"] - before["confirmed_input_tokens"]
               and stats["confirmed_output_tokens"] == after["confirmed_output_tokens"] - before["confirmed_output_tokens"],
-              "physical_dispatch": stats["model_calls"] == after["admitted_attempts"] - before["admitted_attempts"] > 0,
+              "physical_dispatch": physical_dispatch_matches(stats, before, after),
               "settled_gateway": not any(after["states"].get(s, 0) for s in ("unknown", "usage_unknown", "admitted"))}
     if mode == "direct":
-        checks["direct_no_tool"] = stats["tool_calls"] == 0 and stats["model_calls"] == 1
+        checks["direct_no_tool"] = stats["tool_calls"] == 0 and stats["model_calls"] == 1 and physical_calls == 1
     if mode == "tool":
         checks["observed_read"] = "read_file" in stats["successful_tools"]
     if mode == "delegate":
         checks["two_child_runs"] = len(stats["subagent_run_ids"]) >= 2
-    record = {"case": cid, "passed": all(checks.values()), "checks": checks,
+    record = {"case": cid, "passed": all(checks.values()), "checks": checks, "physical_model_calls": physical_calls,
               "wall_ms": wall_prefix_ms + int(1000 * (time.monotonic() - t0)), "result": result, "stats": stats,
               "release": deploy["release"], "events": events, "session_id": session_id,
               "gateway_before": before, "gateway_after": after}
     write_once(out / (cid + ".result.json"), scrubber.scrub_obj(record))
     print(canonical({"case": cid, "passed": record["passed"], "checks": checks,
-                     "model_calls": stats["model_calls"], "tokens": stats["total_confirmed_tokens"],
+                     "logical_model_calls": stats["model_calls"], "physical_model_calls": physical_calls, "tokens": stats["total_confirmed_tokens"],
                      "status": result.get("status")}), flush=True)
     return record
 

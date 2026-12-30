@@ -316,3 +316,31 @@ The 109 ignored tests are not passes. Native PostgreSQL/MySQL and Windows/
 macOS still require the next CI run of this exact candidate. Keep the
 first rejected run and separate replacement suite as evidence; no score
 rewriting or weakening of assertions.
+
+
+## Stage D — bounded-copy long-horizon execution and evidence convergence
+
+C16/C17 closed the native task admission and recovery authority; the
+independent network SDK consumer fixture then verified the documented
+managed runtime and explicitly sized caller-owned runtime without a
+workspace stack override. Stage D preserves those contracts while reducing
+copy, persistence and projection work and making official V2 context
+planning advisory, not a new inference boundary. See
+[Stage D implementation and exact evidence](core-convergence-stage-d.md).
+
+Local acceptance: 1,941 Rust passes, zero failures, 125 explicit ignores;
+213 Python passes and four skips; actual nine-step three-backend workflow
+114 Rust passes, zero failures, six conditional ignores, plus four topology
+and three owned-daemon recovery phases; strict workspace Clippy and static
+gates exit zero. Real official Main with DeepSeek completed the independent
+four-case chain, including four compactions and nine settled physical model
+requests, source removal and hard restart. These results do not establish
+cross-platform acceptance until the exact candidate remote CI passes.
+
+Residual: distinct immutable snapshot canonical hashing still scales with
+the full history, as do uncached/historical proofs and exact physical
+request materialization. Unclassified arbitrary task journal data still
+blocks new unrelated media reclaim cuts conservatively; follow-up should
+establish typed reference coverage without changing unknown to absent.
+Continue only from measured costs and realistic workloads. No universal
+context cap, forced media shrinking, second Main, or unsafe reclaim heuristic.

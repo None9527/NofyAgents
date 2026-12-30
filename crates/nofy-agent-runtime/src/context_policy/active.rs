@@ -1362,6 +1362,12 @@ pub fn read_projected_evidence(
 /// overlays. A fully enclosed older local source stays recallable but its note
 /// is shadowed in the working model view. Partial overlaps fail closed.
 pub(super) fn projection_ranges(state: &RunState) -> Result<Vec<(usize, usize, Message)>, Error> {
+    projection_ranges_using(state, |_| false)
+}
+fn projection_ranges_using(
+    state: &RunState,
+    certified: impl Fn(&ActiveContextProjection) -> bool,
+) -> Result<Vec<(usize, usize, Message)>, Error> {
     let mut ranges = Vec::new();
     let mut previous_end = 0;
     for epoch in &state.native_epoch_projections {
@@ -1374,7 +1380,13 @@ pub(super) fn projection_ranges(state: &RunState) -> Result<Vec<(usize, usize, M
     }
     previous_end = 0;
     for projection in &state.context_progress.active_projections {
-        projection.validate(state)?;
+        if certified(projection) {
+            // The native commit established the exact immutable source bytes.
+            // Still validate current shape/anchor and the complete overlay.
+            projection.validate_shape(state)?;
+        } else {
+            projection.validate(state)?;
+        }
         if projection.start < previous_end {
             return Err(invalid("saved local projections overlap"));
         }
@@ -1427,9 +1439,25 @@ pub(super) fn projection_ranges(state: &RunState) -> Result<Vec<(usize, usize, M
 
 /// Construct the model-only view from validated, disjoint source ranges.
 pub fn projected_messages(state: &RunState) -> Result<Vec<Message>, Error> {
+    render_projected_messages(state, projection_ranges(state)?)
+}
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) fn projected_messages_sealed(
+    state: &RunState,
+    seal: &super::history_segments::NativeHistorySeal,
+) -> Result<Vec<Message>, Error> {
+    render_projected_messages(
+        state,
+        projection_ranges_using(state, |projection| seal.certifies_projection(projection))?,
+    )
+}
+fn render_projected_messages(
+    state: &RunState,
+    ranges: Vec<(usize, usize, Message)>,
+) -> Result<Vec<Message>, Error> {
     let mut messages = Vec::new();
     let mut cursor = 0;
-    for (start, end, note) in projection_ranges(state)? {
+    for (start, end, note) in ranges {
         if start < cursor {
             return Err(invalid("saved source ranges overlap"));
         }

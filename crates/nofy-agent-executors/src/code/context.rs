@@ -54,6 +54,7 @@ struct Config {
 #[serde(rename_all = "snake_case")]
 enum NativePolicy {
     IndexedCompactionV1,
+    IndexedCompactionV2,
 }
 
 pub struct ContextPolicyFactory {
@@ -71,7 +72,7 @@ impl ModuleFactory for ContextPolicyFactory {
             revision: "pure-json-v1".into(),
             kind: ModuleKind::ContextPolicy,
             config_schema: json!({"type":"object","oneOf":[{"required":["source"]},{"required":["native_policy"]}],"additionalProperties":false,"properties":{
-                "source":{"type":"string","minLength":1,"maxLength":1048576},"native_policy":{"enum":["indexed_compaction_v1"]},"parameters":{},"model":{"type":"boolean"},"active_projection":{"type":"boolean"},"indexed_projection":{"type":"boolean"},"native_epoch_recording":{"type":"boolean"},"native_epoch_selection":{"type":"boolean"},"historical_scopes":{"type":"boolean"},"media_projection":{"type":"boolean"},
+                "source":{"type":"string","minLength":1,"maxLength":1048576},"native_policy":{"enum":["indexed_compaction_v1","indexed_compaction_v2"]},"parameters":{},"model":{"type":"boolean"},"active_projection":{"type":"boolean"},"indexed_projection":{"type":"boolean"},"native_epoch_recording":{"type":"boolean"},"native_epoch_selection":{"type":"boolean"},"historical_scopes":{"type":"boolean"},"media_projection":{"type":"boolean"},
                 "max_operations":{"type":"integer","minimum":1,"maximum":10000000},
                 "timeout_ms":{"type":"integer","minimum":1,"maximum":600000},
                 "max_input_bytes":{"type":"integer","minimum":1,"maximum":16777216},
@@ -596,7 +597,16 @@ impl ContextPolicy for ProgrammedContext {
         self.apply_internal(state, plan, context, Some(epoch)).await
     }
     fn validate_prepared_request(&self, request: &ModelRequest) -> Result<(), Error> {
-        if !self.config.active_projection {
+        if !self.config.active_projection
+            || matches!(
+                self.config.native_policy,
+                Some(NativePolicy::IndexedCompactionV2)
+            )
+        {
+            // V2 retains the configured estimate as a compaction planning
+            // target. It is not an attested provider limit, so do not pause
+            // an otherwise admissible exact request based on text heuristics.
+            // The model and its actual gateway still validate real capacity.
             return Ok(());
         }
         let Some(window) = self
