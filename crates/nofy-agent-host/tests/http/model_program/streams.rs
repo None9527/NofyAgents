@@ -180,13 +180,17 @@ fn frames(profile: &str, body: Value) -> Vec<(String, String)> {
 
 #[tokio::test]
 async fn three_external_protocols_stream_and_replay_signed_unsigned_history_through_helpers() {
-    for (profile, native) in [
-        ("chat_completions", false),
-        ("responses", false),
-        ("messages", false),
-        ("chat_completions", true),
-        ("responses", true),
-        ("messages", true),
+    // 0 = script only, 1 = frozen hybrid codec, 2 = source-free full native.
+    for (profile, lane) in [
+        ("chat_completions", 0),
+        ("responses", 0),
+        ("messages", 0),
+        ("chat_completions", 1),
+        ("responses", 1),
+        ("messages", 1),
+        ("chat_completions", 2),
+        ("responses", 2),
+        ("messages", 2),
     ] {
         let release = CancellationToken::new();
         let frame_release = release.clone();
@@ -227,7 +231,7 @@ async fn three_external_protocols_stream_and_replay_signed_unsigned_history_thro
         let mut artifact = protocol_artifact();
         // Native binding is exact to the respective installed control source.
         // The legacy combined example intentionally shares Chat's common source.
-        if native {
+        if lane == 1 {
             let common = match profile {
                 "responses" => Some(include_str!(
                     "../../../../../modules/models/responses/common.rhai"
@@ -243,12 +247,27 @@ async fn three_external_protocols_stream_and_replay_signed_unsigned_history_thro
         }
         let manifest = protocol_manifest();
         let mut protocol_cfg = manifest["profiles"][profile]["protocol"].clone();
-        if native {
+        if lane == 1 {
             protocol_cfg["request_message_projection"] = json!(true);
             protocol_cfg["native_codec"] = json!(match profile {
                 "responses" => "responses_v1",
                 "messages" => "messages_v2",
                 _ => "chat_completions_v1",
+            });
+        }
+        if lane == 2 {
+            // A native codec must consume the settings schema but cannot compile
+            // or evaluate any of the previous script source.
+            let settings_schema = artifact["files"]["parameters.schema.json"].clone();
+            artifact["files"] = json!({"parameters.schema.json": settings_schema});
+            protocol_cfg["source"] =
+                json!({"kind":"native","settings_schema":"parameters.schema.json"});
+            protocol_cfg["request_message_projection"] = json!(true);
+            protocol_cfg["native_wire_input"] = json!(true);
+            protocol_cfg["native_codec"] = json!(match profile {
+                "responses" => "responses_v2",
+                "messages" => "messages_v3",
+                _ => "chat_completions_v2",
             });
         }
         let r = |id: &str| json!({"id":id,"version":"1"});

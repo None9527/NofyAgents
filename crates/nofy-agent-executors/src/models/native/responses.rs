@@ -8,7 +8,7 @@ use nofy_agent_runtime::{
 };
 use serde_json::{Value, json};
 
-fn response_error(error: &Value) -> Error {
+pub(super) fn response_error(error: &Value) -> Error {
     let code = field(error, "code").as_str().unwrap_or("response_failed");
     ModelFailure {
         category: "provider".into(),

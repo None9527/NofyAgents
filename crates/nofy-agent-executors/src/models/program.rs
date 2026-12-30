@@ -451,6 +451,13 @@ impl Protocol {
             return Err(invalid("invalid retained stream state keys"));
         }
         if self.has_native_control() {
+            if self.native_epoch
+                && self.native_codec != Some(crate::models::native::NativeCodec::ChatCompletionsV2)
+            {
+                return Err(invalid(
+                    "this native control has no native epoch certificate contract",
+                ));
+            }
             if !self.source.is_empty() || !self.request_message_projection {
                 return Err(invalid(
                     "native control requires no script source and ordered native projection",

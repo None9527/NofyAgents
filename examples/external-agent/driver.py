@@ -775,11 +775,77 @@ def _decide_deterministic_response(body: dict[str, Any]) -> tuple[str, list[dict
     )
 
 
+def _canonical_fixture_request(profile: str, body: dict[str, Any]) -> dict[str, Any]:
+    if profile == "chat_completions":
+        return body
+    messages: list[dict[str, Any]] = []
+    if profile == "responses":
+        if body.get("instructions"):
+            messages.append({"role": "system", "content": body["instructions"]})
+        for item in body.get("input", []):
+            kind = item.get("type")
+            if kind == "function_call":
+                messages.append({"role": "assistant", "tool_calls": [{
+                    "id": item["call_id"], "function": {"name": item["name"], "arguments": item["arguments"]}
+                }]})
+            elif kind == "function_call_output":
+                messages.append({"role": "tool", "tool_call_id": item["call_id"], "content": item["output"]})
+            elif item.get("role"):
+                content = item.get("content", "")
+                if isinstance(content, list):
+                    content = "\n".join(str(c.get("text", "")) for c in content)
+                messages.append({"role": item["role"], "content": content})
+    else:
+        system = body.get("system", "")
+        if isinstance(system, list):
+            system = "\n".join(str(c.get("text", "")) for c in system)
+        messages.append({"role": "system", "content": system})
+        for message in body.get("messages", []):
+            content = message.get("content", [])
+            if isinstance(content, str):
+                messages.append(message)
+                continue
+            for block in content:
+                kind = block.get("type")
+                if kind == "tool_use":
+                    messages.append({"role": "assistant", "tool_calls": [{
+                        "id": block["id"], "function": {"name": block["name"], "arguments": json.dumps(block["input"])}
+                    }]})
+                elif kind == "tool_result":
+                    result = block["content"]
+                    if isinstance(result, list):
+                        result = "\n".join(str(c.get("text", "")) for c in result)
+                    messages.append({"role": "tool", "tool_call_id": block["tool_use_id"], "content": result})
+                elif kind == "text":
+                    messages.append({"role": message["role"], "content": block["text"]})
+    return {"messages": messages}
+
+
+def _structured_fixture_response(profile: str, req_idx: int, model: str, content: str,
+                                 tool_calls: list[dict[str, Any]], usage: dict[str, int]) -> dict[str, Any]:
+    tokens = {"input_tokens": usage["prompt_tokens"], "output_tokens": usage["completion_tokens"]}
+    if profile == "responses":
+        output = [{"type": "function_call", "id": f"fc_{req_idx}_{i}", "call_id": tc["id"],
+                   "name": tc["function"]["name"], "arguments": tc["function"]["arguments"]}
+                  for i, tc in enumerate(tool_calls)]
+        if content:
+            output.append({"type": "message", "id": f"msg_{req_idx}", "role": "assistant",
+                           "content": [{"type": "output_text", "text": content}]})
+        return {"id": f"resp_{req_idx}", "status": "completed", "output": output, "usage": tokens}
+    blocks = [{"type": "tool_use", "id": tc["id"], "name": tc["function"]["name"],
+               "input": json.loads(tc["function"]["arguments"])} for tc in tool_calls]
+    if content:
+        blocks.append({"type": "text", "text": content})
+    return {"id": f"msg_{req_idx}", "type": "message", "role": "assistant", "model": model,
+            "content": blocks, "stop_reason": "tool_use" if tool_calls else "end_turn", "usage": tokens}
+
+
 class DeterministicModelServer:
     """In-process loopback OpenAI Chat Completions mock server for offline CI verification."""
 
-    def __init__(self, model_name: str = "deterministic-auditor-v1") -> None:
+    def __init__(self, model_name: str = "deterministic-auditor-v1", profile: str = "chat_completions") -> None:
         self.model_name = model_name
+        self.profile = profile
         self._server: http.server.ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.request_count = 0
@@ -815,7 +881,7 @@ class DeterministicModelServer:
                     outer.request_count += 1
                     req_idx = outer.request_count
 
-                content, tool_calls = _decide_deterministic_response(req_body)
+                content, tool_calls = _decide_deterministic_response(_canonical_fixture_request(outer.profile, req_body))
                 model = str(req_body.get("model") or outer.model_name)
                 prompt_tokens = max(16, len(raw) // 4)
                 completion_text = content + json.dumps(tool_calls)
@@ -826,6 +892,20 @@ class DeterministicModelServer:
                     "total_tokens": prompt_tokens + completion_tokens,
                 }
                 finish_reason = "tool_calls" if tool_calls else "stop"
+
+                if outer.profile != "chat_completions":
+                    route = "/v1/" + outer.profile
+                    if self.path != route or req_body.get("stream", False):
+                        self.send_error(400, "invalid fixture route or streaming mode")
+                        return
+                    response = _structured_fixture_response(outer.profile, req_idx, model, content, tool_calls, usage)
+                    payload = json.dumps(response).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
 
                 if req_body.get("stream", False):
                     frames: list[str] = []
@@ -975,6 +1055,7 @@ def build_deployment_document(
     allow_private: bool = False,
     reasoning_effort: str | None = "low",
     native_provider: bool = False,
+    profile: str = "chat_completions",
 ) -> dict[str, Any]:
     """Construct a 100% self-contained `nofy.deployment/v1` declaration with zero Omni/preset references."""
     norm_url = normalize_base_url(base_url)
@@ -992,6 +1073,13 @@ def build_deployment_document(
     if not native_provider:
         protocol_files["model.rhai"] = (PROTOCOL_DIR / "model.rhai").read_text(encoding="utf-8")
         protocol_source["entries"] = ["model.rhai"]
+    if profile != "chat_completions":
+        source_dir = REPO_ROOT / "modules" / "models" / profile
+        protocol_files = {"parameters.schema.json": (source_dir / "parameters.schema.json").read_text()}
+        if not native_provider:
+            protocol_files.update({name: (source_dir / name).read_text()
+                                   for name in ("common.rhai", f"{profile}.rhai")})
+            protocol_source["entries"] = ["common.rhai", f"{profile}.rhai"]
     protocol_version = "2" if native_provider else "1"
     native_config = {
         "native_codec": "chat_completions_v2",
@@ -999,9 +1087,16 @@ def build_deployment_document(
         "request_message_projection": True,
         "native_wire_input": True,
     } if native_provider else {}
+    if profile != "chat_completions":
+        native_config = {
+            "native_codec": {"responses": "responses_v2" if native_provider else "responses_v1",
+                             "messages": "messages_v3" if native_provider else "messages_v2"}[profile],
+            "request_message_projection": True,
+            "native_wire_input": True,
+        }
 
     conn_cfg: dict[str, Any] = {
-        "headers": {},
+        "headers": {"anthropic-version": "2023-06-01"} if profile == "messages" else {},
         "base_url": norm_url,
         "models": [model],
         "endpoint_limits": {
@@ -1024,7 +1119,7 @@ def build_deployment_document(
         conn_cfg["header_credentials"] = {}
 
     model_settings: dict[str, Any] = {
-        "stream": True,
+        "stream": profile == "chat_completions",
         "temperature": 0,
         "max_output_tokens": 4096,
     }
@@ -1670,6 +1765,7 @@ def run_all_checks(
     nofy_bin: Path | None = None,
     keep_state: bool = False,
     native_provider: bool = False,
+    profile: str = "chat_completions",
 ) -> dict[str, Any]:
     scrubber = SecretScrubber()
     api_key_value: str | None = None
@@ -1698,7 +1794,7 @@ def run_all_checks(
 
     try:
         if mode == "deterministic":
-            mock_server = DeterministicModelServer()
+            mock_server = DeterministicModelServer(profile=profile)
             effective_base_url = mock_server.start()
             effective_model = mock_server.model_name
             reasoning_effort = None
@@ -1783,6 +1879,7 @@ def run_all_checks(
             allow_private=allow_private,
             reasoning_effort=reasoning_effort,
             native_provider=native_provider,
+            profile=profile,
         )
         deploy_v1 = client.expect_ok(
             client.request(
@@ -1833,6 +1930,7 @@ def run_all_checks(
             allow_private=allow_private,
             reasoning_effort=reasoning_effort,
             native_provider=native_provider,
+            profile=profile,
         )
         deploy_v2 = client.expect_ok(
             client.request(
@@ -2456,7 +2554,7 @@ def run_all_checks(
         {
             "ok": all_passed,
             "mode": mode,
-            "protocol_control": "native_chat_completions_v2" if native_provider else "rhai",
+            "protocol_control": ("native_" + profile if native_provider else "rhai_" + profile),
             "model": effective_model,
             "passed_checks": passed_count,
             "total_checks": 6,
@@ -2517,6 +2615,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Use the versioned native Chat Completions control, with no Rhai protocol source.",
     )
+    parser.add_argument("--protocol", choices=("chat_completions", "responses", "messages"),
+                        default="chat_completions", help="Deterministic provider wire for this acceptance run.")
     parser.add_argument(
         "--keep-state",
         action="store_true",
@@ -2527,6 +2627,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    if args.mode == "live" and args.protocol != "chat_completions":
+        raise ValueError("structured protocol fixtures are deterministic-only")
     try:
         report = run_all_checks(
             mode=args.mode,
@@ -2538,6 +2640,7 @@ def main(argv: list[str] | None = None) -> int:
             nofy_bin=args.nofy_bin,
             keep_state=args.keep_state,
             native_provider=args.native_provider,
+            profile=args.protocol,
         )
     except Exception as exc:
         err_report = {"ok": False, "mode": args.mode, "error": str(exc)}

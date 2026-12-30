@@ -708,7 +708,10 @@ fn apply_projected_messages(
     cap: usize,
 ) -> Result<(), Error> {
     use crate::models::native::NativeCodec;
-    let target = if program.native_codec == Some(NativeCodec::ResponsesV1) {
+    let target = if matches!(
+        program.native_codec,
+        Some(NativeCodec::ResponsesV1 | NativeCodec::ResponsesV2)
+    ) {
         "input"
     } else {
         "messages"
@@ -722,7 +725,7 @@ fn apply_projected_messages(
     count_encoded(&projected, cap)?;
     if matches!(
         program.native_codec,
-        Some(NativeCodec::MessagesV1 | NativeCodec::MessagesV2)
+        Some(NativeCodec::MessagesV1 | NativeCodec::MessagesV2 | NativeCodec::MessagesV3)
     ) {
         crate::models::native::structured_request::apply_messages(
             body,

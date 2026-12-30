@@ -69,8 +69,8 @@ impl GenerationEffectAuthority for BoundGenerationAuthority<'_> {
 fn path_for(codec: NativeCodec) -> &'static str {
     match codec {
         NativeCodec::ChatCompletionsV1 | NativeCodec::ChatCompletionsV2 => "chat/completions",
-        NativeCodec::ResponsesV1 => "responses",
-        NativeCodec::MessagesV1 | NativeCodec::MessagesV2 => "messages",
+        NativeCodec::ResponsesV1 | NativeCodec::ResponsesV2 => "responses",
+        NativeCodec::MessagesV1 | NativeCodec::MessagesV2 | NativeCodec::MessagesV3 => "messages",
     }
 }
 
@@ -82,8 +82,8 @@ fn official_base(codec: NativeCodec, base: &str) -> bool {
                 | "https://api.deepseek.com/v1/"
                 | "https://api.deepseek.com/"
         ),
-        NativeCodec::ResponsesV1 => base == "https://api.openai.com/v1/",
-        NativeCodec::MessagesV1 | NativeCodec::MessagesV2 => {
+        NativeCodec::ResponsesV1 | NativeCodec::ResponsesV2 => base == "https://api.openai.com/v1/",
+        NativeCodec::MessagesV1 | NativeCodec::MessagesV2 | NativeCodec::MessagesV3 => {
             base == "https://api.anthropic.com/v1/"
         }
     }
@@ -111,7 +111,7 @@ fn local_tools(body: &Value, codec: NativeCodec) -> bool {
                         .and_then(|function| function.get("name"))
                         .is_some_and(Value::is_string)
             }
-            NativeCodec::ResponsesV1 => {
+            NativeCodec::ResponsesV1 | NativeCodec::ResponsesV2 => {
                 tool["type"] == "function"
                     && keys(
                         tool,
@@ -119,7 +119,7 @@ fn local_tools(body: &Value, codec: NativeCodec) -> bool {
                     )
                     && tool["name"].is_string()
             }
-            NativeCodec::MessagesV1 | NativeCodec::MessagesV2 => {
+            NativeCodec::MessagesV1 | NativeCodec::MessagesV2 | NativeCodec::MessagesV3 => {
                 keys(
                     tool,
                     &[
@@ -137,21 +137,23 @@ fn local_tools(body: &Value, codec: NativeCodec) -> bool {
 }
 fn allowed_message_blocks(body: &Value, codec: NativeCodec) -> bool {
     match codec {
-        NativeCodec::ResponsesV1 => body["input"].as_array().is_some_and(|items| {
-            items
-                .iter()
-                .all(|item| match item.get("type").and_then(Value::as_str) {
-                    None => matches!(
-                        item["role"].as_str(),
-                        Some("user" | "assistant" | "system" | "developer")
-                    ),
-                    Some("message" | "function_call" | "function_call_output" | "reasoning") => {
-                        true
-                    }
-                    _ => false,
-                })
-        }),
-        NativeCodec::MessagesV1 | NativeCodec::MessagesV2 => {
+        NativeCodec::ResponsesV1 | NativeCodec::ResponsesV2 => {
+            body["input"].as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .all(|item| match item.get("type").and_then(Value::as_str) {
+                        None => matches!(
+                            item["role"].as_str(),
+                            Some("user" | "assistant" | "system" | "developer")
+                        ),
+                        Some(
+                            "message" | "function_call" | "function_call_output" | "reasoning",
+                        ) => true,
+                        _ => false,
+                    })
+            })
+        }
+        NativeCodec::MessagesV1 | NativeCodec::MessagesV2 | NativeCodec::MessagesV3 => {
             body["messages"].as_array().is_some_and(|messages| {
                 messages.iter().all(|message| {
                     matches!(message["role"].as_str(), Some("user" | "assistant"))
@@ -217,7 +219,7 @@ fn pure_body(codec: NativeCodec, model: &str, body: &Value) -> bool {
                 ],
             ) && body.get("store").is_none_or(|v| v == false)
         }
-        NativeCodec::ResponsesV1 => {
+        NativeCodec::ResponsesV1 | NativeCodec::ResponsesV2 => {
             keys(
                 body,
                 &[
@@ -236,7 +238,7 @@ fn pure_body(codec: NativeCodec, model: &str, body: &Value) -> bool {
                 ],
             ) && body["store"] == false
         }
-        NativeCodec::MessagesV1 | NativeCodec::MessagesV2 => keys(
+        NativeCodec::MessagesV1 | NativeCodec::MessagesV2 | NativeCodec::MessagesV3 => keys(
             body,
             &[
                 "model",

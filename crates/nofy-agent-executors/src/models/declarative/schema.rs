@@ -12,7 +12,7 @@ pub(super) fn protocol() -> Value {
             {"type":"object","additionalProperties":false,"required":["kind"],"properties":{
                 "kind":{"const":"native"},"settings_schema":{"type":["string","null"],"minLength":1,"maxLength":256}}}
         ]},
-        "native_codec":{"enum":["chat_completions_v1","chat_completions_v2","responses_v1","messages_v1","messages_v2"]},
+        "native_codec":{"enum":["chat_completions_v1","chat_completions_v2","responses_v1","responses_v2","messages_v1","messages_v2","messages_v3"]},
         "native_epoch":{"type":"boolean"},
         "request_message_projection":{"type":"boolean"},
         "media_navigation":{"type":"boolean"},

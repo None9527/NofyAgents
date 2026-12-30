@@ -13,12 +13,17 @@ pub enum NativeCodec {
     ChatCompletionsV1,
     ChatCompletionsV2,
     ResponsesV1,
+    ResponsesV2,
     MessagesV1,
     MessagesV2,
+    MessagesV3,
 }
 impl NativeCodec {
     pub(crate) fn has_native_control(self) -> bool {
-        matches!(self, Self::ChatCompletionsV2)
+        matches!(
+            self,
+            Self::ChatCompletionsV2 | Self::ResponsesV2 | Self::MessagesV3
+        )
     }
 
     pub(crate) fn control(
@@ -27,18 +32,27 @@ impl NativeCodec {
         cap: usize,
     ) -> Result<serde_json::Value, nofy_agent_runtime::Error> {
         match self {
-            Self::ChatCompletionsV2 => control::evaluate_chat(input, cap),
+            Self::ChatCompletionsV2 => control::evaluate(input, cap, control::Provider::Chat),
+            Self::ResponsesV2 => control::evaluate(input, cap, control::Provider::Responses),
+            Self::MessagesV3 => control::evaluate(input, cap, control::Provider::Messages),
             _ => Err(crate::models::failure("native_control_unavailable")),
         }
     }
 
+    fn structured_wire_codec(self) -> Self {
+        match self {
+            Self::ResponsesV2 => Self::ResponsesV1,
+            Self::MessagesV3 => Self::MessagesV2,
+            other => other,
+        }
+    }
     pub(crate) fn history(
         self,
         input: &serde_json::Value,
     ) -> Result<serde_json::Value, nofy_agent_runtime::Error> {
         match self {
             Self::ChatCompletionsV1 | Self::ChatCompletionsV2 => chat_request::history(input),
-            other => structured_request::history(input, other),
+            other => structured_request::history(input, other.structured_wire_codec()),
         }
     }
     pub(crate) fn render(
@@ -50,7 +64,7 @@ impl NativeCodec {
             Self::ChatCompletionsV1 | Self::ChatCompletionsV2 => {
                 chat_request::render(input, cap, false)
             }
-            other => structured_request::render(input, cap, other, false),
+            other => structured_request::render(input, cap, other.structured_wire_codec(), false),
         }
     }
     pub(crate) fn render_wire(
@@ -62,7 +76,7 @@ impl NativeCodec {
             Self::ChatCompletionsV1 | Self::ChatCompletionsV2 => {
                 chat_request::render(input, cap, true)
             }
-            other => structured_request::render(input, cap, other, true),
+            other => structured_request::render(input, cap, other.structured_wire_codec(), true),
         }
     }
     pub(crate) fn validates_control(self, source: &str) -> bool {
@@ -80,7 +94,7 @@ impl NativeCodec {
                 format!("{:x}", Sha256::digest(source.as_bytes()))
                     == "eef5ce5ac27f6b4ac28064c6ddcc0b9c0ff845cefdf2ad5ffc8ccaca28a2fe70"
             }
-            Self::ChatCompletionsV2 => source.is_empty(),
+            Self::ChatCompletionsV2 | Self::ResponsesV2 | Self::MessagesV3 => source.is_empty(),
             Self::ChatCompletionsV1 => {
                 format!("{:x}", Sha256::digest(source.as_bytes()))
                     == "b079c33ed21bd8555189093599d15454c59740889da9f9c2ab6fa6b6bf0a9cd2"
@@ -104,10 +118,14 @@ impl NativeStream {
             NativeCodec::ChatCompletionsV1 | NativeCodec::ChatCompletionsV2 => {
                 Self::Chat(chat::ChatStream::new(state, cap)?)
             }
-            NativeCodec::MessagesV1 | NativeCodec::MessagesV2 => Self::Messages(
-                messages::MessagesStream::new(state, cap, codec == NativeCodec::MessagesV2)?,
-            ),
-            NativeCodec::ResponsesV1 => {
+            NativeCodec::MessagesV1 | NativeCodec::MessagesV2 | NativeCodec::MessagesV3 => {
+                Self::Messages(messages::MessagesStream::new(
+                    state,
+                    cap,
+                    matches!(codec, NativeCodec::MessagesV2 | NativeCodec::MessagesV3),
+                )?)
+            }
+            NativeCodec::ResponsesV1 | NativeCodec::ResponsesV2 => {
                 Self::Responses(responses::ResponsesStream::new(state, cap)?)
             }
         })
