@@ -125,7 +125,7 @@
             }
           }
         },
-        "digest": "118ade7e1bb2505df3d810004824be6afb809da34b5b6fb80c18086116f32a73",
+        "digest": "1a4424c6f16e43cb9a9c96922d0fa3fa14a063d1718a39bf73fb10b8d3655d3c",
         "exports": {
           "evidence": "evidence",
           "journal": "journal",
@@ -152,7 +152,7 @@
           }
         },
         "repository": "nofy",
-        "version": "0.3.7"
+        "version": "0.3.8"
       },
       "coordination": {
         "bindings": {},

@@ -195,17 +195,13 @@ fn declarations(profile: &str) -> (Value, Value) {
         manifest()["profiles"][profile]["protocol"].clone(),
     )
 }
-fn model(url: &str, profile: &str) -> Arc<dyn Model> {
-    model_with_endpoint(url, profile, None)
-}
-fn model_with_endpoint(url: &str, profile: &str, endpoint: Option<(u64, u64)>) -> Arc<dyn Model> {
-    let (artifact, mut config) = declarations(profile);
-    // Run the unchanged contract suite in a separate native-only lane.
-    // The ordinary default remains the original script compatibility lane.
+fn select_native_control(profile: &str, artifact: &mut Value, config: &mut Value) {
     if std::env::var_os("NOFY_TEST_NATIVE_CONTROL").is_some()
         || (profile == "chat_completions"
             && std::env::var_os("NOFY_TEST_CHAT_CONTROL_NATIVE").is_some())
     {
+        let schema = artifact["bundle"]["files"]["parameters.schema.json"].clone();
+        artifact["bundle"]["files"] = json!({"parameters.schema.json":schema});
         config["source"] = json!({"kind":"native","settings_schema":"parameters.schema.json"});
         config["native_codec"] = json!(match profile {
             "chat_completions" => "chat_completions_v2",
@@ -215,6 +211,13 @@ fn model_with_endpoint(url: &str, profile: &str, endpoint: Option<(u64, u64)>) -
         });
         config["request_message_projection"] = json!(true);
     }
+}
+fn model(url: &str, profile: &str) -> Arc<dyn Model> {
+    model_with_endpoint(url, profile, None)
+}
+fn model_with_endpoint(url: &str, profile: &str, endpoint: Option<(u64, u64)>) -> Arc<dyn Model> {
+    let (mut artifact, mut config) = declarations(profile);
+    select_native_control(profile, &mut artifact, &mut config);
     let artifact = ArtifactFactory.build(&artifact, &BTreeMap::new()).unwrap();
     let protocol = ProtocolFactory::trusted()
         .build(&config, &BTreeMap::from([("artifact".into(), artifact)]))
@@ -3991,7 +3994,7 @@ async fn media_job_fixture_questions(
             Some(server(vec![first, second]).await)
         };
         let model_name = if live { "qwen4-35b-a3b" } else { "model" };
-        let (artifact, mut config) = declarations(profile);
+        let (mut artifact, mut config) = declarations(profile);
         config["native_codec"] = json!(match profile {
             "chat_completions" => "chat_completions_v1",
             "responses" => "responses_v1",
@@ -4001,6 +4004,7 @@ async fn media_job_fixture_questions(
         if compact {
             config["native_epoch"] = json!(true);
         }
+        select_native_control(profile, &mut artifact, &mut config);
         let artifact = ArtifactFactory.build(&artifact, &BTreeMap::new()).unwrap();
         let protocol = ProtocolFactory::trusted()
             .build(&config, &BTreeMap::from([("artifact".into(), artifact)]))
@@ -4034,7 +4038,7 @@ async fn media_job_fixture_questions(
             use nofy_agent_modules::context_evidence::ContextEvidenceFactory;
             let source =
                 include_str!("../../../modules/agent-foundation/context-compaction/compact.rhai");
-            let cfg = json!({
+            let mut cfg = json!({
                 "source":source,"model":true,"active_projection":true,"indexed_projection":true,
                 "native_epoch_recording":true,"native_epoch_selection":true,"historical_scopes":true,"media_projection":true,
                 "max_operations":1000000,"max_input_bytes":16777216,"max_output_bytes":16777216,
@@ -4042,6 +4046,10 @@ async fn media_job_fixture_questions(
                     "manual_prefix":"/compact","summary_prompt":if questions.is_some() { "Write a concise navigational note, preserving original media source metadata and factual evidence. Do not infer unobserved chart values." } else { "Write a concise navigational note, preserving original media source metadata and factual evidence. Do not infer unseen image colors." },
                     "model_settings":{"stream":false,"temperature":0,"max_output_tokens":if expect_discard {512} else {4096}}}
             });
+            if std::env::var_os("NOFY_TEST_NATIVE_INDEXED").is_some() {
+                cfg.as_object_mut().unwrap().remove("source");
+                cfg["native_policy"] = json!("indexed_compaction_v1");
+            }
             let policy = ContextPolicyFactory::new(Arc::new(Trusted))
                 .build(&cfg, &BTreeMap::from([("model".into(), model.clone())]))
                 .unwrap();

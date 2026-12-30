@@ -1,7 +1,7 @@
 {
   "format": "nofy.module-package/v1",
   "name": "context-compaction",
-  "version": "0.3.7",
+  "version": "0.3.8",
   "description": "Recoverable historical working scopes, native epochs, original-media recall and metadata-only compaction.",
   "parameters_schema": {
     "type": "object",
@@ -62,22 +62,17 @@
       },
       "factory": "context.programmed",
       "config": {
-        "source": {
-          "$file": "compact.rhai"
-        },
         "model": true,
         "parameters": {
           "$parameter": ""
         },
-        "max_operations": 1000000,
-        "max_input_bytes": 16777216,
-        "max_output_bytes": 16777216,
         "active_projection": true,
         "indexed_projection": true,
         "native_epoch_recording": true,
         "native_epoch_selection": true,
         "historical_scopes": true,
-        "media_projection": true
+        "media_projection": true,
+        "native_policy": "indexed_compaction_v1"
       },
       "dependencies": {
         "model": {

@@ -227,3 +227,69 @@ existing foundation suite passed 11/11 with native indexed selection
 and 11/11 with original source; factory positive/negative suite 4/4.
 No package switch until these results, and end-to-end Main/real-model
 evaluation is still a separate gate.
+
+### C13.3 official candidate and C13.4 validation
+
+The local candidate uses context-compaction 0.3.8 and Main 0.3.19,
+with a unique canonical Main source template. The selected provider
+and indexed compaction packages are source-free, while the tiny
+optional update_plan script and custom/legacy script executors remain.
+There is no claim that every official module or the executable binary
+is script-free. Native compaction is not a second Agent.
+
+All official package synchronization checks, package Python tests,
+project source tests (18/18), kernel SDK (17 passed/8 skipped),
+benchmark replay (2/2), Main (8/8), and model profiles (43
+passed/4 explicitly ignored in native control + native index arm)
+passed. The initial Main fixture rebinding failure referenced the
+retired 0.3.7 package; it now rebinds the exact package/version pinned
+by the current template (not latest). Source-export, original-history
+recall, native-exchange retirement, Host reopen, child/task,
+governance and approval assertions remain. Strict final Clippy passed.
+The earlier full 3-crate pass's sole failing old-source assertion was
+corrected and its eight-item suite recovered; the remaining lifecycle
+and process-tree tests passed 3/3 and 15/15. Cross-platform and real
+network-store CI have not run on the C12/C13 local candidate.
+
+Same release binary, same independent loopback stream workload, three
+alternating repeats per provider arm, separately created closed-leaf
+Host deployments; B5's existing leaf fixture deliberately excludes
+context policies in both arms. The exact final 169,314-byte provider
+request digests match across all six runs. Each arm completed all 39
+turns, hard restart on every repeat, 7000-frame final stream with
+7004 model delta events and one physical request, exact usage and
+output, and clean teardown. Stress median wall 628/636 ms
+(old/native), Host CPU 790/810 ms, settled RSS 70.83/66.55 MiB.
+These are only small local descriptive samples; no claim of an
+end-to-end speedup. The independent indexed-policy benchmark is the
+strong latency improvement. Initial A/B fixture attempted to patch a
+compaction module absent from the deliberately pruned leaf, aborted
+without executing work, and was corrected without hiding the failure.
+
+Real inference on the owner's previously authorized DeepSeek
+V4.1 Flash endpoint used a private measured gateway cap of 24,
+with a synthetic known-answer text fixture (no user files, no external
+tool effects). In each arm, two user turns establish prior and
+superseding facts, then Host SIGKILL/restart and explicit /compact.
+Both old and native full-Main variants completed 3/3 turns, observed
+one real context-compaction model receipt, and independently returned
+all four exact current/historical seal and amount fields. The old
+arm used 4 physical requests / 10,481 confirmed tokens; native 7 /
+23,474 confirmed tokens and used the available read-only evidence
+tool. All 11 physical requests settled, no residual process.
+No evidence of equal or improved model-level efficiency from this
+single pair; additional original evidence queries are real work,
+not fabricated failures. First fixture config attempt aborted before
+any provider dispatch, independently confirmed zero calls, because an
+empty child tool allow-list is invalid. Corrected and preserved logs.
+
+Real visual model was attempted twice; both scoped local Qwen4
+starts failed *before any inference* at the existing NInfer PLE host
+RAM reserve (8 GiB, available 6.86/7.86 GB respectively). A temporary
+loopback-only configuration was used, second attempt single
+concurrency with the original 262K window/model/precision unchanged;
+no original config changes or other user process terminated.
+Therefore real visual recall specifically is **not verified** for
+this new release. Deterministic native original-media wire and
+compaction/restart/recall/length-discard acceptance passed; visual
+quality requires real model follow-up when capacity is available.

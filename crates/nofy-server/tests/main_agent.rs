@@ -623,30 +623,27 @@ fn omni_source(
         |r, n, v| store.package(r, n, v),
     )
     .unwrap();
-    for (alias, package, version, bindings) in [
+    for (alias, package, bindings) in [
         (
             "delegate",
             "main-agent-delegate",
-            "0.2.1",
             json!({"model":"model","tools":"child-tools"}),
         ),
         (
             "assembly",
             "dynamic-assembly",
-            "0.2.0",
             json!({"model":"model","tools":"child-tools"}),
         ),
-        (
-            "compaction",
-            "context-compaction",
-            "0.3.7",
-            json!({"model":"model"}),
-        ),
+        ("compaction", "context-compaction", json!({"model":"model"})),
     ] {
-        let parameters = imports(&source).unwrap()[alias].parameters.clone();
+        // Rebind the exact artifact already pinned by the official template.
+        // Do not silently substitute a historical or latest package version.
+        let pinned = imports(&source).unwrap()[alias].clone();
+        assert_eq!(pinned.name, package);
+        let parameters = pinned.parameters.clone();
         use_package(
             &mut source,
-            &store.package("nofy", package, version).unwrap(),
+            &store.package("nofy", package, &pinned.version).unwrap(),
             &json!({"agent":"main","alias":alias,"parameters":parameters,"bindings":bindings,"replace_import":true}),
             &kinds,
         )
