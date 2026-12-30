@@ -6,7 +6,8 @@ use nofy_agent_runtime::{
     governance::{BudgetCost, BudgetLimits},
     history::ExecutionRecord,
     runtime_contract::{
-        ExecutionJobRecord, JobStatus, RuntimeQueries, run_outcome_status, validate_job_run,
+        ExecutionJobRecord, JobStatus, RuntimeQueries, stored_run_outcome_status_matches,
+        validate_job_run,
     },
     system::content_digest,
 };
@@ -140,10 +141,9 @@ impl CaseRuntimeObservation {
             || (job.status == JobStatus::Closed
                 && record.as_ref().is_none_or(|record| {
                     record.error.is_some()
-                        || record
-                            .outcome
-                            .as_ref()
-                            .is_none_or(|outcome| record.status != run_outcome_status(outcome))
+                        || record.outcome.as_ref().is_none_or(|outcome| {
+                            !stored_run_outcome_status_matches(outcome, &record.status)
+                        })
                 }))
         {
             self.state = CaseJobObservationState::IdentityMismatch;

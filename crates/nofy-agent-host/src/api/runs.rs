@@ -708,6 +708,9 @@ async fn inspect_run_inner<A: RuntimeAuthority>(
                 .map(|outcome| match outcome {
                     RunOutcome::Completed { output, state } => json!({
                         "kind": "completed",
+                        "status": outcome.status(),
+                        "stop_reason": state.completion_info.stop_reason,
+                        "refusal": state.completion_info.refusal,
                         "output": output,
                         "message_count": state.messages.len(),
                         "has_pending_work": state.has_pending_work(),

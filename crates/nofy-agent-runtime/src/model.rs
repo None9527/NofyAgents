@@ -166,6 +166,33 @@ pub struct CompletionInfo {
     pub provider: Value,
 }
 
+impl CompletionInfo {
+    /// Raw stop reasons remain provider evidence; recognized length aliases
+    /// describe one semantic terminal disposition, independent of wire format.
+    pub fn terminal_status_for(
+        stop_reason: Option<&str>,
+        refused: bool,
+    ) -> crate::events::RunStatus {
+        use crate::events::RunStatus;
+        match (refused, stop_reason) {
+            (true, _) => RunStatus::Refused,
+            (false, Some("length" | "max_tokens" | "max_output_tokens")) => RunStatus::Truncated,
+            _ => RunStatus::Completed,
+        }
+    }
+
+    pub fn is_length_stop(&self) -> bool {
+        Self::terminal_status_for(self.stop_reason.as_deref(), false)
+            == crate::events::RunStatus::Truncated
+    }
+
+    /// A structurally completed exchange is not necessarily a successful
+    /// answer, nor is a successful answer proof of business acceptance.
+    pub fn terminal_status(&self) -> crate::events::RunStatus {
+        Self::terminal_status_for(self.stop_reason.as_deref(), self.refusal.is_some())
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModelCapabilities {

@@ -320,3 +320,92 @@ async fn protocol_source_is_managed_in_the_system_document_and_changes_without_k
     stop.cancel();
     worker.await.unwrap();
 }
+
+#[tokio::test]
+async fn custom_terminal_disposition_survives_host_reopen_and_idempotent_submission() {
+    use nofy_agent_runtime::events::{RunEvent, RunStatus};
+    // Preserve raw stops through an actual custom adapter. Built-in adapters
+    // frequently canonicalize these aliases and would mask the SDK boundary.
+    let rows = [
+        ("stop", None, RunStatus::Completed),
+        ("length", None, RunStatus::Truncated),
+        ("max_tokens", None, RunStatus::Truncated),
+        ("max_output_tokens", None, RunStatus::Truncated),
+        ("content_filter", Some("refused"), RunStatus::Refused),
+    ];
+    let calls = Arc::new(AtomicUsize::new(0));
+    let provider_calls = calls.clone();
+    let provider_rows = rows.clone();
+    let provider = serve(Router::new().route("/invoke", route_post(move || {
+        let count = provider_calls.clone();
+        let rows = provider_rows.clone();
+        async move {
+            let index = count.fetch_add(1, Ordering::SeqCst);
+            let (reason, refusal, _) = &rows[index];
+            Json(json!({"messages":[],"tool_calls":[],"output":"returned evidence",
+                "input_tokens":4,"output_tokens":2,"info":{"stop_reason":reason,"refusal":refusal,"provider":{"wire":"kept"}}}))
+        }
+    }))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let first_host = host(dir.path(), reads.clone()).await;
+    let server = serve(first_host.router()).await;
+    let mut source: Value = serde_json::to_value(document(&provider.url)).unwrap();
+    source["modules"][0]["config"] = json!({"base_url":format!("{}/",provider.url),"allow_insecure_http":true,"models":["test-model"],
+        "header_credentials":{"authorization":{"reference":"MODEL_TOKEN","prefix":"Bearer "}}});
+    source["modules"][3] = json!({"reference":{"id":"protocol","version":"1"},
+        "factory":"resource.model_protocol","config":{"source":{"kind":"artifact","entries":["protocol.rhai"]},"capabilities":{"streaming":false}},
+        "dependencies":{"artifact":{"id":"protocol-code","version":"1"}}});
+    source["modules"][4] = json!({"reference":{"id":"protocol-code","version":"1"},
+        "factory":"resource.artifact","config":{"bundle":{"schema_version":1,"files":{"protocol.rhai":SOURCE}}}});
+    let release = import_value(&server, source).await;
+    let stop = CancellationToken::new();
+    let worker_stop = stop.clone();
+    let worker_host = first_host.clone();
+    let worker = tokio::spawn(async move { worker_host.run_worker(worker_stop, 1).await.unwrap() });
+    let mut views = Vec::new();
+    for (index, (reason, refusal, status)) in rows.iter().enumerate() {
+        let id = format!("terminal-{index}");
+        post(&server, "/api/v1/runs", run(&release, &id)).await;
+        let view = outcome(&server, &id).await;
+        assert_eq!(view["status"], status.as_str(), "{view}");
+        assert_eq!(view["outcome"]["kind"], "completed");
+        assert_eq!(view["outcome"]["status"], status.as_str());
+        assert_eq!(view["outcome"]["stop_reason"], *reason);
+        assert_eq!(view["outcome"]["refusal"], json!(refusal));
+        let record = first_host
+            .store()
+            .unwrap()
+            .execution_record(&id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.status, status.as_str());
+        assert_eq!(record.outcome.as_ref().unwrap().status(), *status);
+        let events = first_host
+            .store()
+            .unwrap()
+            .events(&id, 0, 1000)
+            .await
+            .unwrap();
+        assert_eq!(events.iter().filter(|e| matches!(&e.event, RunEvent::Terminated {status: actual,..} if actual == status)).count(), 1);
+        views.push(view);
+    }
+    stop.cancel();
+    worker.await.unwrap();
+    drop(server);
+    drop(first_host);
+    let reopened = host(dir.path(), reads).await;
+    let server = serve(reopened.router()).await;
+    for (index, previous) in views.iter().enumerate() {
+        let id = format!("terminal-{index}");
+        // Reopen without running a worker. Duplicate submission must be closed
+        // and read the same durable receipt, never call the provider again.
+        assert_eq!(
+            post(&server, "/api/v1/runs", run(&release, &id)).await["status"],
+            "closed"
+        );
+        assert_eq!(&outcome(&server, &id).await, previous);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), rows.len());
+}

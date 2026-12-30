@@ -312,14 +312,14 @@ impl ToolDispatch for ChildAgent {
                     .map_err(|e| nofy_tool::runtime::ToolError::custom("child_receipt",e.to_string()))?;
             }
             if !matches!(&outcome,Ok(RunOutcome::Paused{..}) | Err(Error::Checkpoint(_))) {
-                let status=match &outcome {Ok(RunOutcome::Completed{..})=>"completed",Ok(RunOutcome::Cancelled{..})=>"cancelled",Ok(RunOutcome::BudgetExceeded{..})=>"budget_exceeded",Err(_)=>"failed",_=>"paused"};
+                let status=outcome.as_ref().map_or("failed", crate::runtime_contract::run_outcome_status);
                 child_hook(&parent,&child_context,"subagent_finished",serde_json::json!({"id":child_context.run_id,"agent":child.name(),"status":status}),&context).await?;
             }
             let nonterminal = match outcome {
                 Ok(RunOutcome::Completed { output, state }) => {
                     return Ok(TypedToolOutput::from_value(
                         id,
-                        serde_json::json!({"output":output,"info":state.completion_info}),
+                        serde_json::json!({"output":output,"status":state.completion_info.terminal_status(),"info":state.completion_info}),
                     ));
                 }
                 Ok(RunOutcome::Paused { reason, .. }) => ChildOutcome::Paused(serde_json::json!({
@@ -405,12 +405,36 @@ impl crate::Model for SequenceModel {
                     "sequence child failed: {result}"
                 )));
             }
-            result
+            let result = result
                 .get("value")
-                .and_then(|value| value.get("output"))
+                .ok_or_else(|| Error::Composition("invalid sequence child result".into()))?;
+            let output = result
+                .get("output")
                 .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| Error::Composition("invalid sequence child output".into()))?
-                .to_string()
+                .to_string();
+            // Old durable tool results already carry the raw completion info.
+            // Derive status from it rather than trusting arbitrary value.status.
+            let info: crate::CompletionInfo =
+                serde_json::from_value(result.get("info").cloned().ok_or_else(|| {
+                    Error::Composition("missing sequence child completion info".into())
+                })?)
+                .map_err(|e| {
+                    Error::Composition(format!("invalid sequence child completion info: {e}"))
+                })?;
+            if info.terminal_status() != crate::events::RunStatus::Completed {
+                return Ok(crate::ModelResponse {
+                    output,
+                    info: crate::CompletionInfo {
+                        stop_reason: info.stop_reason,
+                        refusal: info.refusal,
+                        structured_output: info.structured_output,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            }
+            output
         } else {
             input.clone()
         };
@@ -488,8 +512,15 @@ pub async fn sequence(
         .invoke(RunInput::new(input), context)
         .await?
     {
-        RunOutcome::Completed { output, .. } => Ok(output),
-        outcome => Err(Error::Composition(format!("sequence stopped: {outcome:?}"))),
+        RunOutcome::Completed { output, state }
+            if state.completion_info.terminal_status() == crate::events::RunStatus::Completed =>
+        {
+            Ok(output)
+        }
+        outcome => Err(Error::Composition(format!(
+            "sequence stopped: {}",
+            outcome.status().as_str()
+        ))),
     }
 }
 

@@ -129,10 +129,9 @@ fn source_proof(
         || content_digest(&root.snapshot)? != content_digest(&saved.submission.snapshot)?
         || root.composition != cp.composition
         || root.error.is_some()
-        || root
-            .outcome
-            .as_ref()
-            .is_none_or(|o| outcome_status(o) != root.status)
+        || root.outcome.as_ref().is_none_or(|o| {
+            !crate::runtime_contract::stored_run_outcome_status_matches(o, &root.status)
+        })
         || expected != 0
     {
         return Err(Error::Checkpoint(

@@ -245,18 +245,36 @@ impl JobStatus {
 
 /// Shared outcome classification, independent of backend and UI.
 pub fn run_outcome_status(outcome: &crate::RunOutcome) -> &'static str {
-    use crate::RunOutcome;
-    match outcome {
-        RunOutcome::Completed { state, .. } if state.completion_info.refusal.is_some() => "refused",
-        RunOutcome::Completed { state, .. }
-            if state.completion_info.stop_reason.as_deref() == Some("length") =>
-        {
-            "truncated"
-        }
-        RunOutcome::Completed { .. } => "completed",
-        RunOutcome::Paused { .. } => "paused",
-        RunOutcome::Cancelled { .. } => "cancelled",
-        RunOutcome::BudgetExceeded { .. } => "budget_exceeded",
+    outcome.status().as_str()
+}
+
+/// Historical receipts are immutable. Releases before C12 classified the two
+/// raw length aliases as "completed" (not canonical "length"). Permit only
+/// this known old representation when reading a receipt, never when writing.
+pub fn stored_run_outcome_status_matches(outcome: &crate::RunOutcome, recorded: &str) -> bool {
+    recorded == run_outcome_status(outcome)
+        || recorded == "completed"
+            && matches!(
+                outcome,
+                crate::RunOutcome::Completed { state, .. }
+                    if state.completion_info.refusal.is_none()
+                        && matches!(state.completion_info.stop_reason.as_deref(),
+                            Some("max_tokens" | "max_output_tokens"))
+            )
+}
+
+/// New terminal records must persist exactly the same status as the runtime.
+pub(crate) fn validate_finished_run_status(
+    record: &crate::history::ExecutionRecord,
+) -> Result<(), Error> {
+    let valid = match &record.outcome {
+        Some(outcome) => record.status == run_outcome_status(outcome) && record.error.is_none(),
+        None => record.status == "failed" && record.error.is_some(),
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::Checkpoint("run outcome/status mismatch".into()))
     }
 }
 
@@ -289,7 +307,7 @@ pub fn cached_job_outcome(
     let outcome = record
         .outcome
         .ok_or_else(|| Error::Checkpoint("closed job has no outcome".into()))?;
-    if record.status != run_outcome_status(&outcome) || record.error.is_some() {
+    if !stored_run_outcome_status_matches(&outcome, &record.status) || record.error.is_some() {
         return Err(Error::Checkpoint("closed job result/status changed".into()));
     }
     Ok(outcome)

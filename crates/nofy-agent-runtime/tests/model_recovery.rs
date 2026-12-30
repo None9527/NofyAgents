@@ -584,3 +584,195 @@ fn settled_failure_retries_after_real_process_restart() {
         2
     );
 }
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn interrupted_sample_reopens_with_committed_observation_without_replaying_effect() {
+    use nofy_tool::{
+        runtime::{Tool, ToolCallContext},
+        types::ToolDescription,
+    };
+    struct ReadVerified(Arc<AtomicUsize>);
+    impl Tool for ReadVerified {
+        type Args = Value;
+        type Output = Value;
+        fn id(&self) -> nofy_tool::protocol::ToolId {
+            nofy_tool::protocol::ToolId::new("read_verified").unwrap()
+        }
+        fn description(&self, _: &nofy_tool::runtime::ListToolsContext) -> ToolDescription {
+            let mut d = ToolDescription::new("read_verified", "Read one committed observation");
+            d.arguments_schema = Some(json!({"type":"object","additionalProperties":false}));
+            d
+        }
+        async fn run(
+            &self,
+            _: ToolCallContext,
+            _: Value,
+        ) -> Result<Value, nofy_tool::runtime::ToolError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({"verified_value": 73, "source": "fixture"}))
+        }
+    }
+    struct Fault {
+        requests: Arc<Mutex<Vec<ModelRequest>>>,
+        fail: bool,
+    }
+    #[async_trait::async_trait]
+    impl Model for Fault {
+        fn capabilities(&self) -> ModelCapabilities {
+            ModelCapabilities {
+                streaming: true,
+                ..Default::default()
+            }
+        }
+        async fn request_bound(
+            &self,
+            _: &ModelRequest,
+            _: &RunContext,
+        ) -> Result<model::ModelRequestBound, Error> {
+            Ok(model::ModelRequestBound {
+                max_calls: 1,
+                max_input_tokens: None,
+                max_output_tokens: None,
+            })
+        }
+        async fn complete(&self, _: ModelRequest, _: &RunContext) -> Result<ModelResponse, Error> {
+            unreachable!("streaming should use stream")
+        }
+        async fn stream(
+            &self,
+            request: ModelRequest,
+            _: &RunContext,
+        ) -> Result<ModelStream, Error> {
+            let index = {
+                let mut received = self.requests.lock().unwrap();
+                received.push(request.clone());
+                received.len()
+            };
+            let chunks = if index == 1 {
+                vec![Ok(ModelChunk::Completed(ModelResponse {
+                    tool_calls: vec![ToolCall {
+                        id: "verified-call".into(),
+                        name: "read_verified".into(),
+                        arguments: json!({}),
+                    }],
+                    ..Default::default()
+                }))]
+            } else {
+                let value = request
+                    .messages
+                    .iter()
+                    .find_map(|message| match message {
+                        Message::Tool {
+                            content,
+                            is_error: false,
+                            ..
+                        } => content
+                            .get("value")
+                            .and_then(|v| v.get("verified_value"))
+                            .and_then(Value::as_u64),
+                        _ => None,
+                    })
+                    .expect("prior committed observation is still in the selected request");
+                assert_eq!(value, 73);
+                // No uncommitted delta may enter the next model request.
+                assert!(
+                    !serde_json::to_string(&request)
+                        .unwrap()
+                        .contains("uncommitted-fragment")
+                );
+                if self.fail {
+                    vec![
+                        Ok(ModelChunk::Delta(ModelDelta::Reasoning {
+                            text: "uncommitted-fragment".into(),
+                        })),
+                        Ok(ModelChunk::Delta(ModelDelta::ToolCall {
+                            index: 0,
+                            id: Some("uncommitted-call".into()),
+                            name: Some("read_verified".into()),
+                            arguments: Some("{}".into()),
+                        })),
+                        Err(Error::ModelFailure(model::ModelFailure {
+                            category: "fixture_interrupted".into(),
+                            message: "fault after deltas before completion".into(),
+                            status: None,
+                            retryable: false,
+                            retry_after_ms: None,
+                            code: None,
+                            details: Value::Null,
+                        })),
+                    ]
+                } else {
+                    vec![Ok(ModelChunk::Completed(ModelResponse {
+                        output: format!("verified:{value}"),
+                        ..Default::default()
+                    }))]
+                }
+            };
+            Ok(Box::pin(futures::stream::iter(chunks)))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let effects = Arc::new(AtomicUsize::new(0));
+    let make = |fail| {
+        let store = Arc::new(durable::SqliteStore::open(&dir.path().join("runtime.db")).unwrap());
+        let mut components = Components::default();
+        components.models.insert(
+            "m".into(),
+            Arc::new(Fault {
+                requests: requests.clone(),
+                fail,
+            }),
+        );
+        components.prompts.insert(
+            "p".into(),
+            Arc::new(StaticPrompt("Use verified observations".into())),
+        );
+        let mut tools = ToolCatalog::new();
+        tools
+            .insert(ToolEntry::typed(ReadVerified(effects.clone())))
+            .unwrap();
+        components.tool_packs.insert("tools".into(), tools);
+        AgentBuilder::new("c12-recovery")
+            .model("m")
+            .prompt("p")
+            .tools("tools")
+            .compile(&components)
+            .unwrap()
+            .with_checkpointer(store.clone())
+            .with_governance(profile(store, 3))
+    };
+    let agent = make(true);
+    assert!(matches!(
+        agent
+            .invoke(RunInput::new("report the verified observation"), context())
+            .await,
+        Err(Error::ModelFailure(_))
+    ));
+    assert_eq!(effects.load(Ordering::SeqCst), 1);
+    let retry = command(&agent, "same-goal-retry").await;
+    drop(agent);
+    let reopened = make(false);
+    // A settled failed invocation is not automatically retried by an unqualified resume.
+    assert!(matches!(
+        reopened.invoke(RunInput::resume(), context()).await,
+        Err(Error::ModelFailure(_))
+    ));
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    let result = reopened
+        .invoke(RunInput::retry_model(retry.clone()), context())
+        .await
+        .unwrap();
+    assert!(matches!(result, RunOutcome::Completed{output, ..} if output == "verified:73"));
+    assert!(
+        matches!(reopened.invoke(RunInput::retry_model(retry), context()).await.unwrap(), RunOutcome::Completed{output, ..} if output == "verified:73")
+    );
+    assert_eq!(effects.load(Ordering::SeqCst), 1);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        serde_json::to_value(&requests[1].messages).unwrap(),
+        serde_json::to_value(&requests[2].messages).unwrap()
+    );
+}

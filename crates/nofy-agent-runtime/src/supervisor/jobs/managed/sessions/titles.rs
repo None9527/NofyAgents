@@ -254,11 +254,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
         )
         .await?;
         if !response.tool_calls.is_empty()
-            || response.info.refusal.is_some()
-            || matches!(
-                response.info.stop_reason.as_deref(),
-                Some("length" | "max_tokens" | "max_output_tokens")
-            )
+            || response.info.terminal_status() != crate::events::RunStatus::Completed
         {
             return Ok(None);
         }

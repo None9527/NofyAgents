@@ -816,3 +816,62 @@ async fn unfinished_runs_reject_changed_tool_revisions_before_dispatch() {
         0
     );
 }
+
+#[tokio::test]
+async fn sequence_does_not_promote_a_truncated_or_refused_child_to_success() {
+    struct Terminal(CompletionInfo, Arc<AtomicUsize>);
+    #[async_trait]
+    impl Model for Terminal {
+        async fn complete(&self, _: ModelRequest, _: &RunContext) -> Result<ModelResponse, Error> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            Ok(ModelResponse {
+                output: "partial evidence".into(),
+                info: self.0.clone(),
+                ..Default::default()
+            })
+        }
+    }
+    use nofy_agent_runtime::events::RunStatus;
+    for (info, status) in [
+        (
+            CompletionInfo {
+                stop_reason: Some("max_output_tokens".into()),
+                ..Default::default()
+            },
+            RunStatus::Truncated,
+        ),
+        (
+            CompletionInfo {
+                stop_reason: Some("content_filter".into()),
+                refusal: Some("refused".into()),
+                ..Default::default()
+            },
+            RunStatus::Refused,
+        ),
+    ] {
+        let first_calls = Arc::new(AtomicUsize::new(0));
+        let next_calls = Arc::new(AtomicUsize::new(0));
+        let first = build(&components(
+            Arc::new(Terminal(info.clone(), first_calls.clone())),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let next = build(&components(
+            Arc::new(Terminal(CompletionInfo::default(), next_calls.clone())),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let sequence =
+            nofy_agent_runtime::composition::sequence_agent("terminal-sequence", &[first, next])
+                .unwrap();
+        let result = sequence
+            .invoke(RunInput::new("go"), context("terminal"))
+            .await
+            .unwrap();
+        assert_eq!(result.status(), status);
+        let (output, state) = completed(result);
+        assert_eq!(output, "partial evidence");
+        assert_eq!(state.completion_info.stop_reason, info.stop_reason);
+        assert_eq!(state.completion_info.refusal, info.refusal);
+        assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(next_calls.load(Ordering::SeqCst), 0);
+    }
+}

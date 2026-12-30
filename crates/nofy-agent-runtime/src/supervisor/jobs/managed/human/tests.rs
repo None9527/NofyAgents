@@ -120,6 +120,24 @@ async fn accepted_human_decision_and_lost_final_action_ack_replay_without_repeat
     let mut failed = original.clone();
     failed.status = "failed".into();
     failed.error = Some("injected action settlement".into());
+    // A failed record cannot also carry the preceding paused outcome. Check
+    // the new shared write invariant, then inject the original *later* receipt
+    // failure with a valid terminal shape so its rollback assertions still run.
+    let invalid = store
+        .finish_execution_with_action(
+            &lease,
+            failed.clone(),
+            ActionReceiptIdentity {
+                root_run_id: "root".into(),
+                command_id: action.command_id.clone(),
+                request_digest: "bad-digest".into(),
+            },
+            Err("injected action settlement".into()),
+        )
+        .await
+        .unwrap_err();
+    assert!(invalid.to_string().contains("run outcome/status mismatch"));
+    failed.outcome = None;
     let err = store
         .finish_execution_with_action(
             &lease,

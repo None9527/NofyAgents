@@ -60,10 +60,9 @@ fn source_record_for_binding(
         || record.thread_id != binding.session.thread_id
         || record.submission.as_deref() != Some(&hash)
         || source.expected_source_revision != 0
-        || record
-            .outcome
-            .as_ref()
-            .is_none_or(|o| outcome_status(o) != record.status)
+        || record.outcome.as_ref().is_none_or(|o| {
+            !crate::runtime_contract::stored_run_outcome_status_matches(o, &record.status)
+        })
         || saved.submission.thread_key() != binding.thread_key
     {
         return Err(Error::Checkpoint(

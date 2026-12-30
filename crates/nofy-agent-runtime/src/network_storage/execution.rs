@@ -1050,13 +1050,7 @@ impl NetworkRuntimeCore {
         lease: &Lease,
         record: ExecutionRecord,
     ) -> Result<(), Error> {
-        if record.outcome.as_ref().is_some_and(|outcome| {
-            crate::runtime_contract::run_outcome_status(outcome) != record.status
-                || record.error.is_some()
-        }) || record.outcome.is_none() && (record.status != "failed" || record.error.is_none())
-        {
-            return Err(invalid("run outcome/status mismatch"));
-        }
+        crate::runtime_contract::validate_finished_run_status(&record)?;
         let old = self.check_root(tx, lease, &record.run_id).await?.record;
         if old.thread_id != record.thread_id
             || old.composition != record.composition

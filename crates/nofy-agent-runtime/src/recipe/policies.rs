@@ -211,10 +211,7 @@ impl AgentStage for LengthStage {
             serde_json::from_value(input.data.clone())
                 .map_err(|e| Error::Checkpoint(e.to_string()))?
         };
-        let length = matches!(
-            input.state.completion_info.stop_reason.as_deref(),
-            Some("length" | "max_tokens" | "max_output_tokens")
-        );
+        let length = input.state.completion_info.is_length_stop();
         let action = if length {
             match state.salvage.on_length_stop() {
                 SalvageStep::Continue { inject_reminder } => {

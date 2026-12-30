@@ -142,11 +142,10 @@ impl HookHandler for MemoryModule {
         // Refused/truncated completions intentionally have no receipt.
         if context.capabilities.get::<DurableTurnReceipt>().is_none()
             && event.payload.get("info").is_some_and(|info| {
-                !info.get("refusal").is_none_or(serde_json::Value::is_null)
-                    || matches!(
-                        info.get("stop_reason").and_then(serde_json::Value::as_str),
-                        Some("length" | "max_tokens" | "max_output_tokens")
-                    )
+                nofy_agent_runtime::CompletionInfo::terminal_status_for(
+                    info.get("stop_reason").and_then(serde_json::Value::as_str),
+                    !info.get("refusal").is_none_or(serde_json::Value::is_null),
+                ) != nofy_agent_runtime::events::RunStatus::Completed
             })
         {
             return Ok(HookDecision::Continue);

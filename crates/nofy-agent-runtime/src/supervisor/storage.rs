@@ -412,6 +412,7 @@ impl SqliteStore {
             Result<RunOutcome, String>,
         )>,
     ) -> Result<Option<jobs::ManagedActionRecord>, Error> {
+        crate::runtime_contract::validate_finished_run_status(&record)?;
         let lease = lease.clone();
         let clock = self.clock.clone();
         self.transaction(move |tx| {

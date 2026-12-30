@@ -23,6 +23,19 @@ pub enum RunStatus {
     BudgetExceeded,
     Failed,
 }
+impl RunStatus {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Refused => "refused",
+            Self::Truncated => "truncated",
+            Self::Paused => "paused",
+            Self::Cancelled => "cancelled",
+            Self::BudgetExceeded => "budget_exceeded",
+            Self::Failed => "failed",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RunLineage {

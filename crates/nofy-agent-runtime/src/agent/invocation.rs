@@ -275,31 +275,31 @@ impl Agent {
         }
         use crate::events::RunStatus;
         let (status, reason) = match &result {
-            Ok(RunOutcome::Completed { state, .. }) if state.completion_info.refusal.is_some() => (
-                RunStatus::Refused,
-                Some(json!({"refusal":state.completion_info.refusal})),
-            ),
-            Ok(RunOutcome::Completed { state, .. })
-                if state.completion_info.stop_reason.as_deref() == Some("length") =>
-            {
-                (RunStatus::Truncated, None)
+            Ok(outcome) => {
+                let status = outcome.status();
+                let reason = match outcome {
+                    RunOutcome::Completed { state, .. } => match status {
+                        RunStatus::Refused => {
+                            Some(json!({"refusal":state.completion_info.refusal}))
+                        }
+                        RunStatus::Completed => state.direct_result.as_ref().and_then(|receipt| {
+                            use sha2::{Digest, Sha256};
+                            (state.completion_info.stop_reason.as_deref()
+                                == Some("direct_tool_result")
+                                && receipt.result_sha256
+                                    == format!("{:x}", Sha256::digest(state.output.as_bytes())))
+                            .then(|| json!({"direct_result":receipt}))
+                        }),
+                        _ => None,
+                    },
+                    RunOutcome::Paused { reason, .. } => Some(reason.clone()),
+                    RunOutcome::BudgetExceeded { .. } => {
+                        Some(json!({"budget_stop": budget_stop.reason()}))
+                    }
+                    RunOutcome::Cancelled { .. } => None,
+                };
+                (status, reason)
             }
-            Ok(RunOutcome::Completed { state, .. }) => {
-                let reason = state.direct_result.as_ref().and_then(|receipt| {
-                    use sha2::{Digest, Sha256};
-                    (state.completion_info.stop_reason.as_deref() == Some("direct_tool_result")
-                        && receipt.result_sha256
-                            == format!("{:x}", Sha256::digest(state.output.as_bytes())))
-                    .then(|| json!({"direct_result":receipt}))
-                });
-                (RunStatus::Completed, reason)
-            }
-            Ok(RunOutcome::Paused { reason, .. }) => (RunStatus::Paused, Some(reason.clone())),
-            Ok(RunOutcome::Cancelled { .. }) => (RunStatus::Cancelled, None),
-            Ok(RunOutcome::BudgetExceeded { .. }) => (
-                RunStatus::BudgetExceeded,
-                Some(json!({"budget_stop": budget_stop.reason()})),
-            ),
             Err(Error::ModelFailure(error)) => (
                 RunStatus::Failed,
                 Some(json!({"error":error.to_string(),"model_failure":error})),

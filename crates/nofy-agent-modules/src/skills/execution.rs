@@ -530,9 +530,11 @@ impl ToolDispatch for ScopedSkills {
         Box::pin(stream.map(move |item| match item {
             nofy_tool::runtime::ToolStreamItem::Terminal(Ok(output)) => {
                 let info=output.value.get("info");
-                let refused=info.and_then(|info|info.get("refusal")).is_some_and(|refusal|!refusal.is_null());
-                let truncated=info.and_then(|info|info.get("stop_reason")).and_then(Value::as_str).is_some_and(|reason|matches!(reason,"length"|"max_tokens"|"max_output_tokens"));
-                let value = json!({"success":!refused && !truncated,"skill_name":skill,"execution":output.value});
+                let status = nofy_agent_runtime::CompletionInfo::terminal_status_for(
+                    info.and_then(|info|info.get("stop_reason")).and_then(Value::as_str),
+                    info.and_then(|info|info.get("refusal")).is_some_and(|refusal|!refusal.is_null()),
+                );
+                let value = json!({"success":status == nofy_agent_runtime::events::RunStatus::Completed,"skill_name":skill,"execution":output.value});
                 nofy_tool::runtime::ToolStreamItem::Terminal(Ok(TypedToolOutput::from_value(output.tool_id, value)))
             }
             item => item,

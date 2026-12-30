@@ -56,7 +56,7 @@ impl NetworkRuntimeCore {
             || record
                 .outcome
                 .as_ref()
-                .is_none_or(|o| run_outcome_status(o) != record.status)
+                .is_none_or(|o| !stored_run_outcome_status_matches(o, &record.status))
             || row.thread != b.thread_key
             || job.submission.thread_key() != b.thread_key
         {

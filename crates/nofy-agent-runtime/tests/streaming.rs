@@ -362,6 +362,35 @@ async fn refusal_and_truncation_have_distinct_terminal_events() {
             },
             RunStatus::Truncated,
         ),
+        (
+            CompletionInfo {
+                stop_reason: Some("max_tokens".into()),
+                ..Default::default()
+            },
+            RunStatus::Truncated,
+        ),
+        (
+            CompletionInfo {
+                stop_reason: Some("max_output_tokens".into()),
+                ..Default::default()
+            },
+            RunStatus::Truncated,
+        ),
+        (
+            CompletionInfo {
+                stop_reason: Some("stop".into()),
+                ..Default::default()
+            },
+            RunStatus::Completed,
+        ),
+        (
+            CompletionInfo {
+                stop_reason: Some("length".into()),
+                structured_output: Some(json!({"complete": true})),
+                ..Default::default()
+            },
+            RunStatus::Truncated,
+        ),
     ] {
         let events = Arc::new(Collect::default());
         let mut context = RunContext::new("thread", "run");
@@ -372,8 +401,33 @@ async fn refusal_and_truncation_have_distinct_terminal_events() {
             .invoke(RunInput::new("test"), context)
             .await
             .unwrap();
-        assert!(matches!(result,RunOutcome::Completed {state,..} if state.completion_info==info));
+        assert!(matches!(&result,RunOutcome::Completed {state,..} if state.completion_info==info));
+        let semantic_status = serde_json::to_value(&status).unwrap();
+        assert_eq!(
+            nofy_agent_runtime::runtime_contract::run_outcome_status(&result),
+            semantic_status.as_str().unwrap(),
+            "raw provider stop: {:?}",
+            info.stop_reason
+        );
         assert_eq!(events.0.lock().unwrap().iter().filter(|event|matches!(event,RunEvent::Terminated {status:actual,..} if *actual==status)).count(),1);
+        // Old receipts are immutable; only the previously misclassified raw aliases
+        // may be read with the legacy label. Canonical length/refusal never may.
+        let roundtrip: RunOutcome =
+            serde_json::from_value(serde_json::to_value(&result).unwrap()).unwrap();
+        use nofy_agent_runtime::runtime_contract::stored_run_outcome_status_matches;
+        assert!(stored_run_outcome_status_matches(
+            &roundtrip,
+            semantic_status.as_str().unwrap()
+        ));
+        assert_eq!(
+            stored_run_outcome_status_matches(&roundtrip, "completed"),
+            status == RunStatus::Completed
+                || matches!(
+                    info.stop_reason.as_deref(),
+                    Some("max_tokens" | "max_output_tokens")
+                )
+        );
+        assert!(!stored_run_outcome_status_matches(&roundtrip, "paused"));
     }
 }
 

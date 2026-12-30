@@ -18,11 +18,7 @@ impl DurableTurnReceipt {
             || !state.hook_progress.stop_done
             || !state.pending_tools.is_empty()
             || state.in_flight.is_some()
-            || state.completion_info.refusal.is_some()
-            || matches!(
-                state.completion_info.stop_reason.as_deref(),
-                Some("length" | "max_tokens" | "max_output_tokens")
-            )
+            || state.completion_info.terminal_status() != crate::events::RunStatus::Completed
         {
             return None;
         }

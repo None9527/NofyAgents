@@ -74,7 +74,7 @@ impl NetworkRuntimeCore {
             || record
                 .outcome
                 .as_ref()
-                .is_none_or(|o| run_outcome_status(o) != record.status)
+                .is_none_or(|o| !stored_run_outcome_status_matches(o, &record.status))
             || expected != 0
         {
             return Err(invalid("session source checkpoint/version proof changed"));

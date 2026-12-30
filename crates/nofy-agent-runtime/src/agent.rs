@@ -274,6 +274,19 @@ pub enum RunOutcome {
     BudgetExceeded { state: RunState },
 }
 
+impl RunOutcome {
+    /// Shared semantic disposition without changing the durable outcome shape.
+    pub fn status(&self) -> crate::events::RunStatus {
+        use crate::events::RunStatus;
+        match self {
+            Self::Completed { state, .. } => state.completion_info.terminal_status(),
+            Self::Paused { .. } => RunStatus::Paused,
+            Self::Cancelled { .. } => RunStatus::Cancelled,
+            Self::BudgetExceeded { .. } => RunStatus::BudgetExceeded,
+        }
+    }
+}
+
 pub use crate::events::RunEvent;
 
 fn validate_model_settings(model: &dyn Model, settings: &Value) -> Result<(), Error> {
