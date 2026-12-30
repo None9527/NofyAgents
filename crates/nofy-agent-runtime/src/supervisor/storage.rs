@@ -156,44 +156,62 @@ pub(super) fn begin_run_in_tx(
     clock: &dyn crate::durable::Clock,
 ) -> Result<String, Error> {
     check_lease(tx, lease, clock.now_ms())?;
+    crate::runtime_contract::validate_run_identity(&record, &lease.key)?;
     jobs::ensure_thread_open(tx, &lease.key)?;
-    let previous: Option<String> = tx
+    let previous: Option<(String, String)> = tx
         .query_row(
-            "SELECT payload FROM agent_runtime_runs WHERE id = ?1",
+            "SELECT thread_key, payload FROM agent_runtime_runs WHERE id = ?1",
             [&record.run_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let previous: Option<ExecutionRecord> = previous
+        .map(|(key, payload)| {
+            if key != lease.key {
+                return Err(Error::Checkpoint("run thread identity changed".into()));
+            }
+            serde_json::from_str(&payload).map_err(db_error)
+        })
+        .transpose()?;
+    let active: Option<String> = tx
+        .query_row(
+            "SELECT active_run FROM agent_runtime_threads
+             WHERE key = ?1 AND active_run != ''",
+            [&lease.key],
             |row| row.get(0),
         )
         .optional()
         .map_err(db_error)?;
-    let (retrying_init, initial_proof) =
-        jobs::validate_begin(tx, lease, &record, previous.as_deref(), resume)?;
-    if resume {
-        let previous: ExecutionRecord = serde_json::from_str(
-            &previous.ok_or_else(|| Error::Checkpoint("no run to resume".into()))?,
-        )
-        .map_err(db_error)?;
-        if previous.thread_id != record.thread_id
-            || previous.composition != record.composition
-            || serde_json::to_value(previous.snapshot).map_err(db_error)?
-                != serde_json::to_value(&record.snapshot).map_err(db_error)?
+    if let Some(old) = &previous {
+        crate::runtime_contract::validate_same_execution_identity(old, &record)?;
+        // Child evidence recovery reactivates the original durable root/job
+        // inside this transaction, without replacing its prior outcome.
+        // Only public begin may supply a new running receipt.
+        if record.status != "running"
+            || record.outcome.is_some()
+            || record.error.is_some()
+            || record.model_failure.is_some()
         {
-            return Err(Error::Checkpoint(
-                "run/thread/composition changed during resume".into(),
-            ));
+            if !resume {
+                return Err(Error::Checkpoint(
+                    "recovery requires an existing run".into(),
+                ));
+            }
+            crate::runtime_contract::validate_exact_execution_receipt(old, &record)?;
         }
-        let active: Option<String> = tx
-            .query_row(
-                "SELECT active_run FROM agent_runtime_threads
-                         WHERE key = ?1 AND active_run != ''",
-                [&lease.key],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_error)?;
         if active.as_deref() != Some(record.run_id.as_str()) {
             return Err(Error::Checkpoint("a newer run owns this thread".into()));
         }
     } else {
+        if resume {
+            return Err(Error::Checkpoint("no run to resume".into()));
+        }
+        crate::runtime_contract::validate_run_admission(&record, &lease.key)?;
+    }
+    let (retrying_init, initial_proof) =
+        jobs::validate_begin(tx, lease, &record, previous.is_some(), resume)?;
+    if !resume {
         if previous.is_some() && !retrying_init {
             return Err(Error::Checkpoint(
                 "run ID already exists; use explicit resume".into(),
@@ -253,6 +271,25 @@ pub(super) fn begin_run_in_tx(
                     ));
                 }
             }
+        }
+    }
+    if !resume && let Some(active) = active.as_ref().filter(|id| **id != record.run_id) {
+        let (key, payload): (String, String) = tx
+            .query_row(
+                "SELECT thread_key, payload FROM agent_runtime_runs WHERE id = ?1",
+                [active],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(db_error)?;
+        let old: ExecutionRecord = serde_json::from_str(&payload).map_err(db_error)?;
+        if old.run_id != *active
+            || key != lease.key
+            || crate::state::checkpoint_key(old.snapshot.name(), &old.thread_id) != lease.key
+            || matches!(old.status.as_str(), "running" | "paused")
+        {
+            return Err(Error::Checkpoint(
+                "a previous run still owns this thread".into(),
+            ));
         }
     }
     let ledger_root = jobs::bind_session(tx, lease, &record, clock.now_ms())?;
@@ -400,6 +437,7 @@ impl SqliteStore {
         record: ExecutionRecord,
         resume: bool,
     ) -> Result<String, Error> {
+        crate::runtime_contract::validate_run_admission(&record, &lease.key)?;
         let lease = lease.clone();
         let clock = self.clock.clone();
         self.transaction(move |tx| begin_run_in_tx(tx, &lease, record, resume, clock.as_ref()))
@@ -425,26 +463,38 @@ impl SqliteStore {
             Result<RunOutcome, String>,
         )>,
     ) -> Result<Option<jobs::ManagedActionRecord>, Error> {
-        crate::runtime_contract::validate_finished_run_status(&record)?;
         let lease = lease.clone();
         let clock = self.clock.clone();
         self.transaction(move |tx| {
             let now = clock.now_ms();
-            check_lease(tx, &lease, now)?;
-            crate::durable::media_stage::guard_reclaimed_outcome(tx, record.outcome.as_ref())?;
-            let payload = serde_json::to_string(&record).map_err(db_error)?;
-            let changed = tx
-                .execute(
-                    "UPDATE agent_runtime_runs SET payload = ?1 WHERE id = ?2 AND thread_key = ?3",
-                    params![payload, record.run_id, lease.key],
+            check_supervised_root(tx, &lease, &record.run_id, now)?;
+            jobs::ensure_thread_open(tx, &lease.key)?;
+            let old: String = tx
+                .query_row(
+                    "SELECT payload FROM agent_runtime_runs WHERE id = ?1 AND thread_key = ?2",
+                    params![record.run_id, lease.key],
+                    |row| row.get(0),
                 )
                 .map_err(db_error)?;
-            if changed != 1 {
-                return Err(Error::Checkpoint("missing run receipt".into()));
+            let old: ExecutionRecord = serde_json::from_str(&old).map_err(db_error)?;
+            crate::runtime_contract::validate_same_execution_identity(&old, &record)?;
+            if jobs::finish(tx, &lease, &old, &record, now)? {
+                // Exact terminal replay is a read of frozen history, not a new receipt.
+                crate::runtime_contract::validate_finished_run_status(&record)?;
+                crate::durable::media_stage::guard_reclaimed_outcome(tx, record.outcome.as_ref())?;
+                let payload = serde_json::to_string(&record).map_err(db_error)?;
+                let changed = tx
+                    .execute(
+                        "UPDATE agent_runtime_runs SET payload = ?1 WHERE id = ?2 AND thread_key = ?3",
+                        params![payload, record.run_id, lease.key],
+                    )
+                    .map_err(db_error)?;
+                if changed != 1 {
+                    return Err(Error::Checkpoint("missing run receipt".into()));
+                }
+                jobs::session_finished(tx, &lease.key, now)?;
             }
-            jobs::finish(tx, &lease, &record, now)?;
-            jobs::session_finished(tx, &lease.key, now)?;
-            action
+            let settlement = action
                 .map(|(identity, outcome)| {
                     if identity.root_run_id != record.run_id {
                         return Err(Error::Checkpoint(
@@ -453,7 +503,9 @@ impl SqliteStore {
                     }
                     jobs::settle_action_in_tx(tx, &identity, &lease, outcome)
                 })
-                .transpose()
+                .transpose()?;
+            check_lease(tx, &lease, clock.now_ms())?;
+            Ok(settlement)
         })
         .await
     }

@@ -5,9 +5,12 @@ edition.workspace = true
 license.workspace = true
 description = "Platform filesystem primitives: crash-durable file commits, host path grammar/identity/no-follow opens, and owner-private boundaries"
 
+[features]
+metadata-storage = ["dep:fs2"]
+
 [dependencies]
 tempfile = { workspace = true }
-fs2 = { workspace = true }
+fs2 = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
@@ -22,6 +25,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_SystemServices",
     "Win32_System_Threading",
 ] }
+
+[dev-dependencies]
+fs2 = { workspace = true }
 
 [lints]
 workspace = true

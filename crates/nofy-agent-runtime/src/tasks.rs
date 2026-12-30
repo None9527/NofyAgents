@@ -36,6 +36,46 @@ pub(crate) struct LeaseLost(pub CancellationToken);
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Ledger {
     tasks: BTreeMap<String, Task>,
+    // An unacknowledged save is not evidence of durable admission or
+    // settlement. Close the live journal until it is reopened from storage.
+    #[serde(skip)]
+    failure: Option<String>,
+}
+impl Ledger {
+    fn check(&self) -> Result<(), Error> {
+        match &self.failure {
+            Some(error) => Err(Error::Checkpoint(error.clone())),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Journal<Ledger> {
+    async fn commit_live(&mut self, notify: &Notify) -> Result<(), Error> {
+        // A cancelled future cannot run an error handler. Poison before the
+        // await, under the same journal lock used by every live operation.
+        self.value.failure = Some(
+            "task journal persistence interrupted before acknowledgement; reopen required".into(),
+        );
+        // Wake an already waiting reader/join even when this save is dropped.
+        struct WakeOnDrop<'a>(&'a Notify);
+        impl Drop for WakeOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.notify_waiters();
+            }
+        }
+        let _wake = WakeOnDrop(notify);
+        match self.commit().await {
+            Ok(()) => {
+                self.value.failure = None;
+                Ok(())
+            }
+            Err(error) => {
+                self.value.failure = Some(error.to_string());
+                Err(error)
+            }
+        }
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Task {
@@ -75,7 +115,6 @@ pub(crate) struct Owner {
     cancels: Mutex<BTreeMap<String, CancellationToken>>,
     parent_cancel: CancellationToken,
     lease_lost: Option<Arc<LeaseLost>>,
-    failure: Arc<Mutex<Option<String>>>,
 }
 impl Owner {
     pub async fn shutdown(&self) {
@@ -142,7 +181,6 @@ impl Scope {
             cancels: Mutex::new(BTreeMap::new()),
             parent_cancel: context.cancel.clone(),
             lease_lost: context.capabilities.get(),
-            failure: Arc::new(Mutex::new(None)),
         });
         let mut drivers = context
             .capabilities
@@ -183,6 +221,7 @@ impl Scope {
     pub async fn recover(&self) -> Result<(), Error> {
         let owner = self.owner.upgrade().ok_or(Error::Cancelled)?;
         let mut journal = self.shared.journal.lock().await;
+        journal.value.check()?;
         let mut pending_ids = Vec::new();
         let mut prepared = Vec::new();
         for (id, task) in &journal.value.tasks {
@@ -197,23 +236,18 @@ impl Scope {
         if prepared.is_empty() {
             return Ok(());
         }
-        let previous: Vec<(String, Option<TaskOutcome>)> = pending_ids
-            .iter()
-            .filter_map(|id| {
-                let task = journal.value.tasks.get_mut(id)?;
-                Some((id.clone(), task.outcome.take()))
-            })
-            .collect();
-        if let Err(error) = journal.commit().await {
-            for (id, old) in previous {
-                if let Some(task) = journal.value.tasks.get_mut(&id) {
-                    task.outcome = old;
-                }
+        for id in pending_ids {
+            if let Some(task) = journal.value.tasks.get_mut(&id) {
+                task.outcome = None;
             }
-            return Err(error);
         }
+        journal.commit_live(&self.shared.notify).await?;
         for launch in prepared {
-            self.start_prepared(&owner, launch)?;
+            if let Err(error) = self.start_prepared(&owner, launch) {
+                journal.value.failure = Some(error.to_string());
+                self.shared.notify.notify_waiters();
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -241,7 +275,9 @@ impl Scope {
         if !entry.dispatch.is_resumable() {
             return Err(Error::Composition("task child is not resumable".into()));
         }
+        let owner = self.owner.upgrade().ok_or(Error::Cancelled)?;
         let mut journal = self.shared.journal.lock().await;
+        journal.value.check()?;
         if let Some(task) = journal.value.tasks.get(task_id) {
             if task.tool != tool || task.arguments != arguments || task.identity != identity {
                 return Err(Error::Tool("task_id already names different input".into()));
@@ -264,14 +300,14 @@ impl Scope {
             identity,
             outcome: None,
         };
-        let owner = self.owner.upgrade().ok_or(Error::Cancelled)?;
         let prepared = self.prepare_launch(task_id.into(), task.clone(), false)?;
         journal.value.tasks.insert(task_id.into(), task.clone());
-        if let Err(error) = journal.commit().await {
-            journal.value.tasks.remove(task_id);
+        journal.commit_live(&self.shared.notify).await?;
+        if let Err(error) = self.start_prepared(&owner, prepared) {
+            journal.value.failure = Some(error.to_string());
+            self.shared.notify.notify_waiters();
             return Err(error);
         }
-        self.start_prepared(&owner, prepared)?;
         view(task_id, &task)
     }
     fn prepare_launch(
@@ -330,7 +366,6 @@ impl Scope {
             .map_err(|_| Error::Checkpoint("task cancellation lock poisoned".into()))?
             .insert(task_id.clone(), token);
         let shared = self.shared.clone();
-        let failure = owner.failure.clone();
         owner
             .tasks
             .lock()
@@ -366,15 +401,16 @@ impl Scope {
                     Err(_) => TaskOutcome::Checkpoint("task control lock poisoned".into()),
                 };
                 let mut journal = shared.journal.lock().await;
+                // A later child settlement must not accidentally make an
+                // earlier unknown admission durable via the whole-ledger save.
+                if journal.value.check().is_err() {
+                    shared.notify.notify_waiters();
+                    return;
+                }
                 if let Some(task) = journal.value.tasks.get_mut(&task_id) {
                     task.outcome = Some(outcome);
                 }
-                if let Err(error) = journal.commit().await
-                    && let Ok(mut guard) = failure.lock()
-                {
-                    *guard = Some(error.to_string());
-                }
-                shared.notify.notify_waiters();
+                let _ = journal.commit_live(&shared.notify).await;
             });
         Ok(())
     }
@@ -396,15 +432,9 @@ impl Scope {
         }
     }
     async fn peek(&self, task_id: Option<&str>) -> Result<Value, Error> {
-        let owner = self.owner.upgrade().ok_or(Error::Cancelled)?;
-        if let Some(error) = &*owner
-            .failure
-            .lock()
-            .map_err(|_| Error::Checkpoint("task failure lock poisoned".into()))?
-        {
-            return Err(Error::Checkpoint(error.clone()));
-        }
+        let _owner = self.owner.upgrade().ok_or(Error::Cancelled)?;
         let journal = self.shared.journal.lock().await;
+        journal.value.check()?;
         if let Some(id) = task_id {
             return journal
                 .value
@@ -437,17 +467,11 @@ impl Scope {
     /// Nonblocking join preflight for the agent's idle safe point. Preserve
     /// the same fail-closed child outcomes as the ordinary invocation join.
     pub async fn has_running(&self) -> Result<bool, Error> {
-        let owner = self.owner.upgrade().ok_or(Error::Cancelled)?;
+        let _owner = self.owner.upgrade().ok_or(Error::Cancelled)?;
         let journal = self.shared.journal.lock().await;
         // Terminal outcomes and a failed commit are published under this same
         // lock. Check failure after acquiring it, never against an older view.
-        if let Some(error) = &*owner
-            .failure
-            .lock()
-            .map_err(|_| Error::Checkpoint("task failure lock poisoned".into()))?
-        {
-            return Err(Error::Checkpoint(error.clone()));
-        }
+        journal.value.check()?;
         let mut running = false;
         for task in journal.value.tasks.values() {
             match &task.outcome {
@@ -475,6 +499,7 @@ impl Scope {
             let mut running = false;
             {
                 let journal = self.shared.journal.lock().await;
+                journal.value.check()?;
                 for task in journal.value.tasks.values() {
                     match &task.outcome {
                         None => running = true,

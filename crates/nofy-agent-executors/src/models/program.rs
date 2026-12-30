@@ -41,7 +41,7 @@ enum Terminal {
 
 #[cfg(feature = "rhai")]
 thread_local! {
-    static AST_CACHE: rhai_guard::ast_cache::AstCache<String> = const { rhai_guard::ast_cache::AstCache::new() };
+    static AST_CACHE: rhai_guard::ast_cache::AstCache<(String, usize)> = const { rhai_guard::ast_cache::AstCache::new() };
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -91,6 +91,12 @@ impl Default for Limits {
     }
 }
 impl Limits {
+    /// The effective tokenizer ceiling must agree between the engine and AST identity.
+    #[cfg(feature = "rhai")]
+    fn script_string_limit(&self) -> usize {
+        self.max_state_bytes.min(MAX_SINGLE_STRING_BYTES)
+    }
+
     /// Actual bounded input size drives only the adapter evaluation resource.
     /// A generous compound-allocation factor covers canonical/wire trees, function
     /// frames and guarded transformations without consuming provider context.
@@ -179,7 +185,7 @@ fn engine_with_resident(
     let guard = MemoryGuard::for_model_protocol(memory_budget.saturating_sub(resident));
     rhai_guard::install(
         &mut engine,
-        limits.max_state_bytes,
+        limits.script_string_limit(),
         MAX_ARRAY_SIZE,
         MAX_MAP_SIZE,
         guard.clone(),
@@ -494,7 +500,13 @@ impl Protocol {
         if self.has_native_control() {
             return Err(invalid("native control cannot compile Rhai"));
         }
-        let key = content_digest(&self.source)?;
+        // The parser uses the engine's effective string limit; a warm AST cannot
+        // bypass it. Other compile-time limits are fixed within this executor.
+        // Evaluation time and operation budgets remain per invocation.
+        let key = (
+            content_digest(&self.source)?,
+            self.limits.script_string_limit(),
+        );
         // No constant folding executes user expressions during pure build.
         AST_CACHE.with(|cache| {
             cache.get_or_compile(key, || {
@@ -1065,6 +1077,78 @@ impl Compiled {
 mod tests {
     use super::*;
     use crate::models::execution::{Session, Trusted};
+
+    #[test]
+    fn tokenizer_limit_is_part_of_protocol_compile_identity() {
+        // Both limits are legal protocol declarations. Use distinct source text
+        // to isolate each order from the thread-local cache.
+        for high_first in [true, false] {
+            let source = format!(
+                "let value = \"{}\"; 0 // protocol-cache-{high_first}",
+                "a".repeat(512)
+            );
+            let low = Protocol {
+                source,
+                native_codec: None,
+                capabilities: Default::default(),
+                native_epoch: false,
+                request_message_projection: false,
+                media_navigation: false,
+                native_wire_input: false,
+                stream_retained_keys: Vec::new(),
+                limits: Limits {
+                    max_state_bytes: 256,
+                    ..Default::default()
+                },
+            };
+            let mut high = low.clone();
+            high.limits.max_state_bytes = 1024;
+            low.validate_declaration().unwrap();
+            high.validate_declaration().unwrap();
+
+            // The cold compiler is the oracle, independent of cache state.
+            assert!(
+                engine(&low.limits, Arc::default(), CancellationToken::new())
+                    .compile(&low.source)
+                    .is_err()
+            );
+            if !high_first {
+                assert!(low.validate().is_err(), "cold low must reject literal");
+            }
+            high.validate().unwrap();
+            let first = high.compile().unwrap();
+            assert!(Rc::ptr_eq(&first, &high.compile().unwrap()));
+            assert!(
+                low.validate().is_err(),
+                "warm high AST must not bypass low protocol tokenizer limit"
+            );
+        }
+    }
+
+    #[test]
+    fn protocol_cache_reuses_equal_effective_compile_identity() {
+        let mut protocol = Protocol {
+            source: "let value = \"effective cap reuse\"; 0".into(),
+            native_codec: None,
+            capabilities: Default::default(),
+            native_epoch: false,
+            request_message_projection: false,
+            media_navigation: false,
+            native_wire_input: false,
+            stream_retained_keys: Vec::new(),
+            limits: Limits {
+                max_state_bytes: MAX_SINGLE_STRING_BYTES,
+                ..Default::default()
+            },
+        };
+        let first = protocol.compile().unwrap();
+        protocol.limits.max_state_bytes = 2 * MAX_SINGLE_STRING_BYTES;
+        protocol.limits.step_timeout_ms = 1000;
+        protocol.limits.max_step_operations = 1000;
+        protocol.limits.max_operations = 1000;
+        let second = protocol.compile().unwrap();
+        assert!(Rc::ptr_eq(&first, &second));
+    }
 
     #[test]
     fn full_native_control_has_no_script_ast_or_fallback() {

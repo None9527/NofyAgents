@@ -8,6 +8,8 @@ use nofy_tool::types::ToolDescription;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod admission;
+
 #[cfg(feature = "sqlite")]
 mod cancellation;
 

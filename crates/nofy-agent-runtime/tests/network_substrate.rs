@@ -444,3 +444,32 @@ async fn native_postgres_fenced_capacity_contract() {
 async fn native_mysql_fenced_capacity_contract() {
     native_fenced_capacity(&std::env::var("NOFY_TEST_RUNTIME_MYSQL_URL").unwrap()).await;
 }
+
+#[path = "support/authority_receipts.rs"]
+mod authority_receipts;
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL test database"]
+async fn postgres_native_authority_receipt_contract() {
+    let url = std::env::var("NOFY_TEST_RUNTIME_POSTGRES_URL").expect("test PG URL");
+    let store = NetworkRuntimeCore::connect(&url).await.unwrap();
+    authority_receipts::contract(
+        &store,
+        &compiled_fixture(),
+        &format!("authority-audit/{}", uuid::Uuid::new_v4()),
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires MySQL test database"]
+async fn mysql_native_authority_receipt_contract() {
+    let url = std::env::var("NOFY_TEST_RUNTIME_MYSQL_URL").expect("test MySQL URL");
+    let store = NetworkRuntimeCore::connect(&url).await.unwrap();
+    authority_receipts::contract(
+        &store,
+        &compiled_fixture(),
+        &format!("authority-audit/{}", uuid::Uuid::new_v4()),
+    )
+    .await;
+}

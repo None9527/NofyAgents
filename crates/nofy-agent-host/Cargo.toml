@@ -12,7 +12,7 @@ nofy-agent-executors = { path = "../nofy-agent-executors", features = ["rhai"] }
 nofy-agent-runtime = { path = "../nofy-agent-runtime", features = ["sqlite", "workflow", "control-file"] }
 nofy-tool = { workspace = true }
 nofy-tty-utils = { workspace = true }
-nofy-fs = { workspace = true }
+nofy-fs = { workspace = true, features = ["metadata-storage"] }
 nofy-isolation = { path = "../nofy-isolation" }
 nofy-sandbox = { path = "../nofy-sandbox" }
 nofy-sqlite-journal = { workspace = true }

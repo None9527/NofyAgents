@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test]
 async fn idle_preflight_observes_failure_committed_while_waiting_for_task_journal() {
     let context = RunContext::new("parent-thread", "root");
-    let (scope, owner) = Scope::open(&context, None, "fixture", None).await.unwrap();
+    let (scope, _owner) = Scope::open(&context, None, "fixture", None).await.unwrap();
     let mut journal = scope.shared.journal.lock().await;
     let idle = scope.has_running();
     tokio::pin!(idle);
@@ -22,7 +22,7 @@ async fn idle_preflight_observes_failure_committed_while_waiting_for_task_journa
             outcome: Some(TaskOutcome::Completed(json!({"result":1}))),
         },
     );
-    *owner.failure.lock().unwrap() = Some("terminal save failed".into());
+    journal.value.failure = Some("terminal save failed".into());
     drop(journal);
     assert!(
         matches!(idle.await, Err(Error::Checkpoint(reason)) if reason == "terminal save failed")

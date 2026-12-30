@@ -43,12 +43,18 @@ path = {test}
         env.setdefault("RUSTUP_TOOLCHAIN", tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"])
         graph = subprocess.check_output(
             ["cargo", "tree", "-e", "normal,dev"], cwd=folder, env=env, text=True)
-        if re.search(r"\brhai v\d", graph):
-            raise SystemExit("downstream native SDK dependency graph contains Rhai")
+        # The native-only SDK must not force in optional script, metadata
+        # locking or durable database implementations.
+        forbidden = sorted(set(re.findall(
+            r"\b(rhai|fs2|rusqlite|libsqlite3-sys|nofy-sqlite-journal|sqlx(?:-[\w-]+)?) v\d",
+            graph,
+        )))
+        if forbidden:
+            raise SystemExit(f"downstream native SDK dependency graph contains optional implementations: {forbidden}")
         unexpected = packages(folder / "Cargo.lock") - packages(ROOT / "Cargo.lock")
         if unexpected != {("nofy-native-sdk-consumer", "0.0.0", None)}:
             raise SystemExit(f"downstream lockfile drift: {unexpected}")
-        print("downstream native SDK graph: no Rhai; dependencies match repository lock", flush=True)
+        print("downstream native SDK graph: no Rhai, fs2 or database drivers; dependencies match repository lock", flush=True)
         subprocess.run(["cargo", "test", "--locked", "--test", "native_sdk"],
                        cwd=folder, env=env, check=True)
 

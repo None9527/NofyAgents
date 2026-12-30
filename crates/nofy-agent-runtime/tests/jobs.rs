@@ -1933,3 +1933,285 @@ async fn typed_job_claim_rejects_wrong_thread_and_digest_before_dispatch() {
         JobStatus::Closed
     );
 }
+
+#[tokio::test]
+async fn audit_authority_closed_finish_replay_preserves_receipt() {
+    use nofy_agent_runtime::runtime_contract::RunLifecycle;
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&dir.path().join("runtime.db")).unwrap();
+    let (model, seen, _) = echo(None);
+    let registry = registry(&store, model, "1", None);
+    let submission = job_submission(&compiled(&registry), "thread", "job", "accepted");
+    let key = submission.thread_key();
+    let supervisor = RunSupervisor::new(store.clone());
+    supervisor.submit_program(submission).await.unwrap();
+    supervisor
+        .execute_submitted(&registry, "job")
+        .await
+        .unwrap();
+    let original = store.execution_record("job").await.unwrap().unwrap();
+    let lease = store
+        .acquire(&key, "replay", Duration::from_secs(10))
+        .await
+        .unwrap();
+    RunLifecycle::finish_execution(&store, &lease, original.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        store.execution_job("job").await.unwrap().unwrap().status,
+        JobStatus::Closed
+    );
+    assert_eq!(
+        json!(store.execution_record("job").await.unwrap().unwrap()),
+        json!(original)
+    );
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn audit_authority_forged_finish_and_superseded_root_are_rejected() {
+    use nofy_agent_runtime::runtime_contract::RunLifecycle;
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&dir.path().join("runtime.db")).unwrap();
+    let (model, seen, _) = echo(None);
+    let registry = registry(&store, model, "1", None);
+    let compiled = compiled(&registry);
+    let submission = job_submission(&compiled, "thread", "job", "accepted");
+    let key = submission.thread_key();
+    let supervisor = RunSupervisor::new(store.clone());
+    supervisor.submit_program(submission).await.unwrap();
+    supervisor
+        .execute_submitted(&registry, "job")
+        .await
+        .unwrap();
+    let original = store.execution_record("job").await.unwrap().unwrap();
+    let lease = store
+        .acquire(&key, "replay", Duration::from_secs(10))
+        .await
+        .unwrap();
+    let mut forged = original.clone();
+    if let Some(RunOutcome::Completed { output, .. }) = &mut forged.outcome {
+        *output = "forged".into();
+    } else {
+        panic!("expected completed outcome");
+    }
+    assert!(
+        RunLifecycle::finish_execution(&store, &lease, forged)
+            .await
+            .is_err()
+    );
+    let mut changed = original.clone();
+    changed.composition.push_str("-forged");
+    assert!(
+        RunLifecycle::finish_execution(&store, &lease, changed)
+            .await
+            .is_err()
+    );
+    let mut changed = original.clone();
+    changed.thread_id.push_str("-forged");
+    assert!(
+        RunLifecycle::finish_execution(&store, &lease, changed)
+            .await
+            .is_err()
+    );
+    let mut changed = original.clone();
+    changed.submission = None;
+    assert!(
+        RunLifecycle::finish_execution(&store, &lease, changed)
+            .await
+            .is_err()
+    );
+    let mut changed = original.clone();
+    changed.snapshot.version = 1;
+    assert!(
+        RunLifecycle::finish_execution(&store, &lease, changed)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        json!(store.execution_record("job").await.unwrap().unwrap()),
+        json!(original)
+    );
+    assert_eq!(
+        store.execution_job("job").await.unwrap().unwrap().status,
+        JobStatus::Closed
+    );
+    store.release(&lease).await.unwrap();
+    supervisor
+        .submit_program(job_submission(&compiled, "thread", "next", "next"))
+        .await
+        .unwrap();
+    supervisor
+        .execute_submitted(&registry, "next")
+        .await
+        .unwrap();
+    let lease = store
+        .acquire(&key, "new-root", Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(
+        RunLifecycle::finish_execution(&store, &lease, original.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        json!(store.execution_record("job").await.unwrap().unwrap()),
+        json!(original)
+    );
+    assert_eq!(
+        store.execution_job("job").await.unwrap().unwrap().status,
+        JobStatus::Closed
+    );
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn audit_authority_begin_rejects_wrong_identity_and_non_fifo_job() {
+    use nofy_agent_runtime::{history::ExecutionRecord, runtime_contract::RunLifecycle};
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&dir.path().join("runtime.db")).unwrap();
+    let (model, seen, _) = echo(None);
+    let registry = registry(&store, model, "1", None);
+    let compiled = compiled(&registry);
+    let supervisor = RunSupervisor::new(store.clone());
+    let first = supervisor
+        .submit_program(job_submission(&compiled, "thread", "first", "first"))
+        .await
+        .unwrap();
+    let second = supervisor
+        .submit_program(job_submission(&compiled, "thread", "second", "second"))
+        .await
+        .unwrap();
+    let key = first.submission.thread_key();
+    let lease = store
+        .acquire(&key, "worker", Duration::from_secs(10))
+        .await
+        .unwrap();
+    let record = ExecutionRecord {
+        submission: Some(first.digest.clone()),
+        run_id: "first".into(),
+        thread_id: "thread".into(),
+        snapshot: first.submission.snapshot.clone(),
+        composition: compiled.composition_identity().to_owned(),
+        status: "running".into(),
+        outcome: None,
+        error: None,
+        model_failure: None,
+    };
+    let mut malformed = record.clone();
+    malformed.thread_id = "wrong".into();
+    assert!(
+        RunLifecycle::begin_execution(&store, &lease, malformed, false)
+            .await
+            .is_err()
+    );
+    let mut malformed = record.clone();
+    malformed.composition.push_str("-forged");
+    assert!(
+        RunLifecycle::begin_execution(&store, &lease, malformed, false)
+            .await
+            .is_err()
+    );
+    let mut malformed = record.clone();
+    malformed.status = "completed".into();
+    assert!(
+        RunLifecycle::begin_execution(&store, &lease, malformed, false)
+            .await
+            .is_err()
+    );
+    let non_fifo = ExecutionRecord {
+        run_id: "second".into(),
+        submission: Some(second.digest.clone()),
+        snapshot: second.submission.snapshot.clone(),
+        ..record.clone()
+    };
+    assert!(
+        RunLifecycle::begin_execution(&store, &lease, non_fifo, false)
+            .await
+            .is_err()
+    );
+    assert!(store.execution_record("first").await.unwrap().is_none());
+    assert!(store.execution_record("second").await.unwrap().is_none());
+    assert_eq!(
+        store.execution_job("first").await.unwrap().unwrap().status,
+        JobStatus::Queued
+    );
+    assert_eq!(
+        store.execution_job("second").await.unwrap().unwrap().status,
+        JobStatus::Queued
+    );
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[path = "support/authority_receipts.rs"]
+mod authority_receipts;
+
+#[tokio::test]
+async fn audit_authority_sqlite_shared_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&dir.path().join("runtime.db")).unwrap();
+    let (model, seen, _) = echo(None);
+    let registry = registry(&store, model, "1", None);
+    authority_receipts::contract(&store, &compiled(&registry), "sqlite-audit").await;
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn audit_authority_exact_legacy_length_alias_replay_is_read_only() {
+    use nofy_agent_runtime::runtime_contract::RunLifecycle;
+    for reason in ["max_tokens", "max_output_tokens"] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("runtime.db")).unwrap();
+        let (model, seen, _) = echo(None);
+        let registry = registry(&store, model, "1", None);
+        let submission = job_submission(&compiled(&registry), "thread", "job", "accepted");
+        let key = submission.thread_key();
+        let supervisor = RunSupervisor::new(store.clone());
+        supervisor.submit_program(submission).await.unwrap();
+        supervisor
+            .execute_submitted(&registry, "job")
+            .await
+            .unwrap();
+        let mut legacy = store.execution_record("job").await.unwrap().unwrap();
+        if let Some(RunOutcome::Completed { state, .. }) = &mut legacy.outcome {
+            state.completion_info.stop_reason = Some(reason.into());
+        } else {
+            panic!("setup expected a completed run");
+        }
+        assert_eq!(legacy.status, "completed");
+        // Inject the frozen pre-C12 representation, not a new write by Runtime.
+        let raw = rusqlite::Connection::open(store.path().unwrap()).unwrap();
+        assert_eq!(
+            raw.execute(
+                "UPDATE agent_runtime_runs SET payload=?1 WHERE id='job'",
+                [serde_json::to_string(&legacy).unwrap()]
+            )
+            .unwrap(),
+            1
+        );
+        drop(raw);
+        let lease = store
+            .acquire(&key, "legacy-replay", Duration::from_secs(10))
+            .await
+            .unwrap();
+        RunLifecycle::finish_execution(&store, &lease, legacy.clone())
+            .await
+            .unwrap();
+        let mut rewritten = legacy.clone();
+        rewritten.status = "truncated".into();
+        assert!(
+            RunLifecycle::finish_execution(&store, &lease, rewritten)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            json!(store.execution_record("job").await.unwrap().unwrap()),
+            json!(legacy)
+        );
+        assert_eq!(
+            store.execution_job("job").await.unwrap().unwrap().status,
+            JobStatus::Closed
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+}

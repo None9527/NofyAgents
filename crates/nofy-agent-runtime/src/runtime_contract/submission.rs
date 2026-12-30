@@ -263,6 +263,103 @@ pub fn stored_run_outcome_status_matches(outcome: &crate::RunOutcome, recorded: 
             )
 }
 
+/// Execution identity must bind the original native checkpoint key.
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) fn validate_run_identity(
+    record: &crate::history::ExecutionRecord,
+    lease_key: &str,
+) -> Result<(), Error> {
+    if record.run_id.trim().is_empty()
+        || record.run_id.len() > 4096
+        || record.thread_id.trim().is_empty()
+        || record.thread_id.len() > 4096
+        || record.snapshot.version != 2
+        || record.composition.is_empty()
+        || crate::state::checkpoint_key(record.snapshot.name(), &record.thread_id) != lease_key
+    {
+        return Err(Error::Checkpoint("invalid run admission identity".into()));
+    }
+    Ok(())
+}
+
+/// Public begin accepts a new running record, not historical outcome evidence.
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) fn validate_run_admission(
+    record: &crate::history::ExecutionRecord,
+    lease_key: &str,
+) -> Result<(), Error> {
+    validate_run_identity(record, lease_key)?;
+    if record.status != "running"
+        || record.outcome.is_some()
+        || record.error.is_some()
+        || record.model_failure.is_some()
+    {
+        return Err(Error::Checkpoint("invalid run admission identity".into()));
+    }
+    Ok(())
+}
+
+/// Run identity is immutable across admission, resume and settlement.
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) fn validate_same_execution_identity(
+    old: &crate::history::ExecutionRecord,
+    record: &crate::history::ExecutionRecord,
+) -> Result<(), Error> {
+    if old.run_id != record.run_id
+        || old.thread_id != record.thread_id
+        || old.composition != record.composition
+        || old.submission != record.submission
+        || serde_json::to_value(&old.snapshot).map_err(encoding_error)?
+            != serde_json::to_value(&record.snapshot).map_err(encoding_error)?
+    {
+        return Err(Error::Checkpoint("run receipt identity changed".into()));
+    }
+    Ok(())
+}
+
+/// Compare the original immutable receipt, including its historical status.
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) fn validate_exact_execution_receipt(
+    old: &crate::history::ExecutionRecord,
+    record: &crate::history::ExecutionRecord,
+) -> Result<(), Error> {
+    if serde_json::to_value(old).map_err(encoding_error)?
+        != serde_json::to_value(record).map_err(encoding_error)?
+    {
+        return Err(Error::Checkpoint(
+            "terminal run receipt cannot change".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// A terminal job accepts only an identical receipt, without another write.
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) fn terminal_job_replay(
+    status: JobStatus,
+    old: &crate::history::ExecutionRecord,
+    record: &crate::history::ExecutionRecord,
+) -> Result<bool, Error> {
+    if !status.is_terminal() {
+        return Ok(false);
+    }
+    validate_exact_execution_receipt(old, record)?;
+    Ok(true)
+}
+
+/// A direct run must explicitly begin again before changing its receipt.
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) fn direct_run_replay(
+    old: &crate::history::ExecutionRecord,
+    record: &crate::history::ExecutionRecord,
+) -> Result<bool, Error> {
+    if old.status == "running" {
+        return Ok(false);
+    }
+    validate_exact_execution_receipt(old, record)?;
+    Ok(true)
+}
+
 /// New terminal records must persist exactly the same status as the runtime.
 pub(crate) fn validate_finished_run_status(
     record: &crate::history::ExecutionRecord,

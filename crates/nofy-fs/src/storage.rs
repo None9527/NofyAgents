@@ -44,7 +44,7 @@ pub fn directory(path: &Path) -> Result<PathBuf, StorageError> {
 /// Bound a caller-selected metadata read, including concurrent file growth.
 /// This is not a general artifact or model-input limit.
 pub fn read(path: &Path, max: u64) -> Result<Vec<u8>, StorageError> {
-    let file = path::open_no_follow(OpenOptions::new().read(true), path)?;
+    let file = path::open_no_follow_nonblocking(OpenOptions::new().read(true), path)?;
     let meta = file.metadata()?;
     if !meta.is_file() || meta.len() > max {
         return Err(StorageError::InvalidFile);
@@ -137,7 +137,8 @@ pub fn catalog_lock(root: &Path) -> Result<OwnedFileLock, StorageError> {
 /// Existing short cache lifecycle wait (~180ms). Do not use from an async
 /// executor thread. Only the operation's original owner may unlock the file.
 pub fn lease(path: &Path, exclusive: bool) -> Result<File, StorageError> {
-    let file = path::open_no_follow(OpenOptions::new().read(true).write(exclusive), path)?;
+    let file =
+        path::open_no_follow_nonblocking(OpenOptions::new().read(true).write(exclusive), path)?;
     if !file.metadata()?.is_file() {
         return Err(StorageError::InvalidFile);
     }
@@ -204,6 +205,69 @@ mod tests {
         ));
         drop(guard);
         fs2::FileExt::try_lock_exclusive(&other).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_metadata_is_rejected_without_waiting_for_writer() {
+        // A regression must fail in bounded time even if open() blocks on
+        // the special file before it can inspect the descriptor's metadata.
+        const CHILD_FIFO: &str = "NOFY_FS_STORAGE_TEST_FIFO";
+        if let Some(path) = std::env::var_os(CHILD_FIFO) {
+            let fifo = PathBuf::from(path);
+            assert!(matches!(read(&fifo, 8), Err(StorageError::InvalidFile)));
+            assert!(matches!(
+                lease(&fifo, false),
+                Err(StorageError::InvalidFile)
+            ));
+            // POSIX leaves a FIFO opened for both reading and writing
+            // unspecified. It must be rejected even if this platform
+            // refuses the open itself rather than returning a descriptor.
+            assert!(lease(&fifo, true).is_err());
+            assert!(matches!(
+                atomic(&fifo, b"original", 0o600, false),
+                Err(StorageError::InvalidFile)
+            ));
+            return;
+        }
+
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: c_path is a valid NUL-terminated path for this test.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        // Test owns this process: every exit path reaps it or first kills it.
+        #[allow(clippy::disallowed_methods)]
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "storage::tests::fifo_metadata_is_rejected_without_waiting_for_writer",
+            ])
+            .env(CHILD_FIFO, &fifo)
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    assert!(status.success());
+                    break;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("could not check metadata regression child: {error}");
+                }
+            }
+            if start.elapsed() >= Duration::from_secs(5) {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("metadata operation blocked while opening a FIFO without a writer");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[cfg(unix)]

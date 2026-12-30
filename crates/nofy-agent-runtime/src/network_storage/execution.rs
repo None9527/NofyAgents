@@ -19,12 +19,6 @@ pub(super) struct RunRow {
     pub record: ExecutionRecord,
 }
 
-fn validate_id(id: &str) -> Result<(), Error> {
-    if id.trim().is_empty() || id.len() > 4096 {
-        return Err(invalid("invalid runtime identity"));
-    }
-    Ok(())
-}
 fn open_thread(row: &ThreadRow) -> Result<(), Error> {
     if row.abandoned.is_some() {
         return Err(invalid("thread was abandoned and sealed"));
@@ -838,19 +832,7 @@ impl NetworkRuntimeCore {
         record: ExecutionRecord,
         resume: bool,
     ) -> Result<String, Error> {
-        validate_id(&record.run_id)?;
-        validate_id(&record.thread_id)?;
-        if record.snapshot.version != 2
-            || record.composition.is_empty()
-            || record.status != "running"
-            || record.outcome.is_some()
-            || record.error.is_some()
-            || record.model_failure.is_some()
-            || crate::state::checkpoint_key(record.snapshot.name(), &record.thread_id)
-                != lease.key()
-        {
-            return Err(invalid("invalid run admission identity"));
-        }
+        crate::runtime_contract::validate_run_admission(&record, lease.key())?;
         let mut tx = self.begin().await?;
         self.check_lease(&mut tx, lease).await?;
         let thread = self
@@ -893,11 +875,8 @@ impl NetworkRuntimeCore {
             return Err(invalid("missing submitted job"));
         }
         if let Some(old) = &previous {
+            crate::runtime_contract::validate_same_execution_identity(&old.record, &record)?;
             if old.thread != lease.key()
-                || old.record.thread_id != record.thread_id
-                || old.record.composition != record.composition
-                || old.record.submission != record.submission
-                || encode(&old.record.snapshot)? != encode(&record.snapshot)?
                 || thread.active != record.run_id
                 || !resume && job.is_none()
             {
@@ -1050,21 +1029,11 @@ impl NetworkRuntimeCore {
         lease: &Lease,
         record: ExecutionRecord,
     ) -> Result<(), Error> {
-        crate::runtime_contract::validate_finished_run_status(&record)?;
         let old = self.check_root(tx, lease, &record.run_id).await?.record;
-        if old.thread_id != record.thread_id
-            || old.composition != record.composition
-            || old.submission != record.submission
-            || encode(&old.snapshot)? != encode(&record.snapshot)?
-        {
-            return Err(invalid("run receipt identity changed"));
-        }
+        crate::runtime_contract::validate_same_execution_identity(&old, &record)?;
         if let Some(job) = self.read_job(tx, &record.run_id, true).await? {
             validate_job_run(&record, &job.submission, &job.digest)?;
-            if job.status.is_terminal() {
-                if encode(&old)? != encode(&record)? {
-                    return Err(invalid("terminal run receipt cannot change"));
-                }
+            if crate::runtime_contract::terminal_job_replay(job.status, &old, &record)? {
                 return Ok(());
             }
             let saved = SavedJobSubmission {
@@ -1074,9 +1043,16 @@ impl NetworkRuntimeCore {
             let state =
                 finished_job_status(&record.status, job.status, cp.as_ref(), &saved.proof()?);
             self.update_job_status(tx, &job, state).await?;
-        } else if record.submission.is_some() {
-            return Err(invalid("job receipt disappeared"));
+        } else {
+            if record.submission.is_some() {
+                return Err(invalid("job receipt disappeared"));
+            }
+            if crate::runtime_contract::direct_run_replay(&old, &record)? {
+                return Ok(());
+            }
         }
+        // Exact terminal replay is a read of frozen history, not a new receipt.
+        crate::runtime_contract::validate_finished_run_status(&record)?;
         self.guard_reclaimed_outcome(tx, record.outcome.as_ref())
             .await?;
         let stmt = self.query(

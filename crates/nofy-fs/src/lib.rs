@@ -7,6 +7,7 @@ compile_error!("nofy-fs supports Unix and Windows");
 pub mod durable;
 pub mod path;
 pub mod private;
+#[cfg(feature = "metadata-storage")]
 pub mod storage;
 
 pub use durable::{

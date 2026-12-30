@@ -4,50 +4,43 @@ pub(in crate::supervisor) fn validate_begin(
     tx: &rusqlite::Transaction<'_>,
     lease: &Lease,
     record: &ExecutionRecord,
-    previous: Option<&str>,
+    previous: bool,
     resume: bool,
 ) -> Result<(bool, Option<InitialInputProof>), Error> {
     let job = load(tx, &record.run_id)?;
-    let Some((_, hash, saved, state)) = job else {
+    let Some((sequence, hash, saved, state)) = job else {
         if record.submission.is_some() {
             return Err(Error::Checkpoint("missing submitted job".into()));
         }
         return Ok((false, None));
     };
-    if record.submission.as_deref() != Some(&hash) || state == "cancelled" || state == "abandoned" {
+    crate::runtime_contract::validate_job_run(record, &saved.submission, &hash)?;
+    if saved.submission.thread_key() != lease.key || JobStatus::from_storage(&state)?.is_terminal()
+    {
         return Err(Error::Checkpoint(
             "submitted job start is not authorized".into(),
         ));
     }
-    if let Some(previous) = previous {
-        let previous: ExecutionRecord = serde_json::from_str(previous).map_err(db_error)?;
-        if previous.submission != record.submission
-            || previous.thread_id != record.thread_id
-            || previous.composition != record.composition
-            || serde_json::to_value(previous.snapshot).map_err(db_error)?
-                != serde_json::to_value(&record.snapshot).map_err(db_error)?
-        {
-            return Err(Error::Checkpoint(
-                "job initialization identity changed".into(),
-            ));
-        }
-        let active: Option<String> = tx
-            .query_row(
-                "SELECT active_run FROM agent_runtime_threads WHERE key = ?1 AND active_run != ''",
-                [&lease.key],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_error)?;
-        if active.as_deref() != Some(&record.run_id) {
-            return Err(Error::Checkpoint("job no longer owns this thread".into()));
-        }
+    let head: Option<u64> = tx
+        .query_row(
+            "SELECT sequence FROM agent_runtime_jobs
+             WHERE thread_key = ?1 AND status NOT IN ('closed', 'cancelled', 'abandoned')
+             ORDER BY sequence LIMIT 1",
+            [&lease.key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    if head != Some(sequence) {
+        return Err(Error::Checkpoint(
+            "submitted job is not the original FIFO head".into(),
+        ));
     }
     // The caller already needs the verified checkpoint to begin a new run.
     // Return the exact initial proof, avoiding materializing the same history
     // twice in one write transaction.
     if !resume {
-        return Ok((previous.is_some(), Some(saved.proof()?)));
+        return Ok((previous, Some(saved.proof()?)));
     }
     if state == "waiting" || state == "failed" {
         tx.execute(
@@ -62,16 +55,23 @@ pub(in crate::supervisor) fn validate_begin(
 pub(in crate::supervisor) fn finish(
     tx: &rusqlite::Transaction<'_>,
     lease: &Lease,
+    old: &ExecutionRecord,
     record: &ExecutionRecord,
     now: u64,
-) -> Result<(), Error> {
-    let Some(expected) = &record.submission else {
-        return Ok(());
+) -> Result<bool, Error> {
+    let Some((_, hash, saved, job_state)) = load(tx, &record.run_id)? else {
+        if record.submission.is_some() {
+            return Err(Error::Checkpoint("job disappeared while finishing".into()));
+        }
+        return Ok(!crate::runtime_contract::direct_run_replay(old, record)?);
     };
-    let (_, hash, saved, job_state) = load(tx, &record.run_id)?
-        .ok_or_else(|| Error::Checkpoint("job disappeared while finishing".into()))?;
-    if *expected != hash {
-        return Err(Error::Checkpoint("job receipt identity changed".into()));
+    crate::runtime_contract::validate_job_run(record, &saved.submission, &hash)?;
+    if saved.submission.thread_key() != lease.key {
+        return Err(Error::Checkpoint("job settlement changed thread".into()));
+    }
+    let current = JobStatus::from_storage(&job_state)?;
+    if crate::runtime_contract::terminal_job_replay(current, old, record)? {
+        return Ok(false);
     }
     let checkpoint: Option<String> = tx
         .query_row(
@@ -87,11 +87,11 @@ pub(in crate::supervisor) fn finish(
     let proof = saved.proof()?;
     let state = crate::runtime_contract::finished_job_status(
         &record.status,
-        JobStatus::from_storage(&job_state)?,
+        current,
         checkpoint.as_ref(),
         &proof,
     );
-    if state.is_terminal() && !JobStatus::from_storage(&job_state)?.is_terminal() {
+    if state.is_terminal() {
         crate::governance::sqlite::settle_background_job(tx, &saved.submission, state, now)?;
     }
     tx.execute(
@@ -99,5 +99,5 @@ pub(in crate::supervisor) fn finish(
         params![state.storage_name(), record.run_id],
     )
     .map_err(db_error)?;
-    Ok(())
+    Ok(true)
 }

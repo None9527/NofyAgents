@@ -24,7 +24,7 @@ enum Terminal {
 use rhai_guard::ast_cache::AstCache;
 
 thread_local! {
-    static AST_CACHE: AstCache<([u8; 32], u64)> = const { AstCache::new() };
+    static AST_CACHE: AstCache<([u8; 32], u64, usize)> = const { AstCache::new() };
 }
 
 fn engine(program: &Program, context: &RunContext) -> Engine {
@@ -122,7 +122,12 @@ fn engine(program: &Program, context: &RunContext) -> Engine {
 
 fn compile_cached(program: &Program, engine: &Engine) -> Result<Rc<rhai::AST>, Error> {
     let digest: [u8; 32] = Sha256::digest(program.source.as_bytes()).into();
-    let key = (digest, program.limits.max_operations);
+    // Rhai's tokenizer enforces this cap at compile time, not just during evaluation.
+    let key = (
+        digest,
+        program.limits.max_operations,
+        engine.max_string_size(),
+    );
     AST_CACHE.with(|cache| {
         cache.get_or_compile(key, || {
             engine
@@ -337,6 +342,39 @@ mod tests {
         AST_CACHE.with(|cache| {
             assert!(cache.entry_count() <= AST_CACHE_CAPACITY);
         });
+    }
+
+    #[test]
+    fn tokenizer_limit_is_part_of_scope_compile_identity() {
+        let cwd = tempfile::tempdir().unwrap();
+        for high_first in [true, false] {
+            let source = format!(
+                "fn scope(input) {{ let value = \"{}\"; #{{kind: \"admit\", allowed: true}} }} // scope-cache-{high_first}",
+                "a".repeat(512)
+            );
+            let mut low = sample_program(&source);
+            low.cwd = cwd.path().to_path_buf();
+            low.limits.max_input_bytes = 256;
+            low.limits.max_output_bytes = 64;
+            let mut high = low.clone();
+            high.limits.max_input_bytes = 1024;
+            low.limits.validate().unwrap();
+            high.limits.validate().unwrap();
+
+            let context = RunContext::default();
+            assert!(engine(&low, &context).compile(&source).is_err());
+            if !high_first {
+                assert!(low.validate().is_err(), "cold low must reject literal");
+            }
+            high.validate().unwrap();
+            let eng = engine(&high, &context);
+            let first = compile_cached(&high, &eng).unwrap();
+            assert!(Rc::ptr_eq(&first, &compile_cached(&high, &eng).unwrap()));
+            assert!(
+                low.validate().is_err(),
+                "warm high AST must not bypass low scope tokenizer limit"
+            );
+        }
     }
 
     #[test]

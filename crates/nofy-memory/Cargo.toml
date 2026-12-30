@@ -12,6 +12,7 @@ agent-runtime = [
     "dep:futures",
     "dep:tokio-util",
     "dep:fs2",
+    "nofy-fs/metadata-storage",
     "dep:sha2",
     "dep:tempfile",
 ]

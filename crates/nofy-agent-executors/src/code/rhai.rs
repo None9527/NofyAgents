@@ -19,7 +19,7 @@ const MAX_MAP_SIZE: usize = 4096;
 use rhai_guard::ast_cache::AstCache;
 
 thread_local! {
-    static AST_CACHE: AstCache<([u8; 32], u64)> = const { AstCache::new() };
+    static AST_CACHE: AstCache<([u8; 32], u64, usize)> = const { AstCache::new() };
 }
 
 #[derive(Clone)]
@@ -129,7 +129,8 @@ fn engine(
 
 fn compile_cached(source: &str, operations: u64, engine: &Engine) -> Result<Rc<rhai::AST>, String> {
     let digest: [u8; 32] = Sha256::digest(source.as_bytes()).into();
-    let key = (digest, operations);
+    // Preserve the operation identity and include the effective parser ceiling.
+    let key = (digest, operations, engine.max_string_size());
     AST_CACHE.with(|cache| {
         cache.get_or_compile(key, || {
             engine
@@ -259,6 +260,36 @@ mod tests {
         AST_CACHE.with(|cache| {
             assert!(cache.entry_count() <= AST_CACHE_CAPACITY);
         });
+    }
+
+    #[test]
+    fn tool_cache_preserves_effective_compile_identity() {
+        let source = "0 // tool-compile-identity";
+        let low = engine(
+            10_000,
+            5_000,
+            MIN_STRING_LIMIT,
+            MIN_STRING_LIMIT,
+            CancellationToken::new(),
+        );
+        let high = engine(
+            10_000,
+            5_000,
+            2 * MIN_STRING_LIMIT,
+            MIN_STRING_LIMIT,
+            CancellationToken::new(),
+        );
+        let low_ast = compile_cached(source, 10_000, &low).unwrap();
+        let high_ast = compile_cached(source, 10_000, &high).unwrap();
+        assert!(!Rc::ptr_eq(&low_ast, &high_ast));
+        assert!(Rc::ptr_eq(
+            &low_ast,
+            &compile_cached(source, 10_000, &low).unwrap()
+        ));
+        assert!(Rc::ptr_eq(
+            &high_ast,
+            &compile_cached(source, 10_000, &high).unwrap()
+        ));
     }
 
     #[test]
