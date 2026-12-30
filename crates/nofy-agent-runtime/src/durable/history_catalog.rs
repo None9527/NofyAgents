@@ -5,7 +5,9 @@ use crate::{
     Error, Message,
     context_policy::{
         StoredContextSource,
-        history_catalog::{self as catalog, Blob, Head, Link, Node, RangeWalk, SlicePlan},
+        history_catalog::{
+            self as catalog, Blob, Head, Link, Node, RangeWalk, ReadStats, SlicePlan,
+        },
     },
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -515,13 +517,6 @@ pub(crate) fn verify_root<'a, 'conn>(
     head.verify_node(previous.as_ref())?;
     Ok(RootRead { tx, head })
 }
-#[derive(Default, Debug)]
-pub(crate) struct ReadStats {
-    pub(crate) metadata_queries: u64,
-    pub(crate) nodes: u64,
-    pub(crate) chunks: u64,
-    pub(crate) payload_bytes: u64,
-}
 impl RootRead<'_, '_> {
     pub(crate) fn range(&self, start: u64, end: u64) -> Result<(Vec<Message>, ReadStats), Error> {
         let previous = self
@@ -531,35 +526,19 @@ impl RootRead<'_, '_> {
             .map(|p| node(self.tx, &p.node))
             .transpose()?;
         let mut walk = RangeWalk::new(&self.head, previous.as_ref(), start, end)?;
-        let mut spans = Vec::new();
-        let mut stats = ReadStats {
-            metadata_queries: u64::from(previous.is_some()),
-            ..Default::default()
-        };
         while let Some(link) = walk.next() {
             let current = node(self.tx, &link.node)?;
             let first = first_node(self.tx, current.lineage(), current.end())?;
-            stats.metadata_queries += 2;
             if let Some(plan) = walk.descend(&current, &first)? {
                 let nodes = range_nodes(self.tx, &plan)?;
-                stats.metadata_queries += 2;
-                stats.nodes += nodes.len() as u64;
-                let mut messages = Vec::new();
+                walk.begin_span(nodes.len());
                 for node in nodes {
                     let blob = blob(self.tx, node.blob())?;
-                    stats.chunks += 1;
-                    stats.payload_bytes += u64::try_from(blob.bytes.len())
-                        .map_err(|_| invalid("read byte count overflow"))?;
-                    messages.extend(plan.select(&node, &blob)?);
+                    walk.read_blob(&plan, &node, &blob)?;
                 }
-                spans.push(messages);
             }
         }
-        let messages: Vec<_> = spans.into_iter().rev().flatten().collect();
-        if u64::try_from(messages.len()).ok() != Some(end - start) {
-            return Err(invalid("range coverage differs"));
-        }
-        Ok((messages, stats))
+        walk.finish()
     }
 }
 

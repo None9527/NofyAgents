@@ -221,24 +221,21 @@ impl NetworkRuntimeCore {
             self.verify_inherited_media(tx, &reader, &source, request.reference())
                 .await?;
         }
-        let grant = match stage.ticket().origin() {
-            crate::media::MediaSourceOrigin::Job(_) if inherited => {
-                MediaReadGrant::authorize_inherited(lease, &reader, &source, &stage, request)?
-            }
-            crate::media::MediaSourceOrigin::Job(_) => {
-                MediaReadGrant::authorize_historical(lease, &reader, &source, &stage, request)?
-            }
+        let delivery = match stage.ticket().origin() {
             crate::media::MediaSourceOrigin::Mailbox(origin) => {
-                let delivery = super::mailbox::media_delivery(self, tx, origin).await?;
-                MediaReadGrant::authorize_mailbox(
-                    lease, &reader, &source, &stage, &delivery, request, inherited,
-                )?
+                Some(super::mailbox::media_delivery(self, tx, origin).await?)
             }
-            crate::media::MediaSourceOrigin::Tool(_) => {
-                MediaReadGrant::authorize_tool(lease, &reader, &source, &stage, request, inherited)?
-            }
+            _ => None,
         };
-        Ok(grant)
+        MediaReadGrant::authorize_context_source(
+            lease,
+            &reader,
+            &source,
+            &stage,
+            request,
+            inherited,
+            delivery.as_ref(),
+        )
     }
 }
 #[async_trait]

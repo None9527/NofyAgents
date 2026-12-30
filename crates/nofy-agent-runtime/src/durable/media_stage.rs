@@ -352,15 +352,7 @@ fn check_reclamation_cut(tx: &Transaction<'_>, ticket: &MediaStageTicket) -> Res
         let id: String = row.get(0).map_err(db_error)?;
         let hold =
             super::media_read::load(tx, &id)?.ok_or_else(|| db_error("media hold disappeared"))?;
-        if hold.authority() != ticket.authority()
-            || (!hold.released()
-                && (hold.incarnation() == ticket.incarnation().as_str()
-                    || hold.retained_reference().id() == ticket.reference_id()))
-        {
-            return Err(db_error(
-                "media reclamation has read hold or unknown authority",
-            ));
-        }
+        candidate.hold(&hold, ticket.incarnation())?;
     }
     let mut stmt = tx
         .prepare("SELECT offer_id FROM agent_runtime_media_handoffs ORDER BY offer_id")
@@ -370,11 +362,7 @@ fn check_reclamation_cut(tx: &Transaction<'_>, ticket: &MediaStageTicket) -> Res
         let id: String = row.get(0).map_err(db_error)?;
         let offer = super::media_handoff::load(tx, &id)?
             .ok_or_else(|| db_error("media handoff disappeared"))?;
-        if offer.reference_id == ticket.reference_id()
-            || &offer.source_incarnation == ticket.incarnation()
-        {
-            return Err(db_error("media reclamation has retained peer offer"));
-        }
+        candidate.offer(&offer, ticket.incarnation())?;
     }
     candidate.history(&history_audit(tx, ticket.reference_id())?)?;
     // Stream each root source. Every malformed identity fails closed; no

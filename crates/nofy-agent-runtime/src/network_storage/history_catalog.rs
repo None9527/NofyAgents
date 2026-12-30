@@ -5,7 +5,9 @@ use crate::{
     Message,
     context_policy::{
         StoredContextSource,
-        history_catalog::{self as catalog, Blob, Head, Link, Node, RangeWalk, SlicePlan},
+        history_catalog::{
+            self as catalog, Blob, Head, Link, Node, RangeWalk, ReadStats, SlicePlan,
+        },
     },
 };
 
@@ -747,13 +749,6 @@ pub(super) struct RootRead<'a, 'conn> {
     tx: &'a mut NativeTransaction<'conn>,
     head: Head,
 }
-#[derive(Default, Debug)]
-pub(super) struct ReadStats {
-    pub(super) metadata_queries: u64,
-    pub(super) nodes: u64,
-    pub(super) chunks: u64,
-    pub(super) payload_bytes: u64,
-}
 impl RootRead<'_, '_> {
     pub(super) async fn range(
         &mut self,
@@ -765,38 +760,22 @@ impl RootRead<'_, '_> {
             None => None,
         };
         let mut walk = RangeWalk::new(&self.head, previous.as_ref(), start, end)?;
-        let mut spans = Vec::new();
-        let mut stats = ReadStats {
-            metadata_queries: u64::from(previous.is_some()),
-            ..Default::default()
-        };
         while let Some(link) = walk.next() {
             let current = self.core.history_node(self.tx, &link.node).await?;
             let first = self
                 .core
                 .history_first(self.tx, current.lineage(), current.end())
                 .await?;
-            stats.metadata_queries += 2;
             if let Some(plan) = walk.descend(&current, &first)? {
                 let nodes = self.core.history_nodes(self.tx, &plan).await?;
-                stats.metadata_queries += 2;
-                stats.nodes += nodes.len() as u64;
-                let mut messages = Vec::new();
+                walk.begin_span(nodes.len());
                 for node in nodes {
                     let blob = self.core.history_blob(self.tx, node.blob()).await?;
-                    stats.chunks += 1;
-                    stats.payload_bytes += u64::try_from(blob.bytes.len())
-                        .map_err(|_| invalid("history read bytes overflow"))?;
-                    messages.extend(plan.select(&node, &blob)?);
+                    walk.read_blob(&plan, &node, &blob)?;
                 }
-                spans.push(messages);
             }
         }
-        let messages: Vec<_> = spans.into_iter().rev().flatten().collect();
-        if u64::try_from(messages.len()).ok() != Some(end - start) {
-            return Err(invalid("history range coverage differs"));
-        }
-        Ok((messages, stats))
+        walk.finish()
     }
 }
 

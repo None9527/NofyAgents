@@ -53,6 +53,32 @@ impl<'a> Candidate<'a> {
         Self { id, authority }
     }
 
+    pub(crate) fn hold(
+        &self,
+        hold: &super::MediaReadRecord,
+        incarnation: &super::MediaIncarnation,
+    ) -> Result<(), Error> {
+        if hold.authority() != self.authority
+            || (!hold.released()
+                && (hold.incarnation() == incarnation.as_str()
+                    || hold.retained_reference().id() == self.id))
+        {
+            return Err(denied("live read hold or unknown authority"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn offer(
+        &self,
+        offer: &super::PeerMediaRecord,
+        incarnation: &super::MediaIncarnation,
+    ) -> Result<(), Error> {
+        if offer.reference_id == self.id || &offer.source_incarnation == incarnation {
+            return Err(denied("retained peer offer"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn history(&self, audit: &MediaHistoryAudit) -> Result<(), Error> {
         if audit.reference_id != self.id
             || !audit.matching_checkpoints.is_empty()

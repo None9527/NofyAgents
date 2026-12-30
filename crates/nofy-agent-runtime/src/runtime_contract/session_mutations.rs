@@ -205,6 +205,53 @@ pub(crate) fn branch_media_references(
     Ok(references.into_values().collect())
 }
 
+/// Missing required view is a nonmatch before prefix validation. A malformed
+/// authoritative operation is an error; neither result grants access.
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) fn branch_media_seed_for_view<'a>(
+    operation: &'a SessionOperation,
+    reference: &crate::media::MediaReference,
+    required_view: bool,
+) -> Result<Option<&'a SessionBranchSeed>, Error> {
+    let seed = operation
+        .prepared
+        .as_ref()
+        .and_then(|p| p.branch.as_ref())
+        .ok_or_else(|| {
+            Error::Checkpoint("media source is outside the reader's branch lineage".into())
+        })?;
+    if required_view
+        && !branch_media_references(&seed.messages)?
+            .iter()
+            .any(|r| r == reference)
+    {
+        return Ok(None);
+    }
+    Ok(Some(seed))
+}
+
+/// The exact presented view is required only at the fork turn; prior turns
+/// inherit the already-proven prefix, later turns are outside the branch.
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) fn branch_media_origin_matches(
+    messages: &[Message],
+    origin_sequence: u64,
+    fork_sequence: u64,
+    required_view: Option<(usize, &str)>,
+) -> Result<bool, Error> {
+    if origin_sequence == fork_sequence
+        && let Some((index, digest)) = required_view
+    {
+        let Some(view) = messages.get(index) else {
+            return Ok(false);
+        };
+        if crate::system::content_digest(view)? != digest {
+            return Ok(false);
+        }
+    }
+    Ok(origin_sequence <= fork_sequence)
+}
+
 /// Prove a reference was in the exact committed, copied prefix, not merely
 /// present somewhere in a parent session. Existing branch receipts are the
 /// authority; this does not create another durable schema or grant type.
@@ -378,6 +425,25 @@ fn opaque_turn_boundary(messages: &[crate::Message], end: usize) -> Result<bool,
 #[cfg(all(test, any(feature = "sqlite", feature = "network-storage")))]
 mod native_history_boundaries {
     use super::*;
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    #[test]
+    fn media_fork_sequence_only_checks_presented_view_at_the_cut() {
+        let messages = vec![Message::User {
+            content: "presented".into(),
+        }];
+        let digest = crate::system::content_digest(&messages[0]).unwrap();
+        for (origin, expected) in [(4, true), (5, true), (6, false)] {
+            assert_eq!(
+                branch_media_origin_matches(&messages, origin, 5, Some((0, &digest))).unwrap(),
+                expected
+            );
+        }
+        assert!(branch_media_origin_matches(&messages, 4, 5, Some((7, "wrong"))).unwrap());
+        assert!(!branch_media_origin_matches(&messages, 5, 5, Some((7, &digest))).unwrap());
+        assert!(!branch_media_origin_matches(&messages, 5, 5, Some((0, "wrong"))).unwrap());
+        assert!(branch_media_origin_matches(&messages, 5, 5, None).unwrap());
+    }
+
     #[test]
     fn opaque_turns_are_preserved_whole_without_guessing_their_native_calls() {
         use crate::Message;

@@ -339,11 +339,22 @@ pub(crate) fn append(
 /// The catalog reader resolves one lineage at a time using the current
 /// completely verified node and the first node of that linear index.
 pub(crate) struct RangeWalk {
+    expected: u64,
+    spans: Vec<Vec<Message>>,
+    stats: ReadStats,
     start: u64,
     end: u64,
     next: Option<Link>,
     prior_lineage: Option<String>,
 }
+#[derive(Default, Debug)]
+pub(crate) struct ReadStats {
+    pub(crate) metadata_queries: u64,
+    pub(crate) nodes: u64,
+    pub(crate) chunks: u64,
+    pub(crate) payload_bytes: u64,
+}
+
 #[derive(Debug)]
 pub(crate) struct SlicePlan {
     pub(crate) lineage: String,
@@ -363,6 +374,12 @@ impl RangeWalk {
             return Err(invalid("range exceeds authorized head"));
         }
         Ok(Self {
+            expected: end - start,
+            spans: Vec::new(),
+            stats: ReadStats {
+                metadata_queries: u64::from(node.is_some()),
+                ..Default::default()
+            },
             start,
             end,
             next: if start < end {
@@ -381,6 +398,7 @@ impl RangeWalk {
         node: &Node,
         first: &Node,
     ) -> Result<Option<SlicePlan>, Error> {
+        self.stats.metadata_queries += 2;
         let link = self
             .next
             .take()
@@ -418,6 +436,34 @@ impl RangeWalk {
             self.next = Some(parent.clone());
         }
         Ok(plan)
+    }
+    pub(crate) fn begin_span(&mut self, nodes: usize) {
+        self.stats.metadata_queries += 2;
+        self.stats.nodes += nodes as u64;
+        self.spans.push(Vec::new());
+    }
+    pub(crate) fn read_blob(
+        &mut self,
+        plan: &SlicePlan,
+        node: &Node,
+        blob: &Blob,
+    ) -> Result<(), Error> {
+        let span = self
+            .spans
+            .last_mut()
+            .ok_or_else(|| invalid("range span missing"))?;
+        self.stats.chunks += 1;
+        self.stats.payload_bytes +=
+            u64::try_from(blob.bytes.len()).map_err(|_| invalid("read byte count overflow"))?;
+        span.extend(plan.select(node, blob)?);
+        Ok(())
+    }
+    pub(crate) fn finish(self) -> Result<(Vec<Message>, ReadStats), Error> {
+        let messages: Vec<_> = self.spans.into_iter().rev().flatten().collect();
+        if self.next.is_some() || u64::try_from(messages.len()).ok() != Some(self.expected) {
+            return Err(invalid("range coverage differs"));
+        }
+        Ok((messages, self.stats))
     }
 }
 impl SlicePlan {

@@ -155,18 +155,14 @@ pub(crate) fn inherited_media_candidate(
             through_message: Some(branch.through_message),
         };
         let (record, parent) = source_record_for_binding(tx, &fork, parent)?;
-        let prep = command
-            .prepared
-            .as_ref()
-            .and_then(|p| p.branch.as_ref())
-            .ok_or_else(invalid)?;
-        if required_view.is_some()
-            && !crate::runtime_contract::branch_media_references(&prep.messages)?
-                .iter()
-                .any(|r| r == reference)
-        {
+        let Some(prep) = crate::runtime_contract::branch_media_seed_for_view(
+            &command,
+            reference,
+            required_view.is_some(),
+        )?
+        else {
             return Ok(false);
-        }
+        };
         crate::runtime_contract::verify_branch_media_prefix(&target, &command, &record, reference)?;
         if parent.thread_key == origin.submission.thread_key() {
             let (fork_sequence, _, _, _) = load(tx, &branch.source_run_id)?.ok_or_else(invalid)?;
@@ -177,17 +173,12 @@ pub(crate) fn inherited_media_candidate(
                 origin.sequence,
                 &origin.digest,
             )?;
-            if origin.sequence == fork_sequence
-                && let Some((index, digest)) = required_view
-            {
-                let Some(view) = prep.messages.get(index) else {
-                    return Ok(false);
-                };
-                if crate::system::content_digest(view)? != digest {
-                    return Ok(false);
-                }
-            }
-            return Ok(origin.sequence <= fork_sequence);
+            return crate::runtime_contract::branch_media_origin_matches(
+                &prep.messages,
+                origin.sequence,
+                fork_sequence,
+                required_view,
+            );
         }
         target = parent;
     }

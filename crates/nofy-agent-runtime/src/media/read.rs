@@ -332,17 +332,35 @@ impl MediaReadGrant {
         Self::authorize_historical_inner(lease, reader, source, stage, request, false)
     }
 
-    /// The caller must first prove exact inheritance in the same native
-    /// session/lease transaction. The cross-thread path is not an SDK grant.
+    /// After the native transaction has verified reader activity, source
+    /// identity and any cross-thread lineage, select the single grant contract.
     #[cfg(any(feature = "sqlite", feature = "network-storage"))]
-    pub(crate) fn authorize_inherited(
+    pub(crate) fn authorize_context_source(
         lease: &Lease,
         reader: &ProgramJobRecord,
         source: &ProgramJobRecord,
         stage: &MediaStage,
         request: &HistoricalMediaReadRequest,
+        inherited: bool,
+        delivery: Option<&crate::mailbox::MailDelivery>,
     ) -> Result<Self, Error> {
-        Self::authorize_historical_inner(lease, reader, source, stage, request, true)
+        match stage.ticket().origin() {
+            super::MediaSourceOrigin::Job(_) => {
+                Self::authorize_historical_inner(lease, reader, source, stage, request, inherited)
+            }
+            super::MediaSourceOrigin::Mailbox(_) => Self::authorize_mailbox(
+                lease,
+                reader,
+                source,
+                stage,
+                delivery.ok_or_else(|| invalid("mailbox media source receipt missing"))?,
+                request,
+                inherited,
+            ),
+            super::MediaSourceOrigin::Tool(_) => {
+                Self::authorize_tool(lease, reader, source, stage, request, inherited)
+            }
+        }
     }
 
     fn authorize_historical_inner(

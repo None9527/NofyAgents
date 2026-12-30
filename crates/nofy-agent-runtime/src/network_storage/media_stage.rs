@@ -446,15 +446,7 @@ impl NetworkRuntimeCore {
                 .read_media_hold(tx, &id)
                 .await?
                 .ok_or_else(|| invalid("media hold disappeared"))?;
-            if hold.authority() != ticket.authority()
-                || (!hold.released()
-                    && (hold.incarnation() == ticket.incarnation().as_str()
-                        || hold.retained_reference().id() == ticket.reference_id()))
-            {
-                return Err(invalid(
-                    "media reclamation has read hold or unknown authority",
-                ));
-            }
+            candidate.hold(&hold, ticket.incarnation())?;
         }
         let offer_ids: Vec<String> = sqlx::query_scalar(
             "SELECT offer_id FROM nofy_runtime_media_handoffs_v1 ORDER BY offer_id",
@@ -467,11 +459,7 @@ impl NetworkRuntimeCore {
                 .load_media_handoff(tx, &id, true)
                 .await?
                 .ok_or_else(|| invalid("media handoff disappeared"))?;
-            if offer.reference_id == ticket.reference_id()
-                || &offer.source_incarnation == ticket.incarnation()
-            {
-                return Err(invalid("media reclamation has retained peer offer"));
-            }
+            candidate.offer(&offer, ticket.incarnation())?;
         }
         candidate.history(&self.history_audit_in_tx(tx, ticket.reference_id()).await?)?;
         {
