@@ -515,12 +515,14 @@ async fn http_pin_mode_and_queued_turns_always_execute_target_release() {
     let system_name = doc1.name.clone();
     let rel1 = import(&server, &doc1).await;
     activate(&server, &system_name, &rel1, "apply-v1", None).await;
-    let started = post(
-        &server,
-        "/api/v1/sessions/send",
-        send_turn("pin-http", &rel1, "r1", "start-1"),
-    )
-    .await;
+    // Exercise a real native archived history prefix, not only the inline
+    // tail, when the next turn adopts a different frozen composition.
+    let mut first = send_turn("pin-http", &rel1, "r1", "start-1");
+    first["attachments"] =
+        json!((0..3).map(|i|
+        json!({"type":"text","text":format!("c12-history-{i}:{}", "x".repeat(32768))})
+    ).collect::<Vec<_>>());
+    let started = post(&server, "/api/v1/sessions/send", first).await;
     let rev = started["session_revision"].as_str().unwrap().to_string();
 
     // Run Turn 1 on rel1.
@@ -567,6 +569,15 @@ async fn http_pin_mode_and_queued_turns_always_execute_target_release() {
     assert_eq!(outcome(&server, "r3").await["status"], "completed");
     assert_eq!(v1_requests.lock().unwrap().len(), 1);
     assert_eq!(v2_requests.lock().unwrap().len(), 2);
+    {
+        let requests = v2_requests.lock().unwrap();
+        for request in requests.iter() {
+            let history = request["messages"].to_string();
+            for i in 0..3 {
+                assert!(history.contains(&format!("c12-history-{i}:{}", "x".repeat(32768))));
+            }
+        }
+    }
 
     // Pin back to rel1 via session.mutate -> next HTTP turn MUST execute rel1!
     let pinned = post(
@@ -597,6 +608,13 @@ async fn http_pin_mode_and_queued_turns_always_execute_target_release() {
     assert_eq!(outcome(&server, "r4").await["status"], "completed");
     assert_eq!(v1_requests.lock().unwrap().len(), 2);
     assert_eq!(v2_requests.lock().unwrap().len(), 2);
+    {
+        let requests = v1_requests.lock().unwrap();
+        let history = requests[1]["messages"].to_string();
+        for i in 0..3 {
+            assert!(history.contains(&format!("c12-history-{i}:{}", "x".repeat(32768))));
+        }
+    }
     assert_eq!(
         reopened
             .store()

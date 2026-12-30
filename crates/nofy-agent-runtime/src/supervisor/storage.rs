@@ -165,7 +165,8 @@ pub(super) fn begin_run_in_tx(
         )
         .optional()
         .map_err(db_error)?;
-    let retrying_init = jobs::validate_begin(tx, lease, &record, previous.as_deref(), resume)?;
+    let (retrying_init, initial_proof) =
+        jobs::validate_begin(tx, lease, &record, previous.as_deref(), resume)?;
     if resume {
         let previous: ExecutionRecord = serde_json::from_str(
             &previous.ok_or_else(|| Error::Checkpoint("no run to resume".into()))?,
@@ -209,13 +210,25 @@ pub(super) fn begin_run_in_tx(
         if let Some((revision, payload)) = checkpoint {
             let mut checkpoint =
                 crate::durable::decode_checkpoint_payload(tx, &lease.key, &payload)?;
+            if checkpoint.revision != revision {
+                return Err(Error::Checkpoint(
+                    "checkpoint revision metadata mismatch".into(),
+                ));
+            }
+            if initial_proof.as_ref().is_some_and(|proof| {
+                checkpoint.state.input_progress.initial.as_ref() == Some(proof)
+            }) {
+                return Err(Error::Checkpoint(
+                    "job input already committed; use resume".into(),
+                ));
+            }
             if checkpoint.state.has_pending_work() {
                 return Err(Error::Checkpoint(
                     "thread has unfinished work; resume its existing run".into(),
                 ));
             }
             if checkpoint.composition != record.composition {
-                if jobs::can_adopt_turn_composition(tx, &lease.key, &record)? {
+                if jobs::can_adopt_turn_composition(tx, &lease.key, &record, &checkpoint)? {
                     // Turn-Boundary Immutable Pinning + Next-Turn Adoption:
                     // Previous turn is terminal with zero pending work; cleanly
                     // re-pin the thread checkpoint to the new turn's release composition.

@@ -92,3 +92,45 @@ before main merge per release policy.
   **1,260 / 0 failed / 89 ignored**, including the original late-failure test.
   Framework boundaries and platform welds passed. No paid model requests and
   no remote CI yet; ignored network/media tests are not counted as passed.
+
+## C12.2 same-transaction history materialization subtraction
+
+The local Host HTTP fixture `sessions::real_http_sessions_enforce_task_scopes_and_queue_ownership_across_host_reopen`
+ran its original authorization, restart, queue, ledger, and exact provider
+request assertions with four standard 64 KiB text attachments in its first
+turn. The temporary instrumentation of the existing SQLite `ReadStats` in
+`decode_checkpoint_payload` and full-save fallback logged only call site,
+revision, message/chunk count and aggregate archive byte counts. It was
+removed after each run (no permanent diagnostic in production).
+
+- The 262,459-byte archived prefix was materialized **21 times / 5,511,639
+  bytes** at baseline, including 2 redundant job-begin checks at revisions
+  3 and 6, each in the very same write transaction as the later begin read.
+- Reusing that original verified checkpoint for the initial-input proof and
+  release adoption removed the redundant query/decode and no authority:
+  **19 reads / 4,986,721 bytes** on the matched fixture, exactly two complete
+  archive reads removed (524,918 bytes; 9.52%). Both tests passed.
+- Network backends already used a single checkpoint in this transaction.
+  SQLite now matches the structure. The verified checkpoint is only reused
+  in the same transaction under its existing lease, with revision metadata
+  checked. No process-global cached checkpoint, new seal, weakened digest,
+  projection, or model input changes. The composition change still checks
+  original job/binding/turn proof and unsettled-work state. Remaining reads
+  cross transaction/recovery boundaries or serve a separate full-save
+  validation; this result is not a claim that all history reads are O(1).
+- Initial diagnostic attempted 256 KiB as a single inline text field and
+  received HTTP 422 from the existing 64 KiB per-field intake contract. Saved
+  that negative result; used existing supported attachments without modifying
+  admission. This is a separate usability/transport constraint, not a model
+  context limit or an image-file limit, and warrants a separate design review
+  for very large pasted text rather than silently increasing arbitrary caps.
+
+C12.2 local acceptance: all five-crate all-feature tests **1,260 passed /
+0 failed / 89 ignored (92 result summaries)**, unchanged original recovery
+and authorization assertions, plus expanded HTTP pin-mode test with a
+96 KiB+ archived input, exact retained source in both later provider
+releases and back to the original release. Framework boundary and platform
+weld guards passed. Production delta for three SQLite lifecycle files:
+29 additions, 40 deletions; no new structures or feature flags. Temporary
+instrumentation logs are local only, and exact tracked production files
+were restored before the complete ordinary regression. No remote push.

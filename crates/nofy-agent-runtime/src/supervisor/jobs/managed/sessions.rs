@@ -378,6 +378,7 @@ pub(in crate::supervisor) fn can_adopt_turn_composition(
     tx: &rusqlite::Transaction<'_>,
     thread_key: &str,
     record: &ExecutionRecord,
+    checkpoint: &crate::Checkpoint,
 ) -> Result<bool, Error> {
     let id: Option<String> = tx
         .query_row(
@@ -403,23 +404,10 @@ pub(in crate::supervisor) fn can_adopt_turn_composition(
     if turn_authorized(tx, &binding, &record.run_id, &hash, &saved).is_err() {
         return Ok(false);
     }
-    let existing: Option<String> = tx
-        .query_row(
-            "SELECT payload FROM agent_runtime_checkpoints WHERE key = ?1",
-            [thread_key],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(db_error)?;
-    if let Some(payload) = existing {
-        let cp = crate::durable::decode_checkpoint_payload(tx, thread_key, &payload)?;
-        if cp.state.has_pending_work()
-            || cp.state.execution_run_id.as_deref() == Some(&record.run_id)
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    // begin_run supplies the fully verified checkpoint under this same
+    // transaction and lease. Do not reload an identical persistent transcript.
+    Ok(!checkpoint.state.has_pending_work()
+        && checkpoint.state.execution_run_id.as_deref() != Some(&record.run_id))
 }
 
 fn latest_session_job(

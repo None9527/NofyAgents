@@ -6,13 +6,13 @@ pub(in crate::supervisor) fn validate_begin(
     record: &ExecutionRecord,
     previous: Option<&str>,
     resume: bool,
-) -> Result<bool, Error> {
+) -> Result<(bool, Option<InitialInputProof>), Error> {
     let job = load(tx, &record.run_id)?;
     let Some((_, hash, saved, state)) = job else {
         if record.submission.is_some() {
             return Err(Error::Checkpoint("missing submitted job".into()));
         }
-        return Ok(false);
+        return Ok((false, None));
     };
     if record.submission.as_deref() != Some(&hash) || state == "cancelled" || state == "abandoned" {
         return Err(Error::Checkpoint(
@@ -43,32 +43,20 @@ pub(in crate::supervisor) fn validate_begin(
             return Err(Error::Checkpoint("job no longer owns this thread".into()));
         }
     }
+    // The caller already needs the verified checkpoint to begin a new run.
+    // Return the exact initial proof, avoiding materializing the same history
+    // twice in one write transaction.
     if !resume {
-        let checkpoint: Option<String> = tx
-            .query_row(
-                "SELECT payload FROM agent_runtime_checkpoints WHERE key = ?1",
-                [&lease.key],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_error)?;
-        if let Some(checkpoint) = checkpoint {
-            let checkpoint =
-                crate::durable::decode_checkpoint_payload(tx, &lease.key, &checkpoint)?;
-            if checkpoint.state.input_progress.initial.as_ref() == Some(&saved.proof()?) {
-                return Err(Error::Checkpoint(
-                    "job input already committed; use resume".into(),
-                ));
-            }
-        }
-    } else if state == "waiting" || state == "failed" {
+        return Ok((previous.is_some(), Some(saved.proof()?)));
+    }
+    if state == "waiting" || state == "failed" {
         tx.execute(
             "UPDATE agent_runtime_jobs SET status = 'running' WHERE run_id = ?1",
             [&record.run_id],
         )
         .map_err(db_error)?;
     }
-    Ok(!resume && previous.is_some())
+    Ok((false, None))
 }
 
 pub(in crate::supervisor) fn finish(
