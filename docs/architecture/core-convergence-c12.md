@@ -187,3 +187,23 @@ previous C11 successful-sample steering test does not cover this boundary.
   physical request, preserving genuine failure receipt. Distinguish
   automatic semantic continuation from explicit exact retry. Paid
   multi-domain comparison only after these boundaries are proven.
+
+### Active-failure steer fix, first executable boundary
+
+The original probe is now a regular actual-Host regression, with the same
+local provider, observation, 503 and accepted steer; the new expected
+behavior is automatic fresh sampling without requesting a retry of the
+obsolete operation. The focused test passed: **3 model calls, one tool
+effect, revised answer, original observation and new goal both in the next
+outbound request**. The journal closes eligibility only after the existing
+mailbox content and hook validations accept the steer. The original failed
+physical/semantic receipt is not altered; a new sequence does not repeat the
+prior fingerprint. Unknown and hosted-effect paths do not enter this
+branch; if no steer or the steer is rejected there is no retirement. Full
+regression and separate late-steer/retry/crash cases remain required.
+
+Active-failure local validation completed: **1,261 passed, 0 failed, 89
+ignored**, 92 suite summaries across Runtime/Host/Eval/modules/memory.
+Dependency and platform boundaries passed. This is a checkpoint of only the
+active-failure boundary; late submitted steer with an explicit retry remains
+open, as do independent crash and real-model controls.

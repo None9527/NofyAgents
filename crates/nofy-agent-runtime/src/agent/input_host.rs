@@ -97,6 +97,16 @@ impl AgentHost<'_> {
         Ok(())
     }
     pub(super) async fn drain_inputs(&mut self) -> Result<Option<Step<RunOutcome>>, Error> {
+        self.drain_inputs_with_replan(None).await
+    }
+
+    /// A settled, unselected primary response has no local tool to dispatch.
+    /// In that one case an accepted steer can retire the request and become
+    /// the next model input. Use the same mailbox/hook/acknowledgement path.
+    pub(super) async fn drain_inputs_with_replan(
+        &mut self,
+        replan: Option<&crate::governance::ModelRetryTicket>,
+    ) -> Result<Option<Step<RunOutcome>>, Error> {
         // Model-free roots watch their own cancellation channel but cannot
         // turn ordinary Agent mail into extra executable calls.
         if self.agent.model.is_none() {
@@ -159,9 +169,9 @@ impl AgentHost<'_> {
         }
         // Never append into a request that is already frozen, a context plan,
         // or an unpaired tool batch. The caller drained tool results first.
-        if self.state.pending_model.is_some()
+        if self.state.pending_model.is_some() && replan.is_none()
             || self.state.context_progress.pending.is_some()
-            || self.state.hook_progress.prepared_model.is_some()
+            || self.state.hook_progress.prepared_model.is_some() && replan.is_none()
             || !self.state.pending_tools.is_empty()
             || self.state.in_flight.is_some()
         {
@@ -174,6 +184,9 @@ impl AgentHost<'_> {
         }
         let delivery = if let Some(pending) = self.state.input_progress.pending.clone() {
             pending.validate()?;
+            if replan.is_some() && pending.envelope.input.kind() != InputKind::Interject {
+                return Ok(None);
+            }
             if pending.envelope.address != address {
                 return Err(Error::Checkpoint(
                     "mailbox recipient changed during recovery".into(),
@@ -207,6 +220,7 @@ impl AgentHost<'_> {
                         == Some(self.state.model_sequence));
             let delivery = match steering {
                 Some(delivery) => delivery,
+                None if replan.is_some() => return Ok(None),
                 None => {
                     let follow_up = if follow_up_ready {
                         binding.0.claim(&address, InputKind::FollowUp).await?
@@ -357,6 +371,41 @@ impl AgentHost<'_> {
             &input.attachments,
         ) {
             return self.settle_input(delivery, Some(error.to_string())).await;
+        }
+        if let Some(ticket) = replan {
+            let pending = self.state.pending_model.as_ref().ok_or_else(|| {
+                Error::Checkpoint("settled steering replan lost its pending model".into())
+            })?;
+            if ticket.operation_scope.is_some()
+                || ticket.operation_id != pending.operation_id
+                || crate::model::has_hosted_tools(&pending.request)
+                || delivery.envelope.input.kind() != InputKind::Interject
+            {
+                return Err(Error::Checkpoint(
+                    "settled steering replan identity changed".into(),
+                ));
+            }
+            let recovery = self
+                .context
+                .capabilities
+                .get::<crate::governance::ModelRecovery>()
+                .ok_or_else(|| {
+                    Error::Checkpoint("settled steering replan requires model recovery".into())
+                })?;
+            // The immutable failed attempt remains in the journal/ledger.
+            // Closing eligibility before the input CAS is recoverable: if
+            // the CAS is lost, replaying the old settled failure recreates
+            // its ticket, never dispatches it, and reclaims this same input.
+            recovery
+                .completed(
+                    &self.context,
+                    &ticket.operation_id,
+                    &ticket.request_fingerprint,
+                    ticket.generation,
+                )
+                .await?;
+            *self.state.pending_model_mut() = None;
+            self.state.hook_progress_mut().prepared_model = None;
         }
         self.start_mailbox_input()?;
         let index = self.state.messages.len();

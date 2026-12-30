@@ -227,6 +227,24 @@ impl AgentHost<'_> {
             }
             return Ok(Step::Continue);
         }
+        // A queued steering input is more current than an unselected
+        // failed primary request. Only the existing settled-failure journal
+        // can authorize retirement; unknown transport/hosted effects keep
+        // their original reconciliation path.
+        if matches!(&result, Err(Error::ModelFailure(_)))
+            && persistent_model
+            && !hosted_dependencies
+            && let Some(recovery) = self
+                .context
+                .capabilities
+                .get::<crate::governance::ModelRecovery>()
+            && let Some(ticket) = recovery.failure_ticket().await?
+            && ticket.operation_scope.is_none()
+            && ticket.operation_id == pending.operation_id
+            && let Some(control) = self.drain_inputs_with_replan(Some(&ticket)).await?
+        {
+            return Ok(control);
+        }
         let response = result?;
         *self.state.last_model_discard_mut() = None;
 

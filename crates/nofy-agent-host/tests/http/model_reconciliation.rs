@@ -466,3 +466,102 @@ async fn retry_model_control_validates_short_ticket_id_and_completes_failed_root
     stop.cancel();
     worker.await.unwrap();
 }
+
+#[tokio::test]
+async fn settled_failed_sample_steer_precedes_stale_effect() {
+    use axum::response::sse::Event;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release_failure = Arc::new(tokio::sync::Notify::new());
+    let effects = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let capture = requests.clone();
+    let provider_entered = entered.clone();
+    let provider_release = release_failure.clone();
+    let done = effects.clone();
+    let provider = serve(Router::new()
+        .route("/v1/chat/completions", route_post(move |Json(body): Json<Value>| {
+            let capture = capture.clone();
+            let entered = provider_entered.clone();
+            let release_failure = provider_release.clone();
+            async move {
+                let index = {
+                    let mut requests = capture.lock().unwrap();
+                    requests.push(body.clone());
+                    requests.len() - 1
+                };
+                if index == 1 {
+                    assert!(body["messages"].to_string().contains("verified_value"));
+                    entered.notify_one();
+                    release_failure.notified().await;
+                    return (axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"error":{"message":"settled transient overload"}}))).into_response();
+                }
+                let revised = body["messages"].to_string().contains("REVISED_GOAL");
+                let events = if index == 0 || index == 2 && !revised {
+                    nofy_test_support::sse::chat_completions_reasoning_then_tool_call_events(
+                        "", if index == 0 {"observe"} else {"obsolete-write"}, "effect", "{}", "test-model"
+                    ).into_iter().map(|e| Event::default().data(e.data)).collect::<Vec<_>>()
+                } else {
+                    nofy_test_support::sse::chat_completion_events_exact(
+                        if revised {"revised:73"} else {"stale goal returned"}, "test-model")
+                };
+                Sse::new(futures::stream::iter(events.into_iter().map(Ok::<_,Infallible>))).into_response()
+            }
+        }))
+        .route("/done", route_post(move || {
+            let done = done.clone();
+            async move {
+                done.fetch_add(1, Ordering::SeqCst);
+                Json(json!({"verified_value":73}))
+            }
+        }))
+    ).await;
+    let dir = tempfile::tempdir().unwrap();
+    let kernel = host(dir.path(), Arc::new(AtomicUsize::new(0))).await;
+    let server = serve(kernel.router()).await;
+    let mut doc = source(&provider.url, false, true);
+    doc["programs"]["execute"]["definition"]["settings"]["model"]["max_output_tokens"] = json!(32);
+    let release = import_value(&server, doc).await;
+    let stop = CancellationToken::new();
+    let worker_stop = stop.clone();
+    let worker = tokio::spawn(async move { kernel.run_worker(worker_stop, 1).await.unwrap() });
+    post(&server, "/api/v1/runs", json!({"run_id":"steer-retry","thread_id":"steer-thread",
+        "system":"model-evidence","release":release,"program":"execute","text":"Observe evidence, then perform original task","attachments":[]})).await;
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .expect("after verified observation");
+    let steer = post(&server, "/api/v1/runs/steer-retry/inputs",
+        json!({"kind":"steer","text":"REVISED_GOAL: do not execute any more effect; report verified observation only","idempotency_key":"revised"})).await;
+    assert_eq!(steer["status"], "pending");
+    assert_eq!(effects.load(Ordering::SeqCst), 1);
+    release_failure.notify_one();
+    // The accepted steer is a safe fresh sample boundary. No explicit
+    // retry of the old failed request should be necessary.
+    let result = outcome(&server, "steer-retry").await;
+    stop.cancel();
+    worker.await.unwrap();
+    let requests = requests.lock().unwrap();
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(
+        requests.len(),
+        3,
+        "one model call per observation, failure and revised goal"
+    );
+    assert_eq!(result["outcome"]["output"], "revised:73", "{result}");
+    assert_eq!(
+        effects.load(Ordering::SeqCst),
+        1,
+        "a settled failure must not reissue an old-goal action after the correction; model calls={}",
+        requests.len()
+    );
+    assert!(
+        requests[2]["messages"].to_string().contains("REVISED_GOAL"),
+        "retry received stale goal"
+    );
+    assert!(
+        requests[2]["messages"]
+            .to_string()
+            .contains("verified_value"),
+        "lost committed observation"
+    );
+}
