@@ -101,6 +101,27 @@ async fn programmed_context_rejects_invalid_config_ambient_functions_and_fabrica
         Err(Error::Cancelled)
     ));
 }
+#[test]
+fn native_context_policy_is_an_explicit_mutually_exclusive_versioned_selection() {
+    let params = json!({"context_window":4096,"threshold_percent":75,
+        "summary_prompt":"Summarize","model_settings":{}});
+    let base = json!({"native_policy":"indexed_compaction_v1","parameters":params,
+        "active_projection":true,"indexed_projection":true});
+    assert!(build(base.clone(), BTreeMap::new()).is_ok());
+    let mut both = base.clone();
+    both["source"] = json!(pure());
+    assert!(build(both, BTreeMap::new()).is_err());
+    let mut unknown = base.clone();
+    unknown["native_policy"] = json!("unknown");
+    assert!(build(unknown, BTreeMap::new()).is_err());
+    let mut unindexed = base.clone();
+    unindexed["indexed_projection"] = json!(false);
+    assert!(build(unindexed, BTreeMap::new()).is_err());
+    let mut invalid = base;
+    invalid["parameters"]["context_window"] = json!(0);
+    assert!(build(invalid, BTreeMap::new()).is_err());
+}
+
 #[tokio::test]
 async fn sampling_requires_original_pending_scope_and_persistent_model_receipts_before_any_request()
 {

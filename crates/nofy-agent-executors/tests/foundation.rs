@@ -7,6 +7,14 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 /// A negative capability: planning must not invoke any sampling at all.
 struct NoSampling;
+fn indexed_config(mut config: Value) -> Value {
+    if std::env::var_os("NOFY_TEST_NATIVE_INDEXED").is_some() {
+        config.as_object_mut().unwrap().remove("source");
+        config["native_policy"] = json!("indexed_compaction_v1");
+    }
+    config
+}
+
 #[tokio::test]
 async fn manual_compaction_prefix_plans_once_even_below_pressure_threshold() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -486,7 +494,7 @@ async fn active_turn_compaction_keeps_raw_tool_receipts_and_bounds_model_view() 
     let parameters = json!({"mode":"tail_keep","context_window":8192,"threshold_percent":40,"keep_turns":2,"manual_prefix":"/compact","summary_prompt":"Summarize facts","model_settings":{}});
     let ModuleInstance::ContextPolicy(policy) = ContextPolicyFactory::new(Arc::new(Trusted))
         .build(
-            &json!({"source":source,"model":true,"active_projection":true,"indexed_projection":true,"parameters":parameters,"max_input_bytes":65536,"max_output_bytes":65536}),
+            &indexed_config(json!({"source":source,"model":true,"active_projection":true,"indexed_projection":true,"parameters":parameters,"max_input_bytes":65536,"max_output_bytes":65536})),
             &BTreeMap::from([("model".into(), ModuleInstance::Model(model.clone()))]),
         )
         .unwrap()
@@ -648,8 +656,10 @@ async fn final_prepared_request_counts_dynamic_sources_and_pauses_before_model_a
 #[tokio::test]
 async fn active_compaction_prioritizes_the_larger_closed_native_tool_source() {
     let source = include_str!("../../../modules/agent-foundation/context-compaction/compact.rhai");
-    let cfg = json!({"source":source,"active_projection":true,"indexed_projection":true,
-        "parameters":{"mode":"tail_keep","context_window":49152,"threshold_percent":45,"keep_turns":1,"manual_prefix":"/compact","summary_prompt":"Summarize facts","model_settings":{}}});
+    let cfg = indexed_config(
+        json!({"source":source,"active_projection":true,"indexed_projection":true,
+        "parameters":{"mode":"tail_keep","context_window":49152,"threshold_percent":45,"keep_turns":1,"manual_prefix":"/compact","summary_prompt":"Summarize facts","model_settings":{}}}),
+    );
     let ModuleInstance::ContextPolicy(policy) = ContextPolicyFactory::new(Arc::new(Trusted))
         .build(&cfg, &BTreeMap::new())
         .unwrap()
@@ -706,9 +716,11 @@ async fn active_compaction_prioritizes_the_larger_closed_native_tool_source() {
 #[tokio::test]
 async fn indexed_context_plans_hundreds_of_native_messages_with_tiny_pure_input_bound() {
     let source = include_str!("../../../modules/agent-foundation/context-compaction/compact.rhai");
-    let cfg = json!({"source":source,"active_projection":true,"indexed_projection":true,
+    let cfg = indexed_config(
+        json!({"source":source,"active_projection":true,"indexed_projection":true,
         "max_input_bytes":16384,"max_output_bytes":16384,"timeout_ms":1000,
-        "parameters":{"mode":"tail_keep","context_window":49152,"threshold_percent":45,"keep_turns":1,"manual_prefix":"/compact","summary_prompt":"Summarize facts","model_settings":{}}});
+        "parameters":{"mode":"tail_keep","context_window":49152,"threshold_percent":45,"keep_turns":1,"manual_prefix":"/compact","summary_prompt":"Summarize facts","model_settings":{}}}),
+    );
     let ModuleInstance::ContextPolicy(policy) = ContextPolicyFactory::new(Arc::new(Trusted))
         .build(&cfg, &BTreeMap::new())
         .unwrap()
@@ -772,8 +784,10 @@ async fn opted_in_native_exchange_provenance_survives_new_user_turn() {
         }
     }
     let source = include_str!("../../../modules/agent-foundation/context-compaction/compact.rhai");
-    let cfg = json!({"source":source,"active_projection":true,"indexed_projection":true,"native_epoch_recording":true,
-        "parameters":{"mode":"tail_keep","context_window":49152,"threshold_percent":90,"keep_turns":1,"manual_prefix":"/compact","summary_prompt":"Summarize facts","model_settings":{}}});
+    let cfg = indexed_config(
+        json!({"source":source,"active_projection":true,"indexed_projection":true,"native_epoch_recording":true,
+        "parameters":{"mode":"tail_keep","context_window":49152,"threshold_percent":90,"keep_turns":1,"manual_prefix":"/compact","summary_prompt":"Summarize facts","model_settings":{}}}),
+    );
     let ModuleInstance::ContextPolicy(policy) = ContextPolicyFactory::new(Arc::new(Trusted))
         .build(&cfg, &BTreeMap::new())
         .unwrap()
@@ -835,8 +849,10 @@ async fn opted_in_native_exchange_provenance_survives_new_user_turn() {
 #[tokio::test]
 async fn historical_scope_planner_selects_whole_prior_turns_under_pressure_without_sampling() {
     let source = include_str!("../../../modules/agent-foundation/context-compaction/compact.rhai");
-    let cfg = json!({"source":source,"active_projection":true,"indexed_projection":true,"historical_scopes":true,
-        "parameters":{"mode":"tail_keep","context_window":16384,"threshold_percent":50,"keep_turns":2,"manual_prefix":"/compact","summary_prompt":"Select semantic structure","model_settings":{}}});
+    let cfg = indexed_config(
+        json!({"source":source,"active_projection":true,"indexed_projection":true,"historical_scopes":true,
+        "parameters":{"mode":"tail_keep","context_window":16384,"threshold_percent":50,"keep_turns":2,"manual_prefix":"/compact","summary_prompt":"Select semantic structure","model_settings":{}}}),
+    );
     let ModuleInstance::ContextPolicy(policy) = ContextPolicyFactory::new(Arc::new(Trusted))
         .build(&cfg, &BTreeMap::new())
         .unwrap()

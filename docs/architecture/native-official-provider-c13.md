@@ -190,3 +190,40 @@ artifact. Its entire main_agent suite then passed 8/8. All other tests
 that ran were green. Remaining server lifecycle/process-tree suites and
 final strict Clippy are tracked separately, as are cross-platform and
 real network-store CI.
+
+### C13.3 measured selection failure and fix
+
+The official indexed Rhai selector was fed metadata, not the raw history.
+Nevertheless, the nested candidate traversal itself was measurable:
+64 complete ranges in Release, 1 MiB: median overall 114.517 ms,
+111.065 ms inside the Host code evaluator, 9,671 input bytes. 10 MiB:
+63.653 ms overall and 28.467 ms in that evaluator; the context-window
+cap makes larger individual ranges result in fewer combinations.
+With 256 closed ranges and 1 MiB original history, the exact same
+existing Release policy failed at 1,003.916 ms (999.758 ms inside
+the evaluator, 36,871 bytes of index input). The original one-second
+deadline and negative log are preserved.
+
+Implemented opt-in `native_policy: indexed_compaction_v1` under the
+same context.programmed factory and Runtime receipt/validation path.
+Native source selection is mutually exclusive with the script field;
+the older factory config serializes identically when the new field is
+absent. The indexed selector uses a linear sliding candidate window
+instead of repeated traversal. It keeps old deterministic tie order,
+manual selection, rejected scopes, opaque epoch identity, source
+bounds and refusal behavior. Prepare uses canonical JSON evidence
+rather than language-specific debug strings and keeps the same semantic
+prompt instructions. The advisory size counter explicitly identifies
+that new representation. It neither summarizes itself nor changes
+model window configuration, original media or evidence recall.
+
+Matched 256-range Release fixture (six repeats per input size):
+1 MiB median 7.632 ms, 10 MiB median 54.806 ms; all twelve decisions
+completed with zero Host script executions. This is measured context
+planning latency, not complete Agent or inference latency. Frozen
+script/native deterministic selection differential (16 mixed fixtures)
+and original/retained/epoch/tool/refusal phase contracts pass 2/2;
+existing foundation suite passed 11/11 with native indexed selection
+and 11/11 with original source; factory positive/negative suite 4/4.
+No package switch until these results, and end-to-end Main/real-model
+evaluation is still a separate gate.

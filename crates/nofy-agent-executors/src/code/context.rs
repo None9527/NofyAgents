@@ -1,5 +1,6 @@
 //! Portable pure plans and transforms; optional sampling keeps native receipts.
 use super::{Executor, Request, rhai};
+mod indexed;
 use nofy_agent_runtime::{context_policy::*, registry::*, *};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -20,7 +21,10 @@ fn bytes() -> usize {
 #[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_policy: Option<NativePolicy>,
     #[serde(default)]
     parameters: Value,
     #[serde(default)]
@@ -46,6 +50,12 @@ struct Config {
     #[serde(default = "bytes")]
     max_output_bytes: usize,
 }
+#[derive(Clone, Copy, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum NativePolicy {
+    IndexedCompactionV1,
+}
+
 pub struct ContextPolicyFactory {
     executor: Arc<dyn Executor>,
 }
@@ -60,8 +70,8 @@ impl ModuleFactory for ContextPolicyFactory {
             factory: "context.programmed".into(),
             revision: "pure-json-v1".into(),
             kind: ModuleKind::ContextPolicy,
-            config_schema: json!({"type":"object","required":["source"],"additionalProperties":false,"properties":{
-                "source":{"type":"string","minLength":1,"maxLength":1048576},"parameters":{},"model":{"type":"boolean"},"active_projection":{"type":"boolean"},"indexed_projection":{"type":"boolean"},"native_epoch_recording":{"type":"boolean"},"native_epoch_selection":{"type":"boolean"},"historical_scopes":{"type":"boolean"},"media_projection":{"type":"boolean"},
+            config_schema: json!({"type":"object","oneOf":[{"required":["source"]},{"required":["native_policy"]}],"additionalProperties":false,"properties":{
+                "source":{"type":"string","minLength":1,"maxLength":1048576},"native_policy":{"enum":["indexed_compaction_v1"]},"parameters":{},"model":{"type":"boolean"},"active_projection":{"type":"boolean"},"indexed_projection":{"type":"boolean"},"native_epoch_recording":{"type":"boolean"},"native_epoch_selection":{"type":"boolean"},"historical_scopes":{"type":"boolean"},"media_projection":{"type":"boolean"},
                 "max_operations":{"type":"integer","minimum":1,"maximum":10000000},
                 "timeout_ms":{"type":"integer","minimum":1,"maximum":600000},
                 "max_input_bytes":{"type":"integer","minimum":1,"maximum":16777216},
@@ -115,11 +125,20 @@ impl ModuleFactory for ContextPolicyFactory {
                 "indexed context requires active projection".into(),
             ));
         }
-        config
-            .request(Value::Null)
-            .validate()
-            .map_err(|e| Error::Composition(e.to_string()))?;
-        rhai::validate(&config.source, config.max_operations).map_err(Error::Composition)?;
+        if config.native_policy.is_some() {
+            if !config.source.is_empty() || !config.indexed_projection {
+                return Err(Error::Composition(
+                    "native indexed policy requires indexed projection and no script source".into(),
+                ));
+            }
+            indexed::Parameters::parse(&config.parameters)?;
+        } else {
+            config
+                .request(Value::Null)
+                .validate()
+                .map_err(|e| Error::Composition(e.to_string()))?;
+            rhai::validate(&config.source, config.max_operations).map_err(Error::Composition)?;
+        }
         let model = if config.model {
             let Some(ModuleInstance::Model(model)) = dependencies.get("model") else {
                 return Err(Error::Composition(
@@ -486,6 +505,9 @@ impl ProgrammedContext {
         }
     }
     async fn evaluate(&self, mut input: Value, context: &RunContext) -> Result<Value, Error> {
+        if self.config.native_policy.is_some() {
+            return indexed::evaluate(&input, &self.config.parameters, &context.cancel);
+        }
         let Some(obj) = input.as_object_mut() else {
             return Err(Error::Composition(
                 "context input must be a JSON object".into(),
