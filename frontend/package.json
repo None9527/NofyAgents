@@ -1,0 +1,25 @@
+{
+  "name": "nofy-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5196 --strictPort",
+    "build": "tsc --noEmit && vite build --base=./",
+    "test": "node --experimental-strip-types --test *.test.ts",
+    "test:live-e2e": "node --experimental-strip-types live-e2e.mjs"
+  },
+  "dependencies": {
+    "@fontsource-variable/plus-jakarta-sans": "6.0.0",
+    "lucide-react": "0.468.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.5",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "typescript": "5.9.3",
+    "vite": "6.4.6"
+  }
+}
