@@ -4,7 +4,10 @@ mod indexed;
 use nofy_agent_runtime::{context_policy::*, registry::*, *};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+};
 
 fn operations() -> u64 {
     200_000
@@ -126,20 +129,21 @@ impl ModuleFactory for ContextPolicyFactory {
                 "indexed context requires active projection".into(),
             ));
         }
-        if config.native_policy.is_some() {
+        let native_params = if config.native_policy.is_some() {
             if !config.source.is_empty() || !config.indexed_projection {
                 return Err(Error::Composition(
                     "native indexed policy requires indexed projection and no script source".into(),
                 ));
             }
-            indexed::Parameters::parse(&config.parameters)?;
+            Some(indexed::Parameters::parse(&config.parameters)?)
         } else {
             config
                 .request(Value::Null)
                 .validate()
                 .map_err(|e| Error::Composition(e.to_string()))?;
             rhai::validate(&config.source, config.max_operations).map_err(Error::Composition)?;
-        }
+            None
+        };
         let model = if config.model {
             let Some(ModuleInstance::Model(model)) = dependencies.get("model") else {
                 return Err(Error::Composition(
@@ -153,6 +157,7 @@ impl ModuleFactory for ContextPolicyFactory {
         let identity = system::content_digest(&config)?;
         Ok(ModuleInstance::ContextPolicy(Arc::new(ProgrammedContext {
             config,
+            native_params,
             model,
             identity,
             executor: self.executor.clone(),
@@ -173,6 +178,7 @@ impl Config {
 }
 struct ProgrammedContext {
     config: Config,
+    native_params: Option<indexed::Parameters>,
     executor: Arc<dyn Executor>,
     model: Option<Arc<dyn Model>>,
     identity: String,
@@ -505,6 +511,100 @@ impl ProgrammedContext {
             )),
         }
     }
+    fn plan_native(
+        &self,
+        params: &indexed::Parameters,
+        state: &RunState,
+        context: &RunContext,
+        load_native_candidates: Option<
+            &(dyn Fn() -> Result<Vec<NativeEpochCandidate>, Error> + Send + Sync),
+        >,
+    ) -> Result<Option<Value>, Error> {
+        if context.cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let turn = state.hook_progress.input_start_index.unwrap_or(1);
+        let pending = state.pending_model.is_some()
+            || !state.pending_tools.is_empty()
+            || state.in_flight.is_some();
+        if turn >= state.messages.len() || pending {
+            // Still validate all committed projection/epoch/scope proofs before exiting.
+            ValidatedProjectionView::validate_only(state)?;
+            return Ok(None);
+        }
+        let manual_available = !self.config.historical_scopes
+            || state.context_progress.manual_context_input != Some(turn);
+        let manual = if manual_available {
+            let current = state
+                .input_progress
+                .capture
+                .get(&turn)
+                .or_else(|| state.messages.get(turn))
+                .map(compact_metadata_message);
+            params.matches_manual_message(current.as_ref())
+        } else {
+            false
+        };
+        // Validate all committed projection/epoch/scope proofs and measure exact
+        // visible text size ONCE before deciding whether to enumerate candidates.
+        let view = ValidatedProjectionView::measure(state)?;
+        if !manual && view.visible_quarters() <= params.threshold_quarters() {
+            return Ok(None);
+        }
+        if context.cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let mut index = view.atomic_source_index(state)?;
+        if self.config.native_epoch_selection
+            && let Some(start) = unobserved_result_start(state)
+        {
+            index.spans.retain(|span| span.end <= start);
+        }
+        let spans: Vec<indexed::Span> = index.spans.iter().map(indexed::Span::from).collect();
+        let historical_spans: Vec<indexed::Span> = if self.config.historical_scopes {
+            view.historical_scope_spans(state)?
+                .iter()
+                .filter(|scope| {
+                    self.config.media_projection
+                        || !historical_scope_contains_media(state, scope.start, scope.end)
+                })
+                .map(indexed::Span::from)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let native_candidates: Vec<indexed::Epoch> = match load_native_candidates {
+            Some(load) if self.config.native_epoch_selection => {
+                load()?.iter().map(indexed::Epoch::from).collect()
+            }
+            _ => Vec::new(),
+        };
+        let rejected_scopes: HashSet<String> = state
+            .context_progress
+            .rejected_native_epochs
+            .values()
+            .flatten()
+            .filter(|s| s.starts_with("scope:"))
+            .cloned()
+            .collect();
+        let plan = indexed::select_plan(
+            &indexed::PlanInput {
+                turn: turn as u64,
+                message_count: view.message_count(),
+                visible_quarters: view.visible_quarters(),
+                visible_bytes: view.visible_bytes() as u64,
+                manual,
+                spans: &spans,
+                native_candidates: &native_candidates,
+                historical_spans: &historical_spans,
+                rejected_scopes: &rejected_scopes,
+            },
+            params,
+            &context.cancel,
+        )?;
+        Ok((!plan.is_null()).then_some(plan))
+    }
+
     async fn evaluate(&self, mut input: Value, context: &RunContext) -> Result<Value, Error> {
         if self.config.native_policy.is_some() {
             return indexed::evaluate(&input, &self.config.parameters, &context.cancel);
@@ -576,6 +676,9 @@ impl ContextPolicy for ProgrammedContext {
         if !self.config.native_epoch_selection {
             return self.plan(state, context).await;
         }
+        if let Some(params) = &self.native_params {
+            return self.plan_native(params, state, context, Some(&|| Ok(candidates.to_vec())));
+        }
         let mut input = self.state_input(state, "plan", None)?;
         input
             .as_object_mut()
@@ -586,6 +689,22 @@ impl ContextPolicy for ProgrammedContext {
             );
         let plan = self.evaluate(json!({"phase":"plan","state":input,"retained_turn_start":state.hook_progress.input_start_index.unwrap_or(1)}), context).await?;
         Ok((!plan.is_null()).then_some(plan))
+    }
+    async fn plan_with_native_candidate_loader(
+        &self,
+        state: &RunState,
+        context: &RunContext,
+        load_candidates: &(dyn Fn() -> Result<Vec<NativeEpochCandidate>, Error> + Send + Sync),
+    ) -> Result<Option<Value>, Error> {
+        if !self.config.native_epoch_selection {
+            return self.plan(state, context).await;
+        }
+        if let Some(params) = &self.native_params {
+            return self.plan_native(params, state, context, Some(load_candidates));
+        }
+        let candidates = load_candidates()?;
+        self.plan_with_native_candidates(state, context, &candidates)
+            .await
     }
     async fn apply_certified_native_epoch(
         &self,
@@ -640,6 +759,9 @@ impl ContextPolicy for ProgrammedContext {
     async fn plan(&self, state: &RunState, context: &RunContext) -> Result<Option<Value>, Error> {
         if !self.config.active_projection && legacy_has_media(state) {
             return Ok(None);
+        }
+        if let Some(params) = &self.native_params {
+            return self.plan_native(params, state, context, None);
         }
         let plan = self.evaluate(json!({"phase":"plan","state":self.state_input(state, "plan", None)?,"retained_turn_start":state.hook_progress.input_start_index.unwrap_or(1)}), context).await?;
         Ok((!plan.is_null()).then_some(plan))

@@ -190,7 +190,7 @@ async fn authoring_routes_metadata_schema_deploy_and_legacy_404() {
     assert_eq!(protocol["protocol"], "nofy.kernel");
     let presets = protocol["presets"].as_array().expect("presets array");
     assert!(
-        presets.len() == 1 && presets[0]["id"] == "main-agent" && presets[0]["version"] == "0.3.22",
+        presets.len() == 1 && presets[0]["id"] == "main-agent" && presets[0]["version"] == "0.3.23",
         "expected exactly one canonical main-agent preset in protocol metadata: {protocol}"
     );
     assert!(protocol["repositories"].is_array());
@@ -206,6 +206,40 @@ async fn authoring_routes_metadata_schema_deploy_and_legacy_404() {
     assert_eq!(status, 200, "{sdk_schema}");
     assert_eq!(sdk_schema["kind"], "factory");
     assert_eq!(sdk_schema["factory"], "tool.kernel_sdk");
+
+    // Verify tool.dynamic_assembly publishes executable agent/workflow examples via /api/v1/schema.
+    let (status, asm_schema) = req(
+        &server,
+        reqwest::Method::POST,
+        "/api/v1/schema",
+        json!({ "factory": "tool.dynamic_assembly" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{asm_schema}");
+    assert_eq!(asm_schema["kind"], "factory");
+    assert_eq!(
+        asm_schema["descriptor"]["input_schema"]["examples"]
+            .as_array()
+            .map(Vec::len),
+        Some(2),
+        "{asm_schema}"
+    );
+
+    // Operator HTTP /api/v1/schema for run.control retains all operator actions (approve/human/etc.).
+    let (status, ctrl_schema) = req(
+        &server,
+        reqwest::Method::POST,
+        "/api/v1/schema",
+        json!({ "operation": "run.control" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{ctrl_schema}");
+    assert!(
+        ctrl_schema["input_schema"]["properties"]
+            .get("approval_id")
+            .is_some(),
+        "operator HTTP run.control schema must keep approval_id: {ctrl_schema}"
+    );
 
     let (status, preset_schema) = req(
         &server,
@@ -687,10 +721,51 @@ impl Model for ScriptModel {
             .iter()
             .find(|t| t.function.name == "nofy_run_start")
             .unwrap();
+        // sub_worker is already advertised top-level in the same tool catalog, so
+        // nofy_run_start omits duplicating its schema on advertisement (call == None),
+        // while still coercing and strictly validating attached calls (c_att_encoded / c_att_invalid).
+        let sub_worker_tool = request
+            .tools
+            .iter()
+            .find(|t| t.function.name == "sub_worker")
+            .unwrap();
         assert_eq!(
-            start.function.parameters["properties"]["arguments"]["properties"]["tag"]["type"],
+            sub_worker_tool.function.parameters["properties"]["tag"]["type"],
             "string"
         );
+        assert!(
+            start.function.parameters["properties"]["arguments"]
+                .get("properties")
+                .is_none(),
+            "nofy_run_start should not duplicate already-advertised top-level target schema: {}",
+            start.function.parameters
+        );
+        // nofy_run_control advertises only agent-callable actions (cancel/resume/retry_model),
+        // while operator-only actions still fail closed in handle_run_control with explicit reasons.
+        let control = request
+            .tools
+            .iter()
+            .find(|t| t.function.name == "nofy_run_control")
+            .unwrap();
+        assert_eq!(
+            control.function.parameters["properties"]["action"]["enum"],
+            json!(["cancel", "resume", "retry_model"])
+        );
+        for operator_only in [
+            "approval_id",
+            "allow",
+            "gate_id",
+            "limits",
+            "reconcile_kind",
+            "value",
+        ] {
+            assert!(
+                control.function.parameters["properties"]
+                    .get(operator_only)
+                    .is_none(),
+                "advertised nofy_run_control should omit operator-only field `{operator_only}`"
+            );
+        }
 
         // Capture all tool outputs observed in conversation history.
         for msg in &request.messages {

@@ -35,11 +35,12 @@ pub(crate) use active::projected_messages_sealed;
 pub(crate) use active::visible_epoch_tool;
 pub use active::{
     ActiveContextProjection, EvidenceQueryError, ProjectionAnchor, ProjectionSourceIndex,
-    ProjectionSourceSpan, browse_projected_evidence, closed_groups, compact_metadata_message,
-    compact_policy_input, estimate_model_request_text, is_compact_binary_block, projected_messages,
-    projection_indexed_source, projection_policy_messages, projection_source_index,
-    query_projected_evidence, read_projected_evidence, search_projected_evidence,
-    select_projected_media, select_retained_media, unobserved_result_start,
+    ProjectionSourceSpan, ValidatedProjectionView, browse_projected_evidence, closed_groups,
+    compact_metadata_message, compact_policy_input, estimate_model_request_text,
+    is_compact_binary_block, projected_messages, projection_indexed_source,
+    projection_policy_messages, projection_source_index, query_projected_evidence,
+    read_projected_evidence, search_projected_evidence, select_projected_media,
+    select_retained_media, unobserved_result_start,
 };
 
 /// Read-only information supplied to the model-facing catalog, not a
@@ -79,6 +80,20 @@ pub trait ContextPolicy: Send + Sync {
         _candidates: &[NativeEpochCandidate],
     ) -> Result<Option<Value>, Error> {
         self.plan(state, context).await
+    }
+
+    /// Plan with lazy native epoch candidate construction.
+    /// Policies that check trigger thresholds before enumerating candidates can
+    /// avoid calling `load_candidates` when compaction will not run.
+    async fn plan_with_native_candidate_loader(
+        &self,
+        state: &RunState,
+        context: &RunContext,
+        load_candidates: &(dyn Fn() -> Result<Vec<NativeEpochCandidate>, Error> + Send + Sync),
+    ) -> Result<Option<Value>, Error> {
+        let candidates = load_candidates()?;
+        self.plan_with_native_candidates(state, context, &candidates)
+            .await
     }
 
     fn native_epoch_selection(&self, _plan: &Value) -> Result<Option<String>, Error> {

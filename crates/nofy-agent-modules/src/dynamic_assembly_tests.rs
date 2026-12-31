@@ -249,6 +249,7 @@ impl Fixture {
                 bindings: BTreeMap::new(),
                 max_steps: Some(8),
                 max_nodes: 8,
+                compact_description: false,
             },
             frozen: registry
                 .resolve_typed(&[
@@ -710,6 +711,120 @@ async fn published_protocol_examples_are_complete_executable_requests() {
             .invoke(
                 RunInput::new("go"),
                 RunContext::new(format!("example-{index}"), format!("example-run-{index}")),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, RunOutcome::Completed { .. }), "{result:?}");
+    }
+    assert_eq!(f.effects.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn compact_description_omits_inline_examples_and_descriptor_input_schema_provides_them() {
+    let f = Fixture::new();
+    let legacy_desc = f
+        .tools
+        .get("assemble")
+        .unwrap()
+        .definition
+        .function
+        .description
+        .as_ref()
+        .unwrap()
+        .clone();
+
+    let mut compact_reg = f.registry.clone();
+    compact_reg
+        .define(ModuleDefinition {
+            reference: r("dynamic-compact"),
+            factory: "tool.dynamic_assembly".into(),
+            config: json!({
+                "name": "assemble",
+                "bindings": {"model": "model", "tools": "tool_pack"},
+                "max_steps": 8,
+                "max_nodes": 8,
+                "compact_description": true
+            }),
+            dependencies: BTreeMap::from([
+                ("model".into(), r("model")),
+                ("tools".into(), r("tools")),
+            ]),
+        })
+        .unwrap();
+    let resolved = compact_reg.resolve(&[r("dynamic-compact")]).unwrap();
+    let ModuleInstance::ToolPack(compact_tools) = resolved.instances[&r("dynamic-compact")].clone()
+    else {
+        panic!("expected ToolPack");
+    };
+    let compact_desc = compact_tools
+        .get("assemble")
+        .unwrap()
+        .definition
+        .function
+        .description
+        .as_ref()
+        .unwrap();
+
+    // Preserves Available dependencies + Local modules delimiter while dropping verbose JSON examples.
+    assert!(compact_desc.contains("Available dependencies: "));
+    assert!(compact_desc.contains(". Local modules"));
+    assert!(!compact_desc.contains("Complete request examples:"));
+    assert!(compact_desc.contains("tool.dynamic_assembly"));
+    assert!(
+        legacy_desc.len().saturating_sub(compact_desc.len()) > 1500,
+        "expected major description reduction: legacy={} compact={}",
+        legacy_desc.len(),
+        compact_desc.len()
+    );
+
+    // Descriptor input_schema (served by nofy_schema factory="tool.dynamic_assembly")
+    // carries full executable agent and workflow examples.
+    let descriptor = DynamicAssemblyFactory.descriptor();
+    let input_schema = descriptor
+        .input_schema
+        .expect("tool.dynamic_assembly descriptor must publish input_schema");
+    let examples = input_schema["examples"]
+        .as_array()
+        .expect("input_schema must publish agent & workflow examples");
+    assert_eq!(examples.len(), 2);
+
+    let available = compact_desc
+        .split("Available dependencies: ")
+        .nth(1)
+        .unwrap()
+        .split(". Local modules")
+        .next()
+        .unwrap();
+    let choices: Vec<Value> = serde_json::from_str(available).unwrap();
+    let model_ref = &choices.iter().find(|c| c["kind"] == "model").unwrap()["reference"];
+    let pack_ref = &choices.iter().find(|c| c["kind"] == "tool_pack").unwrap()["reference"];
+
+    for (idx, example) in examples.iter().enumerate() {
+        let substituted = serde_json::to_string(example)
+            .unwrap()
+            .replace(
+                "\"<model_id>\"",
+                &serde_json::to_string(&model_ref["id"]).unwrap(),
+            )
+            .replace(
+                "\"<model_version>\"",
+                &serde_json::to_string(&model_ref["version"]).unwrap(),
+            )
+            .replace(
+                "\"<tool_pack_id>\"",
+                &serde_json::to_string(&pack_ref["id"]).unwrap(),
+            )
+            .replace(
+                "\"<tool_pack_version>\"",
+                &serde_json::to_string(&pack_ref["version"]).unwrap(),
+            );
+        let args: Value = serde_json::from_str(&substituted).unwrap();
+        f.assembly().prepare(args.clone()).unwrap();
+        let result = f
+            .parent(args)
+            .invoke(
+                RunInput::new("go"),
+                RunContext::new(format!("schema-ex-{idx}"), format!("schema-run-{idx}")),
             )
             .await
             .unwrap();

@@ -16,7 +16,7 @@ BLOCKED = {".git", "node_modules", "target", "build", "dist", "ref", "__pycache_
            "credentials.json", "state", "runs", ".env"}
 MANIFEST = "SHA256SUMS.json"
 PRESET = "presets/main-agent"
-MAIN_AGENT = {"id": "main-agent", "version": "0.3.22"}
+MAIN_AGENT = {"id": "main-agent", "version": "0.3.23"}
 
 
 def preset_registry(coordinate, path):

@@ -35,7 +35,7 @@
             "$module": "child-tools"
           }
         },
-        "digest": "b9fc546792c7017e48ca74b32cf2f9144e01a520bde2a734381636727bbeef7b",
+        "digest": "640d72881f8750ce374ead2cd4c9c25bf6a771070d4b47d262b998a105dfada0",
         "exports": {
           "tools": "tools"
         },
@@ -52,7 +52,7 @@
           }
         },
         "repository": "nofy",
-        "version": "0.2.0"
+        "version": "0.2.1"
       },
       "command": {
         "bindings": {},

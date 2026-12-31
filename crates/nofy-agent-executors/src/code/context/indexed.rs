@@ -1,7 +1,10 @@
 //! Versioned, deterministic selection and framing for an indexed context policy.
 //! The Runtime still verifies selected sources, records sampling receipts, and
 //! activates projections. The model, not this selector, writes semantic notes.
-use nofy_agent_runtime::Error;
+use nofy_agent_runtime::{
+    Error, InputPart, Message,
+    context_policy::{HistoricalScopeSpan, NativeEpochCandidate, ProjectionSourceSpan},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -15,7 +18,7 @@ fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
     value.get(key).unwrap_or(&Value::Null)
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(super) struct Parameters {
     context_window: u64,
     threshold_percent: u64,
@@ -40,27 +43,87 @@ impl Parameters {
         }
         Ok(p)
     }
+
+    pub(super) fn threshold_quarters(&self) -> u64 {
+        self.context_window * 4 * self.threshold_percent / 100
+    }
+
+    pub(super) fn matches_manual_message(&self, input: Option<&Message>) -> bool {
+        if self.manual_prefix.is_empty() {
+            return false;
+        }
+        let Some(input) = input else {
+            return false;
+        };
+        match input {
+            Message::User { content } => matching_prefix_str(content, &self.manual_prefix),
+            Message::UserParts { content } => content
+                .iter()
+                .find_map(|part| match part {
+                    InputPart::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .is_some_and(|text| matching_prefix_str(text, &self.manual_prefix)),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Deserialize)]
-struct Span {
-    start: usize,
-    end: usize,
-    quarters: u64,
-    bytes: u64,
+pub(super) struct Span {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) quarters: u64,
+    pub(super) bytes: u64,
     #[serde(default)]
-    tool_result: bool,
+    pub(super) tool_result: bool,
     #[serde(default)]
-    existing: bool,
+    pub(super) existing: bool,
+}
+impl From<&ProjectionSourceSpan> for Span {
+    fn from(span: &ProjectionSourceSpan) -> Self {
+        Self {
+            start: span.start,
+            end: span.end,
+            quarters: span.quarters,
+            bytes: span.bytes as u64,
+            tool_result: span.tool_result,
+            existing: false,
+        }
+    }
+}
+impl From<&HistoricalScopeSpan> for Span {
+    fn from(span: &HistoricalScopeSpan) -> Self {
+        Self {
+            start: span.start,
+            end: span.end,
+            quarters: span.quarters,
+            bytes: span.bytes as u64,
+            tool_result: false,
+            existing: span.existing,
+        }
+    }
 }
 #[derive(Deserialize)]
-struct Epoch {
-    operation_id: String,
-    start: usize,
-    end: usize,
-    quarters: u64,
-    bytes: u64,
-    sample_quarters: u64,
+pub(super) struct Epoch {
+    pub(super) operation_id: String,
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) quarters: u64,
+    pub(super) bytes: u64,
+    pub(super) sample_quarters: u64,
+}
+impl From<&NativeEpochCandidate> for Epoch {
+    fn from(epoch: &NativeEpochCandidate) -> Self {
+        Self {
+            operation_id: epoch.operation_id.clone(),
+            start: epoch.start,
+            end: epoch.end,
+            quarters: epoch.quarters,
+            bytes: epoch.bytes as u64,
+            sample_quarters: epoch.sample_quarters,
+        }
+    }
 }
 #[derive(Deserialize)]
 struct Index {
@@ -88,12 +151,15 @@ struct State {
 fn yes() -> bool {
     true
 }
+fn matching_prefix_str(s: &str, prefix: &str) -> bool {
+    s == prefix
+        || s.strip_prefix(prefix)
+            .is_some_and(|tail| tail.starts_with([' ', '\n', '\t']))
+}
 fn matching_prefix(content: &Value, prefix: &str) -> bool {
-    content.as_str().is_some_and(|s| {
-        s == prefix
-            || s.strip_prefix(prefix)
-                .is_some_and(|tail| tail.starts_with([' ', '\n', '\t']))
-    })
+    content
+        .as_str()
+        .is_some_and(|s| matching_prefix_str(s, prefix))
 }
 fn manual(input: &Value, prefix: &str) -> bool {
     if prefix.is_empty() {
@@ -141,16 +207,25 @@ impl Candidate {
     }
 }
 
-fn plan(input: &Value, p: &Parameters, cancel: &CancellationToken) -> Result<Value, Error> {
-    let s: State = serde_json::from_value(field(input, "state").clone()).map_err(invalid)?;
-    let turn = number(input, "retained_turn_start")?;
-    let index = s.index;
-    if turn >= index.message_count as u64 || s.pending {
-        return Ok(Value::Null);
-    }
-    let manual = s.manual_available && manual(&s.current_input, &p.manual_prefix);
-    if !manual && index.visible_quarters <= p.context_window * 4 * p.threshold_percent / 100 {
-        return Ok(Value::Null);
+pub(super) struct PlanInput<'a> {
+    pub(super) turn: u64,
+    pub(super) message_count: usize,
+    pub(super) visible_quarters: u64,
+    pub(super) visible_bytes: u64,
+    pub(super) manual: bool,
+    pub(super) spans: &'a [Span],
+    pub(super) native_candidates: &'a [Epoch],
+    pub(super) historical_spans: &'a [Span],
+    pub(super) rejected_scopes: &'a HashSet<String>,
+}
+
+pub(super) fn select_plan(
+    input: &PlanInput<'_>,
+    p: &Parameters,
+    cancel: &CancellationToken,
+) -> Result<Value, Error> {
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
     }
     let cap = p.context_window * 4 / 3;
     let mut best_q = 0;
@@ -165,10 +240,10 @@ fn plan(input: &Value, p: &Parameters, cancel: &CancellationToken) -> Result<Val
             return Ok(());
         }
         best_q = c.quarters;
-        let mut selected = json!({"active":true,"tool_result":tool_result,"start":c.start,"keep":c.end,"turn":turn,
-            "length":index.message_count,"source_tokens":c.quarters.div_ceil(4),"source_quarters":c.quarters,
-            "source_bytes":c.bytes,"before_bytes":index.visible_bytes,"before_tokens":index.visible_quarters.div_ceil(4),
-            "before_quarters":index.visible_quarters,"manual":manual});
+        let mut selected = json!({"active":true,"tool_result":tool_result,"start":c.start,"keep":c.end,"turn":input.turn,
+            "length":input.message_count,"source_tokens":c.quarters.div_ceil(4),"source_quarters":c.quarters,
+            "source_bytes":c.bytes,"before_bytes":input.visible_bytes,"before_tokens":input.visible_quarters.div_ceil(4),
+            "before_quarters":input.visible_quarters,"manual":input.manual});
         let map = selected
             .as_object_mut()
             .ok_or_else(|| invalid("candidate object"))?;
@@ -184,15 +259,15 @@ fn plan(input: &Value, p: &Parameters, cancel: &CancellationToken) -> Result<Val
 
     // Original greedy groups, including the barriers around native tool results.
     let mut i = 0;
-    while i < index.spans.len() {
+    while i < input.spans.len() {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let span = index.spans.get(i).ok_or_else(|| invalid("span index"))?;
+        let span = input.spans.get(i).ok_or_else(|| invalid("span index"))?;
         let mut c = Candidate::from(span);
         i += 1;
         if !span.tool_result {
-            while let Some(next) = index.spans.get(i) {
+            while let Some(next) = input.spans.get(i) {
                 if cancel.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
@@ -217,7 +292,7 @@ fn plan(input: &Value, p: &Parameters, cancel: &CancellationToken) -> Result<Val
             )?;
         }
     }
-    for epoch in &s.native_candidates {
+    for epoch in input.native_candidates {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -238,7 +313,7 @@ fn plan(input: &Value, p: &Parameters, cancel: &CancellationToken) -> Result<Val
     }
     // Maximal contiguous window for each start, precisely the old left-to-right
     // choice and strict tie-breaking. Two pointers avoid repeated rescanning.
-    let scopes = &s.historical_spans;
+    let scopes = input.historical_spans;
     let mut right = 0;
     let mut window = Candidate::default();
     for (left, first) in scopes.iter().enumerate() {
@@ -263,7 +338,7 @@ fn plan(input: &Value, p: &Parameters, cancel: &CancellationToken) -> Result<Val
                 right += 1;
             }
             let redundant = first.existing && right == left + 1;
-            let rejected = s
+            let rejected = input
                 .rejected_scopes
                 .contains(&format!("scope:{}:{}", window.start, window.end));
             if !(redundant || rejected) {
@@ -279,7 +354,38 @@ fn plan(input: &Value, p: &Parameters, cancel: &CancellationToken) -> Result<Val
             .checked_sub(first.bytes)
             .ok_or_else(|| invalid("window bytes underflow"))?;
     }
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     Ok(best)
+}
+
+fn plan(input: &Value, p: &Parameters, cancel: &CancellationToken) -> Result<Value, Error> {
+    let s: State = serde_json::from_value(field(input, "state").clone()).map_err(invalid)?;
+    let turn = number(input, "retained_turn_start")?;
+    let index = s.index;
+    if turn >= index.message_count as u64 || s.pending {
+        return Ok(Value::Null);
+    }
+    let manual = s.manual_available && manual(&s.current_input, &p.manual_prefix);
+    if !manual && index.visible_quarters <= p.threshold_quarters() {
+        return Ok(Value::Null);
+    }
+    select_plan(
+        &PlanInput {
+            turn,
+            message_count: index.message_count,
+            visible_quarters: index.visible_quarters,
+            visible_bytes: index.visible_bytes,
+            manual,
+            spans: &index.spans,
+            native_candidates: &s.native_candidates,
+            historical_spans: &s.historical_spans,
+            rejected_scopes: &s.rejected_scopes,
+        },
+        p,
+        cancel,
+    )
 }
 
 fn number(v: &Value, key: &str) -> Result<u64, Error> {

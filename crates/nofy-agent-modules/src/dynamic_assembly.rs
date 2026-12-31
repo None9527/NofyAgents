@@ -30,6 +30,34 @@ fn steps() -> Option<usize> {
 fn nodes() -> usize {
     64
 }
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn assemble_request_schema() -> Value {
+    json!({"type":"object","additionalProperties":false,"required":["kind","document"],"properties":{"kind":{"enum":["agent","workflow"]},"document":{"type":"object"},"prompt":{"type":"string","maxLength":65536},"input":{}},"oneOf":[
+        {"type":"object","additionalProperties":false,"required":["kind","document","prompt"],"properties":{"kind":{"const":"agent"},"document":{"type":"object"},"prompt":{"type":"string","maxLength":65536}}},
+        {"type":"object","additionalProperties":false,"required":["kind","document","input"],"properties":{"kind":{"const":"workflow"},"document":{"type":"object"},"input":{}}}
+    ]})
+}
+
+fn assemble_descriptor_input_schema() -> Value {
+    let prompt_ref = ModuleRef::new("instructions", "1");
+    let model_ref = ModuleRef::new("<model_id>", "<model_version>");
+    let pack_ref = ModuleRef::new("<tool_pack_id>", "<tool_pack_version>");
+    let modules = json!([{"reference":prompt_ref,"factory":"prompt.static","config":{"text":"Specialist instructions"}}]);
+    let agent = json!({"name":"specialist","model":model_ref,"prompt":prompt_ref,"tool_packs":[pack_ref],"settings":{"max_steps":null,"model":{}}});
+    let agent_example = json!({"kind":"agent","prompt":"Task to execute","document":{"modules":modules,"agent":agent}});
+    let flow_ref = ModuleRef::new("flow", "1");
+    let agent_ref = ModuleRef::new("specialist", "1");
+    let workflow_example = json!({"kind":"workflow","input":"Task to execute","document":{"modules":modules,"agents":[{"reference":agent_ref,"definition":agent}],"tool_runtimes":[],"entry":flow_ref,"host":{"name":"host"},"workflows":[{"reference":flow_ref,"input_schema":{"type":"string"},"output_schema":{},"nodes":[{"id":"prepare","action":{"kind":"transform"},"input":{"from":"input"}},{"id":"execute","needs":["prepare"],"action":{"kind":"agent","agent":agent_ref},"input":{"from":"node","node":"prepare"}}],"output":{"from":"node","node":"execute"}}]}});
+    let mut schema = assemble_request_schema();
+    if let Some(obj) = schema.as_object_mut() {
+        obj.insert("description".into(), json!("Complete request examples and wiring guide for tool.dynamic_assembly. Replace <model_id>/<model_version> and <tool_pack_id>/<tool_pack_version> with exact references from assemble's Available dependencies. Workflow agents are {reference,definition} entries (definition uses the agent example); Agent nodes use action={kind:agent,agent:reference} and a prompt STRING input. Tool runtimes are {reference,definition:{name,tool_packs}}; Tool nodes use action={kind:tool,runtime:reference,tool:name}. Add needs edges before reading another node output; inputs support from=literal (value), input (pointer), node (node,pointer), object (fields), array (items)."));
+        obj.insert("examples".into(), json!([agent_example, workflow_example]));
+    }
+    schema
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,6 +68,8 @@ struct Config {
     max_steps: Option<usize>,
     #[serde(default = "nodes")]
     max_nodes: usize,
+    #[serde(default, skip_serializing_if = "is_false")]
+    compact_description: bool,
 }
 fn config(value: &Value) -> Result<Config, Error> {
     nofy_agent_runtime::settings::validate_json_value(
@@ -58,8 +88,9 @@ impl ModuleFactory for DynamicAssemblyFactory {
                 "name":{"type":"string","minLength":1,"maxLength":128},
                 "bindings":{"type":"object","minProperties":1,"maxProperties":128,"additionalProperties":{"enum":["model","tool_pack","prompt"]}},
                 "max_steps":{"type":["integer","null"],"minimum":1,"maximum":256},
-                "max_nodes":{"type":"integer","minimum":1,"maximum":128}}}),
-            input_schema: None,
+                "max_nodes":{"type":"integer","minimum":1,"maximum":128},
+                "compact_description":{"type":"boolean"}}}),
+            input_schema: Some(assemble_descriptor_input_schema()),
             output_schema: None,
             dependencies: Default::default(),
             required_capabilities: Default::default(),
@@ -121,50 +152,59 @@ impl ModuleFactory for DynamicAssemblyFactory {
             .iter()
             .map(|(reference, kind)| json!({"reference":reference,"kind":kind}))
             .collect::<Vec<_>>();
-        let description = format!(
-            "Compile and execute a model-authored AgentDocument or WorkflowDocument. Available dependencies: {}. Local modules may only use prompt.static with no dependencies. Agents may select these models, prompts and tool packs, literal prompts and model settings; no bindings, permissions, checkpointers, scope identity, or other authority changes. Limits: {} steps/agent, {} total workflow nodes, 16 agents, 16 tool runtimes, 8 workflows, parallelism <=8. Dynamic Human nodes and pause-on-error are unsupported. Re-enter exactly the same arguments on resume. Workflow input is wrapped automatically.",
-            json!(choices),
-            config.max_steps.map_or_else(
-                || "no fixed limit (shared task authority)".into(),
-                |n| n.to_string()
-            ),
-            config.max_nodes
-        );
-        let prompt_ref = ModuleRef::new("instructions", "1");
-        let agent_example = allowed
-            .iter()
-            .find(|(_, kind)| **kind == ModuleKind::Model)
-            .map(|(model, _)| {
-                let packs = allowed
-                    .iter()
-                    .filter(|(_, kind)| **kind == ModuleKind::ToolPack)
-                    .map(|(reference, _)| reference)
-                    .collect::<Vec<_>>();
-                let modules = json!([{"reference":prompt_ref,"factory":"prompt.static","config":{"text":"Specialist instructions"}}]);
-                let agent = json!({"name":"specialist","model":model,"prompt":prompt_ref,"tool_packs":packs,"settings":{"max_steps":config.max_steps,"model":{}}});
-                let example = json!({"kind":"agent","prompt":"Task to execute","document":{"modules":modules,"agent":agent}});
-                (example, modules, agent)
-            });
-        let flow_ref = ModuleRef::new("flow", "1");
-        let workflow_example = json!({"kind":"workflow","input":{"task":"work"},"document":{"modules":[],"agents":[],"tool_runtimes":[],"entry":flow_ref,"host":{"name":"host"},"workflows":[{"reference":flow_ref,"input_schema":{},"output_schema":{},"nodes":[{"id":"copy","action":{"kind":"transform"},"input":{"from":"input"}}],"output":{"from":"node","node":"copy"}}]}});
-        let workflow_example = if let Some((_, modules, agent)) = &agent_example {
-            let agent_ref = ModuleRef::new("specialist", "1");
-            json!({"kind":"workflow","input":"Task to execute","document":{"modules":modules,"agents":[{"reference":agent_ref,"definition":agent}],"tool_runtimes":[],"entry":flow_ref,"host":{"name":"host"},"workflows":[{"reference":flow_ref,"input_schema":{"type":"string"},"output_schema":{},"nodes":[{"id":"prepare","action":{"kind":"transform"},"input":{"from":"input"}},{"id":"execute","needs":["prepare"],"action":{"kind":"agent","agent":agent_ref},"input":{"from":"node","node":"prepare"}}],"output":{"from":"node","node":"execute"}}]}})
+        let description = if config.compact_description {
+            format!(
+                "Compile and execute a model-authored AgentDocument or WorkflowDocument. Available dependencies: {}. Local modules may only use prompt.static with no dependencies; no bindings, permissions, checkpointers, scope identity, or authority changes. Limits: {} steps/agent, {} total workflow nodes, 16 agents/runtimes, 8 workflows, parallelism <=8. Dynamic Human nodes and pause-on-error are unsupported; re-enter identical arguments on resume. Inspect `nofy_schema` with `factory: \"tool.dynamic_assembly\"` for complete agent/workflow JSON examples and node wiring rules.",
+                json!(choices),
+                config.max_steps.map_or_else(
+                    || "no fixed limit (shared task authority)".into(),
+                    |n| n.to_string()
+                ),
+                config.max_nodes
+            )
         } else {
-            workflow_example
+            let description = format!(
+                "Compile and execute a model-authored AgentDocument or WorkflowDocument. Available dependencies: {}. Local modules may only use prompt.static with no dependencies. Agents may select these models, prompts and tool packs, literal prompts and model settings; no bindings, permissions, checkpointers, scope identity, or other authority changes. Limits: {} steps/agent, {} total workflow nodes, 16 agents, 16 tool runtimes, 8 workflows, parallelism <=8. Dynamic Human nodes and pause-on-error are unsupported. Re-enter exactly the same arguments on resume. Workflow input is wrapped automatically.",
+                json!(choices),
+                config.max_steps.map_or_else(
+                    || "no fixed limit (shared task authority)".into(),
+                    |n| n.to_string()
+                ),
+                config.max_nodes
+            );
+            let prompt_ref = ModuleRef::new("instructions", "1");
+            let agent_example = allowed
+                .iter()
+                .find(|(_, kind)| **kind == ModuleKind::Model)
+                .map(|(model, _)| {
+                    let packs = allowed
+                        .iter()
+                        .filter(|(_, kind)| **kind == ModuleKind::ToolPack)
+                        .map(|(reference, _)| reference)
+                        .collect::<Vec<_>>();
+                    let modules = json!([{"reference":prompt_ref,"factory":"prompt.static","config":{"text":"Specialist instructions"}}]);
+                    let agent = json!({"name":"specialist","model":model,"prompt":prompt_ref,"tool_packs":packs,"settings":{"max_steps":config.max_steps,"model":{}}});
+                    let example = json!({"kind":"agent","prompt":"Task to execute","document":{"modules":modules,"agent":agent}});
+                    (example, modules, agent)
+                });
+            let flow_ref = ModuleRef::new("flow", "1");
+            let workflow_example = json!({"kind":"workflow","input":{"task":"work"},"document":{"modules":[],"agents":[],"tool_runtimes":[],"entry":flow_ref,"host":{"name":"host"},"workflows":[{"reference":flow_ref,"input_schema":{},"output_schema":{},"nodes":[{"id":"copy","action":{"kind":"transform"},"input":{"from":"input"}}],"output":{"from":"node","node":"copy"}}]}});
+            let workflow_example = if let Some((_, modules, agent)) = &agent_example {
+                let agent_ref = ModuleRef::new("specialist", "1");
+                json!({"kind":"workflow","input":"Task to execute","document":{"modules":modules,"agents":[{"reference":agent_ref,"definition":agent}],"tool_runtimes":[],"entry":flow_ref,"host":{"name":"host"},"workflows":[{"reference":flow_ref,"input_schema":{"type":"string"},"output_schema":{},"nodes":[{"id":"prepare","action":{"kind":"transform"},"input":{"from":"input"}},{"id":"execute","needs":["prepare"],"action":{"kind":"agent","agent":agent_ref},"input":{"from":"node","node":"prepare"}}],"output":{"from":"node","node":"execute"}}]}})
+            } else {
+                workflow_example
+            };
+            format!(
+                "{description} Complete request examples: agent={}; workflow={}. Workflow agents are {{reference,definition}} entries (definition uses the agent example); Agent nodes use action={{kind:agent,agent:reference}} and a prompt STRING input. Tool runtimes are {{reference,definition:{{name,tool_packs}}}}; Tool nodes use action={{kind:tool,runtime:reference,tool:name}}. Add needs edges before reading another node output; inputs support from=literal (value), input (pointer), node (node,pointer), object (fields), array (items).",
+                agent_example.map_or_else(
+                    || "unavailable (no allowed model)".into(),
+                    |(v, _, _)| v.to_string()
+                ),
+                workflow_example
+            )
         };
-        let description = format!(
-            "{description} Complete request examples: agent={}; workflow={}. Workflow agents are {{reference,definition}} entries (definition uses the agent example); Agent nodes use action={{kind:agent,agent:reference}} and a prompt STRING input. Tool runtimes are {{reference,definition:{{name,tool_packs}}}}; Tool nodes use action={{kind:tool,runtime:reference,tool:name}}. Add needs edges before reading another node output; inputs support from=literal (value), input (pointer), node (node,pointer), object (fields), array (items).",
-            agent_example.map_or_else(
-                || "unavailable (no allowed model)".into(),
-                |(v, _, _)| v.to_string()
-            ),
-            workflow_example
-        );
-        let schema = json!({"type":"object","additionalProperties":false,"required":["kind","document"],"properties":{"kind":{"enum":["agent","workflow"]},"document":{"type":"object"},"prompt":{"type":"string","maxLength":65536},"input":{}},"oneOf":[
-            {"type":"object","additionalProperties":false,"required":["kind","document","prompt"],"properties":{"kind":{"const":"agent"},"document":{"type":"object"},"prompt":{"type":"string","maxLength":65536}}},
-            {"type":"object","additionalProperties":false,"required":["kind","document","input"],"properties":{"kind":{"const":"workflow"},"document":{"type":"object"},"input":{}}}
-        ]});
+        let schema = assemble_request_schema();
         let dispatch = Arc::new(Assembly {
             config: config.clone(),
             registry,

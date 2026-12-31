@@ -582,6 +582,23 @@ impl AgentHost<'_> {
                             }),
                     ),
                 );
+                let exposed = crate::policy::exposed_tools(&self.context, &self.agent.policies);
+                let advertised: std::collections::BTreeSet<String> = self
+                    .tools
+                    .names()
+                    .into_iter()
+                    .filter(|name| {
+                        exposed(name)
+                            && self.tools.get(name).is_some_and(|entry| {
+                                entry
+                                    .dispatch
+                                    .should_advertise(&catalog_context.capabilities)
+                            })
+                    })
+                    .collect();
+                catalog_context
+                    .capabilities
+                    .insert(crate::tools::AdvertisedTools(advertised));
                 let mut request = ModelRequest {
                     messages: self.state.projected_messages()?,
                     tools: self.tools.scoped_definitions(&catalog_context),

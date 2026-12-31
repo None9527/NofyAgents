@@ -24,6 +24,7 @@ const TOKEN: &str = "omni-fixture-administrator-token-00000001";
 #[derive(Default)]
 struct Evidence {
     archive_mode: bool,
+    capture_only: bool,
     experience_mode: bool,
     native_mode: bool,
     native_route_changed: AtomicBool,
@@ -212,6 +213,12 @@ impl Model for FixtureModel {
     ) -> Result<ModelResponse, Error> {
         self.0.models.fetch_add(1, Ordering::SeqCst);
         self.0.requests.lock().unwrap().push(request.clone());
+        if self.0.capture_only {
+            return Ok(ModelResponse {
+                output: "captured".into(),
+                ..Default::default()
+            });
+        }
         if self.0.experience_mode {
             let advertised = request
                 .tools
@@ -933,6 +940,12 @@ impl Model for AssemblyModel {
     ) -> Result<ModelResponse, Error> {
         self.0.models.fetch_add(1, Ordering::SeqCst);
         self.0.requests.lock().unwrap().push(request.clone());
+        if self.0.capture_only {
+            return Ok(ModelResponse {
+                output: "captured".into(),
+                ..Default::default()
+            });
+        }
         let Some(assembly) = request.tools.iter().find(|t| t.function.name == "assemble") else {
             return Ok(if result(&request, "effect").is_none() {
                 call("effect", "count_effect", json!({}))
@@ -1303,5 +1316,213 @@ fn canonical_main_uses_task_local_experience_module_without_extra_learner() {
         assert_eq!(evidence.effects.load(Ordering::SeqCst),2);
         assert_eq!(evidence.models.load(Ordering::SeqCst),6);
         assert_eq!(state.messages.iter().filter(|m|matches!(m,Message::Tool {is_error:true,..})).count(),0);
+    });
+}
+
+#[test]
+fn main_agent_tier_b_tool_catalog_eliminates_duplication_without_hiding_tools() {
+    runtime().block_on(async {
+        for (label, with_workspace) in [
+            ("default_no_workspace", false),
+            ("workspace_and_command_enabled", true),
+        ] {
+            let evidence = Arc::new(Evidence {
+                capture_only: true,
+                ..Default::default()
+            });
+            let registry = registry(evidence.clone());
+            let kinds = kinds(&registry);
+            let mut source = omni_source(&registry, false, false, None);
+            let temp = tempfile::tempdir().unwrap();
+            if with_workspace {
+                let workspace_dir = temp.path().join("workspace");
+                std::fs::create_dir_all(&workspace_dir).unwrap();
+                let env_cfg = json!({
+                    "executable": "/usr/bin/python3",
+                    "prefix_args": ["-s", "-B"],
+                    "env": {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+                    "paths": [{"path": "/usr", "execute": true}]
+                });
+                let configure: PatchOp = serde_json::from_value(json!({
+                    "op": "configure",
+                    "agent": "main",
+                    "settings": {
+                        "workspace_enabled": true,
+                        "command_enabled": true,
+                        "command_isolation": "namespace",
+                        "workspace": workspace_dir,
+                        "workspace_environment": env_cfg,
+                        "command_environment": env_cfg
+                    }
+                }))
+                .unwrap();
+                patch(&mut source, &[configure], &kinds, |_, _, _| {
+                    unreachable!("no package resolution")
+                })
+                .unwrap();
+            }
+            let document = system(&source, &registry);
+            let host = open_host(&temp.path().join("state"), registry.clone()).await;
+            let server = serve(&host).await;
+            let release = post(
+                &server,
+                "/api/v1/releases/deploy",
+                json!({"mode": "publish", "source": {"document": document.clone()}}),
+            )
+            .await["release"]
+                .clone();
+            post(
+                &server,
+                "/api/v1/runs",
+                json!({
+                    "run_id": format!("measure-{label}"),
+                    "thread_id": format!("measure-thread-{label}"),
+                    "system": document["name"],
+                    "release": release,
+                    "program": "main",
+                    "text": "hello",
+                    "attachments": []
+                }),
+            )
+            .await;
+            let supervisor = RunSupervisor::new(host.store().unwrap().clone());
+            let execution_registry = prepared_registry(&host, &document);
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(45),
+                supervisor.execute_submitted(&execution_registry, &format!("measure-{label}")),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(matches!(outcome, Some(RunOutcome::Completed { .. })));
+
+            let requests = evidence.requests.lock().unwrap();
+            let req = requests.first().expect("captured initial model request");
+            let prompt_bytes = match req.messages.first() {
+                Some(Message::System { content }) => content.len(),
+                other => panic!("expected initial system prompt message, got {other:?}"),
+            };
+            let tools_json = serde_json::to_string(&req.tools).unwrap();
+            let mut names: Vec<&str> = req
+                .tools
+                .iter()
+                .map(|t| t.function.name.as_str())
+                .collect();
+            names.sort_unstable();
+
+            let expected_default = vec![
+                "agent_messages",
+                "ask_user",
+                "assemble",
+                "nofy_package_init",
+                "nofy_package_list",
+                "nofy_run_control",
+                "nofy_run_input",
+                "nofy_run_inspect",
+                "nofy_run_list",
+                "nofy_run_start",
+                "nofy_run_wait",
+                "nofy_schema",
+                "task",
+            ];
+            let mut expected = expected_default;
+            if with_workspace {
+                expected.extend([
+                    "edit_file",
+                    "list_files",
+                    "make_directory",
+                    "read_file",
+                    "run_command",
+                    "search_files",
+                    "write_file",
+                ]);
+                expected.sort_unstable();
+            }
+            assert_eq!(names, expected, "{label}: no tools may be hidden");
+
+            let assemble = req
+                .tools
+                .iter()
+                .find(|t| t.function.name == "assemble")
+                .unwrap();
+            let assemble_desc = assemble.function.description.as_deref().unwrap();
+            assert!(assemble_desc.contains("Available dependencies: "));
+            assert!(assemble_desc.contains(". Local modules"));
+            assert!(assemble_desc.contains("nofy_schema"));
+            assert!(assemble_desc.contains("tool.dynamic_assembly"));
+            assert!(!assemble_desc.contains("Example workflow"));
+            assert!(!assemble_desc.contains("Example agent"));
+
+            let run_start = req
+                .tools
+                .iter()
+                .find(|t| t.function.name == "nofy_run_start")
+                .unwrap();
+            assert!(
+                run_start.function.parameters.get("allOf").is_none(),
+                "{label}: nofy_run_start must not duplicate already-advertised attached target schemas: {}",
+                run_start.function.parameters
+            );
+            assert!(
+                run_start.function.parameters["properties"]["arguments"]
+                    .get("properties")
+                    .is_none(),
+                "{label}: nofy_run_start arguments must stay generic when all attached targets are advertised top-level"
+            );
+
+            let run_control = req
+                .tools
+                .iter()
+                .find(|t| t.function.name == "nofy_run_control")
+                .unwrap();
+            assert_eq!(
+                run_control.function.parameters["properties"]["action"]["enum"],
+                json!(["cancel", "resume", "retry_model"])
+            );
+            for operator_only in [
+                "approval_id",
+                "allow",
+                "gate_id",
+                "limits",
+                "reconcile_kind",
+                "value",
+            ] {
+                assert!(
+                    run_control.function.parameters["properties"]
+                        .get(operator_only)
+                        .is_none(),
+                    "{label}: operator-only field `{operator_only}` should not be advertised in-process"
+                );
+            }
+
+            let assemble_json = serde_json::to_string(assemble).unwrap();
+            let run_start_json = serde_json::to_string(run_start).unwrap();
+            let run_control_json = serde_json::to_string(run_control).unwrap();
+            assert!(
+                prompt_bytes < 4_000,
+                "{label}: prompt unexpectedly bloated to {prompt_bytes} bytes"
+            );
+            assert!(
+                assemble_json.len() < 2_000,
+                "{label}: assemble unexpectedly bloated to {} bytes",
+                assemble_json.len()
+            );
+            assert!(
+                run_start_json.len() < 1_000,
+                "{label}: nofy_run_start unexpectedly bloated to {} bytes",
+                run_start_json.len()
+            );
+            assert!(
+                run_control_json.len() < 650,
+                "{label}: nofy_run_control unexpectedly bloated to {} bytes",
+                run_control_json.len()
+            );
+            let tool_budget = if with_workspace { 14_500 } else { 9_500 };
+            assert!(
+                tools_json.len() < tool_budget,
+                "{label}: tool catalog unexpectedly bloated to {} bytes (budget {tool_budget})",
+                tools_json.len()
+            );
+        }
     });
 }

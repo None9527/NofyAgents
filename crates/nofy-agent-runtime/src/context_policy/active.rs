@@ -103,6 +103,18 @@ fn visible_tool_content(content: &serde_json::Value) -> Option<serde_json::Value
     Some(content.clone())
 }
 
+pub(super) fn is_visible_source_message(message: &Message) -> bool {
+    match message {
+        Message::Assistant { .. } => true,
+        Message::Tool { content, .. } => content
+            .as_object()
+            .and_then(|map| tool_projection_blocks(map).1)
+            .filter(|blocks| !blocks.is_empty())
+            .is_none_or(|blocks| blocks_are_projectable(blocks)),
+        _ => false,
+    }
+}
+
 pub(super) fn visible_source_message(message: &Message) -> Option<Message> {
     match message {
         Message::Tool {
@@ -553,13 +565,281 @@ pub struct ProjectionSourceIndex {
     pub spans: Vec<ProjectionSourceSpan>,
 }
 
-fn text_size(message: &Message) -> Result<(u64, usize), Error> {
-    let encoded = serde_json::to_string(message).map_err(|error| invalid(&error.to_string()))?;
-    let quarters = encoded.chars().fold(0u64, |n, ch| {
-        n.saturating_add(if ch.is_ascii() { 1 } else { 6 })
-    });
+struct JsonSizeCounter {
+    quarters: u64,
+    bytes: usize,
+}
+
+impl std::io::Write for JsonSizeCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.bytes = self.bytes.saturating_add(buf.len());
+        let mut chunks = buf.chunks_exact(8);
+        for chunk in &mut chunks {
+            if let Ok(arr) = <[u8; 8]>::try_from(chunk)
+                && (u64::from_ne_bytes(arr) & 0x8080_8080_8080_8080) == 0
+            {
+                self.quarters = self.quarters.saturating_add(8);
+                continue;
+            }
+            for &b in chunk {
+                if b < 0x80 {
+                    self.quarters = self.quarters.saturating_add(1);
+                } else if b >= 0xC0 {
+                    self.quarters = self.quarters.saturating_add(6);
+                }
+            }
+        }
+        for &b in chunks.remainder() {
+            if b < 0x80 {
+                self.quarters = self.quarters.saturating_add(1);
+            } else if b >= 0xC0 {
+                self.quarters = self.quarters.saturating_add(6);
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[inline]
+fn account_json_str_byte(b: u8, quarters: &mut u64, bytes: &mut usize) {
+    if b < 0x80 {
+        if b >= 0x20 && b != b'"' && b != b'\\' {
+            *quarters = quarters.saturating_add(1);
+        } else if matches!(b, b'"' | b'\\' | 0x08 | 0x09 | 0x0A | 0x0C | 0x0D) {
+            *bytes = bytes.saturating_add(1);
+            *quarters = quarters.saturating_add(2);
+        } else {
+            *bytes = bytes.saturating_add(5);
+            *quarters = quarters.saturating_add(6);
+        }
+    } else if b >= 0xC0 {
+        *quarters = quarters.saturating_add(6);
+    }
+}
+
+/// Exact byte length and quarter count of `serde_json::to_string(s)` without allocating.
+fn json_string_size(s: &str) -> (u64, usize) {
+    let raw = s.as_bytes();
+    let mut bytes = raw.len().saturating_add(2);
+    let mut quarters = 2u64;
+    let mut chunks = raw.chunks_exact(8);
+    for chunk in &mut chunks {
+        if let Ok(arr) = <[u8; 8]>::try_from(chunk) {
+            let word = u64::from_ne_bytes(arr);
+            let has_non_ascii = word & 0x8080_8080_8080_8080;
+            let has_ctrl = word.wrapping_sub(0x2020_2020_2020_2020) & !word & 0x8080_8080_8080_8080;
+            let qx = word ^ 0x2222_2222_2222_2222;
+            let has_quote = qx.wrapping_sub(0x0101_0101_0101_0101) & !qx & 0x8080_8080_8080_8080;
+            let bx = word ^ 0x5C5C_5C5C_5C5C_5C5C;
+            let has_backslash =
+                bx.wrapping_sub(0x0101_0101_0101_0101) & !bx & 0x8080_8080_8080_8080;
+            if (has_non_ascii | has_ctrl | has_quote | has_backslash) == 0 {
+                quarters = quarters.saturating_add(8);
+                continue;
+            }
+        }
+        for &b in chunk {
+            account_json_str_byte(b, &mut quarters, &mut bytes);
+        }
+    }
+    for &b in chunks.remainder() {
+        account_json_str_byte(b, &mut quarters, &mut bytes);
+    }
+    (quarters, bytes)
+}
+
+fn serialize_size<T: Serialize>(value: &T) -> Result<(u64, usize), Error> {
+    let mut counter = JsonSizeCounter {
+        quarters: 0,
+        bytes: 0,
+    };
+    serde_json::to_writer(&mut counter, value).map_err(|error| invalid(&error.to_string()))?;
+    Ok((counter.quarters, counter.bytes))
+}
+
+#[derive(Serialize)]
+struct BorrowedToolMessage<'a, C: Serialize> {
+    role: &'static str,
+    call_id: &'a str,
+    content: C,
+    is_error: bool,
+}
+
+#[derive(Serialize)]
+struct TypedModelOutput<'a> {
+    model_output: &'a [serde_json::Value],
+}
+
+#[derive(Serialize)]
+struct UntypedToolBlocks<'a> {
+    content: &'a [serde_json::Value],
+    #[serde(rename = "structuredContent")]
+    structured_content: Option<&'a serde_json::Value>,
+}
+
+#[derive(Serialize)]
+struct StructuredOnly<'a> {
+    #[serde(rename = "structuredContent")]
+    structured_content: &'a serde_json::Value,
+}
+
+#[derive(Serialize)]
+struct BorrowedUserParts<'a> {
+    role: &'static str,
+    content: Vec<&'a crate::InputPart>,
+}
+
+pub(super) fn text_size(message: &Message) -> Result<(u64, usize), Error> {
+    let (quarters, bytes) = match message {
+        Message::System { content } => {
+            // {"role":"system","content":...} -> 28 ASCII wrapper bytes
+            let (q, b) = json_string_size(content);
+            (q.saturating_add(28), b.saturating_add(28))
+        }
+        Message::User { content } => {
+            // {"role":"user","content":...} -> 26 ASCII wrapper bytes
+            let (q, b) = json_string_size(content);
+            (q.saturating_add(26), b.saturating_add(26))
+        }
+        Message::Assistant {
+            content,
+            tool_calls,
+        } if tool_calls.is_empty() => {
+            // {"role":"assistant","content":...,"tool_calls":[]} -> 47 ASCII wrapper bytes
+            let (q, b) = json_string_size(content);
+            (q.saturating_add(47), b.saturating_add(47))
+        }
+        _ => serialize_size(message)?,
+    };
     // Include a conservative separator between model-visible messages.
-    Ok((quarters.saturating_add(2), encoded.len().saturating_add(2)))
+    Ok((quarters.saturating_add(2), bytes.saturating_add(2)))
+}
+
+fn visible_tool_message_size(
+    call_id: &str,
+    content: &serde_json::Value,
+    is_error: bool,
+    use_non_text_placeholder: bool,
+) -> Result<(u64, usize), Error> {
+    let (quarters, bytes) = if let Some(map) = content.as_object() {
+        let (typed, blocks) = tool_projection_blocks(map);
+        if let Some(blocks) = blocks.filter(|blocks| !blocks.is_empty()) {
+            if !blocks_are_projectable(blocks) {
+                if use_non_text_placeholder {
+                    serialize_size(&BorrowedToolMessage {
+                        role: "tool",
+                        call_id,
+                        content: "[non-text media; provider-specific cost]",
+                        is_error,
+                    })?
+                } else {
+                    serialize_size(&BorrowedToolMessage {
+                        role: "tool",
+                        call_id,
+                        content,
+                        is_error,
+                    })?
+                }
+            } else if typed {
+                serialize_size(&BorrowedToolMessage {
+                    role: "tool",
+                    call_id,
+                    content: TypedModelOutput {
+                        model_output: blocks,
+                    },
+                    is_error,
+                })?
+            } else {
+                serialize_size(&BorrowedToolMessage {
+                    role: "tool",
+                    call_id,
+                    content: UntypedToolBlocks {
+                        content: blocks,
+                        structured_content: map.get("structuredContent"),
+                    },
+                    is_error,
+                })?
+            }
+        } else if typed {
+            serialize_size(&BorrowedToolMessage {
+                role: "tool",
+                call_id,
+                content: map.get("value"),
+                is_error,
+            })?
+        } else if let Some(structured) = map
+            .get("structuredContent")
+            .filter(|value| !value.is_null())
+        {
+            serialize_size(&BorrowedToolMessage {
+                role: "tool",
+                call_id,
+                content: StructuredOnly {
+                    structured_content: structured,
+                },
+                is_error,
+            })?
+        } else {
+            serialize_size(&BorrowedToolMessage {
+                role: "tool",
+                call_id,
+                content,
+                is_error,
+            })?
+        }
+    } else {
+        serialize_size(&BorrowedToolMessage {
+            role: "tool",
+            call_id,
+            content,
+            is_error,
+        })?
+    };
+    Ok((quarters.saturating_add(2), bytes.saturating_add(2)))
+}
+
+fn visible_model_message_size(message: &Message) -> Result<(u64, usize), Error> {
+    match message {
+        Message::Tool {
+            call_id,
+            content,
+            is_error,
+        } => visible_tool_message_size(call_id, content, *is_error, true),
+        Message::UserParts { content } => {
+            if content
+                .iter()
+                .all(|p| matches!(p, crate::InputPart::Text { .. }))
+            {
+                text_size(message)
+            } else {
+                let text_only: Vec<_> = content
+                    .iter()
+                    .filter(|p| matches!(p, crate::InputPart::Text { .. }))
+                    .collect();
+                let (quarters, bytes) = serialize_size(&BorrowedUserParts {
+                    role: "user_parts",
+                    content: text_only,
+                })?;
+                Ok((quarters.saturating_add(2), bytes.saturating_add(2)))
+            }
+        }
+        _ => text_size(message),
+    }
+}
+
+pub(super) fn visible_or_raw_text_size(message: &Message) -> Result<(u64, usize), Error> {
+    match message {
+        Message::Tool {
+            call_id,
+            content,
+            is_error,
+        } => visible_tool_message_size(call_id, content, *is_error, false),
+        _ => text_size(message),
+    }
 }
 
 pub(super) fn visible_size(messages: &[Message]) -> Result<(u64, usize), Error> {
@@ -638,87 +918,196 @@ pub fn unobserved_result_start(state: &RunState) -> Option<usize> {
         .then_some(start)
 }
 
+/// Validated projected-view metadata for proof-preserving lazy candidate indexing.
+///
+/// Constructing this validates every committed active projection, native epoch
+/// projection, and historical working scope (`projection_ranges`), and computes
+/// exact model-visible text sizing once — without cloning the transcript or
+/// enumerating atomic/historical candidates until a compaction trigger fires.
+pub struct ValidatedProjectionView {
+    message_count: usize,
+    visible_quarters: u64,
+    visible_bytes: usize,
+    ranges: Vec<(usize, usize, Message)>,
+    uncovered_sizes: Vec<Option<(u64, usize)>>,
+    range_sizes: Vec<(u64, usize)>,
+}
+
+impl ValidatedProjectionView {
+    /// Validate all committed projection/epoch/scope proofs without measuring
+    /// transcript text (used when a policy exits early on `pending` or turn bounds).
+    pub fn validate_only(state: &RunState) -> Result<(), Error> {
+        let ranges = projection_ranges(state)?;
+        let mut cursor = 0usize;
+        for (start, end, _) in &ranges {
+            if *start < cursor || *end > state.messages.len() {
+                return Err(invalid("saved source ranges overlap"));
+            }
+            cursor = *end;
+        }
+        Ok(())
+    }
+
+    /// Validate all committed projection/epoch/scope proofs and measure exact
+    /// model-visible text size in one zero-clone pass.
+    pub fn measure(state: &RunState) -> Result<Self, Error> {
+        let ranges = projection_ranges(state)?;
+        let mut visible_quarters = 0u64;
+        let mut visible_bytes = 0usize;
+        let mut uncovered_sizes = vec![None; state.messages.len()];
+        let mut range_sizes = Vec::with_capacity(ranges.len());
+        let mut cursor = 0usize;
+        for (start, end, note) in &ranges {
+            if *start < cursor {
+                return Err(invalid("saved source ranges overlap"));
+            }
+            let prefix = state
+                .messages
+                .get(cursor..*start)
+                .ok_or_else(|| invalid("invalid saved source range"))?;
+            for (offset, message) in prefix.iter().enumerate() {
+                let (dq, db) = visible_model_message_size(message)?;
+                visible_quarters = visible_quarters.saturating_add(dq);
+                visible_bytes = visible_bytes.saturating_add(db);
+                if let Some(slot) = uncovered_sizes.get_mut(cursor + offset) {
+                    *slot = Some((dq, db));
+                }
+            }
+            let (nq, nb) = visible_model_message_size(note)?;
+            visible_quarters = visible_quarters.saturating_add(nq);
+            visible_bytes = visible_bytes.saturating_add(nb);
+            range_sizes.push((nq, nb));
+            cursor = *end;
+        }
+        let suffix = state
+            .messages
+            .get(cursor..)
+            .ok_or_else(|| invalid("invalid saved source suffix"))?;
+        for (offset, message) in suffix.iter().enumerate() {
+            let (dq, db) = visible_model_message_size(message)?;
+            visible_quarters = visible_quarters.saturating_add(dq);
+            visible_bytes = visible_bytes.saturating_add(db);
+            if let Some(slot) = uncovered_sizes.get_mut(cursor + offset) {
+                *slot = Some((dq, db));
+            }
+        }
+        Ok(Self {
+            message_count: state.messages.len(),
+            visible_quarters,
+            visible_bytes,
+            ranges,
+            uncovered_sizes,
+            range_sizes,
+        })
+    }
+
+    pub fn message_count(&self) -> usize {
+        self.message_count
+    }
+
+    pub fn visible_quarters(&self) -> u64 {
+        self.visible_quarters
+    }
+
+    pub fn visible_bytes(&self) -> usize {
+        self.visible_bytes
+    }
+
+    /// Enumerate eligible atomic source spans, reusing the exact per-message
+    /// sizes computed during `ValidatedProjectionView::measure`.
+    pub fn atomic_source_index(&self, state: &RunState) -> Result<ProjectionSourceIndex, Error> {
+        if state.messages.len() != self.message_count {
+            return Err(invalid("state changed after projection validation"));
+        }
+        let mut spans = Vec::new();
+        // Only source material anchored by an actual preserved user input.
+        let Some(anchor) = state
+            .messages
+            .iter()
+            .position(|m| matches!(m, Message::User { .. } | Message::UserParts { .. }))
+        else {
+            return Ok(ProjectionSourceIndex {
+                message_count: self.message_count,
+                visible_quarters: self.visible_quarters,
+                visible_bytes: self.visible_bytes,
+                spans,
+            });
+        };
+        let mut i = anchor + 1;
+        if state.pending_model.is_none()
+            && state.pending_tools.is_empty()
+            && state.in_flight.is_none()
+        {
+            while i < state.messages.len() {
+                let ordinary = ordinary_end(&state.messages, i);
+                let end = ordinary.unwrap_or(i + 1);
+                let tool_result = ordinary.is_none()
+                    && matches!(state.messages.get(i), Some(Message::Tool { call_id, .. }) if !call_id.is_empty());
+                if (ordinary.is_some() || tool_result) && !protected_source(state, i, end) {
+                    let slice = state
+                        .messages
+                        .get(i..end)
+                        .ok_or_else(|| invalid("invalid source range"))?;
+                    if slice.iter().all(is_visible_source_message) {
+                        let mut quarters = 0u64;
+                        let mut bytes = 0usize;
+                        for (offset, message) in slice.iter().enumerate() {
+                            let (dq, db) =
+                                match self.uncovered_sizes.get(i + offset).copied().flatten() {
+                                    Some(size) => size,
+                                    None => visible_or_raw_text_size(message)?,
+                                };
+                            quarters = quarters.saturating_add(dq);
+                            bytes = bytes.saturating_add(db);
+                        }
+                        spans.push(ProjectionSourceSpan {
+                            start: i,
+                            end,
+                            tool_result,
+                            quarters,
+                            bytes,
+                        });
+                    } else if ordinary.is_some() {
+                        // A non-text item makes the entire ordinary group ineligible.
+                        i = end;
+                        continue;
+                    }
+                }
+                i = end;
+            }
+        }
+        Ok(ProjectionSourceIndex {
+            message_count: self.message_count,
+            visible_quarters: self.visible_quarters,
+            visible_bytes: self.visible_bytes,
+            spans,
+        })
+    }
+
+    /// Enumerate eligible historical scope spans, reusing the validated
+    /// projection overlay and per-message sizes computed during `measure`.
+    pub fn historical_scope_spans(
+        &self,
+        state: &RunState,
+    ) -> Result<Vec<super::HistoricalScopeSpan>, Error> {
+        if state.messages.len() != self.message_count {
+            return Err(invalid("state changed after projection validation"));
+        }
+        super::scope::historical_scope_spans_from_view(
+            state,
+            &self.ranges,
+            &self.range_sizes,
+            &self.uncovered_sizes,
+        )
+    }
+}
+
 /// Index disjoint, eligible atomic source spans without sending transcript
 /// contents to the policy planner. The policy chooses which adjacent ordinary
 /// spans to combine and which candidate to compact. No runtime reasoning
 /// strategy, model request, or mutation is implied by this metadata.
 pub fn projection_source_index(state: &RunState) -> Result<ProjectionSourceIndex, Error> {
-    let model_view = projected_messages(state)?;
-    let visible = model_view
-        .iter()
-        .map(|message| match message {
-            Message::Tool {
-                call_id, is_error, ..
-            } => visible_source_message(message).unwrap_or_else(|| Message::Tool {
-                call_id: call_id.clone(),
-                is_error: *is_error,
-                content: serde_json::json!("[non-text media; provider-specific cost]"),
-            }),
-            Message::UserParts { content } => Message::UserParts {
-                content: content
-                    .iter()
-                    .filter(|p| matches!(p, crate::InputPart::Text { .. }))
-                    .cloned()
-                    .collect(),
-            },
-            _ => message.clone(),
-        })
-        .collect::<Vec<_>>();
-    let (visible_quarters, visible_bytes) = visible_size(&visible)?;
-    let mut spans = Vec::new();
-    // Only source material anchored by an actual preserved user input.
-    let Some(anchor) = state
-        .messages
-        .iter()
-        .position(|m| matches!(m, Message::User { .. } | Message::UserParts { .. }))
-    else {
-        return Ok(ProjectionSourceIndex {
-            message_count: state.messages.len(),
-            visible_quarters,
-            visible_bytes,
-            spans,
-        });
-    };
-    let mut i = anchor + 1;
-    if state.pending_model.is_none() && state.pending_tools.is_empty() && state.in_flight.is_none()
-    {
-        while i < state.messages.len() {
-            let ordinary = ordinary_end(&state.messages, i);
-            let end = ordinary.unwrap_or(i + 1);
-            let tool_result = ordinary.is_none()
-                && matches!(state.messages.get(i), Some(Message::Tool { call_id, .. }) if !call_id.is_empty());
-            if (ordinary.is_some() || tool_result) && !protected_source(state, i, end) {
-                if let Some(source) = state
-                    .messages
-                    .get(i..end)
-                    .ok_or_else(|| invalid("invalid source range"))?
-                    .iter()
-                    .map(visible_source_message)
-                    .collect::<Option<Vec<_>>>()
-                {
-                    let (quarters, bytes) = visible_size(&source)?;
-                    spans.push(ProjectionSourceSpan {
-                        start: i,
-                        end,
-                        tool_result,
-                        quarters,
-                        bytes,
-                    });
-                } else if ordinary.is_some() {
-                    // A non-text item makes the entire ordinary group ineligible.
-                    i = end;
-                    continue;
-                }
-            }
-            i = end;
-        }
-    }
-    Ok(ProjectionSourceIndex {
-        message_count: state.messages.len(),
-        visible_quarters,
-        visible_bytes,
-        spans,
-    })
+    ValidatedProjectionView::measure(state)?.atomic_source_index(state)
 }
 
 /// Return only the actual selected source and exact original goal anchor.
@@ -1707,5 +2096,184 @@ mod tests {
             content: "changed original authority".into(),
         };
         assert!(projected_messages(&state).is_err());
+    }
+
+    #[test]
+    fn fast_json_sizing_matches_serde_to_string_bit_for_bit_across_all_bytes_and_variants() {
+        fn ref_text_size(message: &Message) -> (u64, usize) {
+            let encoded = serde_json::to_string(message).unwrap();
+            let quarters = encoded.chars().fold(0u64, |n, ch| {
+                n.saturating_add(if ch.is_ascii() { 1 } else { 6 })
+            });
+            (quarters.saturating_add(2), encoded.len().saturating_add(2))
+        }
+        fn ref_visible_model_size(message: &Message) -> (u64, usize) {
+            let visible = match message {
+                Message::Tool {
+                    call_id, is_error, ..
+                } => visible_source_message(message).unwrap_or_else(|| Message::Tool {
+                    call_id: call_id.clone(),
+                    is_error: *is_error,
+                    content: json!("[non-text media; provider-specific cost]"),
+                }),
+                Message::UserParts { content } => Message::UserParts {
+                    content: content
+                        .iter()
+                        .filter(|p| matches!(p, crate::InputPart::Text { .. }))
+                        .cloned()
+                        .collect(),
+                },
+                _ => message.clone(),
+            };
+            ref_text_size(&visible)
+        }
+        fn ref_visible_or_raw_size(message: &Message) -> (u64, usize) {
+            let visible = visible_source_message(message).unwrap_or_else(|| message.clone());
+            ref_text_size(&visible)
+        }
+
+        // Test every ASCII byte 0x00..=0x7F and representative UTF-8 sequences at
+        // every alignment offset 0..=15 relative to the 8-byte SWAR chunk boundary.
+        let specials = [
+            "\u{0000}", "\u{0008}", "\u{0009}", "\u{000A}", "\u{000C}", "\u{000D}", "\u{001F}",
+            " ", "\"", "\\", "\u{007F}", "é", "中文", "\u{2028}", "\u{2029}", "🚀",
+        ];
+        for align in 0..=15 {
+            let prefix = "a".repeat(align);
+            for byte in 0u8..=0x7F {
+                let mut s = prefix.clone();
+                s.push(byte as char);
+                s.push_str("tail");
+                let encoded = serde_json::to_string(&s).unwrap();
+                let expected_q = encoded.chars().fold(0u64, |n, ch| {
+                    n.saturating_add(if ch.is_ascii() { 1 } else { 6 })
+                });
+                assert_eq!(
+                    json_string_size(&s),
+                    (expected_q, encoded.len()),
+                    "ascii byte 0x{byte:02x} align {align}"
+                );
+            }
+            for token in specials {
+                let s = format!("{prefix}{token}end");
+                let encoded = serde_json::to_string(&s).unwrap();
+                let expected_q = encoded.chars().fold(0u64, |n, ch| {
+                    n.saturating_add(if ch.is_ascii() { 1 } else { 6 })
+                });
+                assert_eq!(
+                    json_string_size(&s),
+                    (expected_q, encoded.len()),
+                    "special {token:?} align {align}"
+                );
+            }
+        }
+
+        let media_ref: crate::media::MediaReference = serde_json::from_value(json!({
+            "id": crate::media::MediaIncarnation::new().as_str(),
+            "declared_mime": "image/png",
+            "sha256": "a".repeat(64),
+            "byte_len": 1234
+        }))
+        .unwrap();
+        let samples = vec![
+            Message::System {
+                content: "sys \"quote\" \\ \n 中文 🚀".into(),
+            },
+            Message::User {
+                content: "plain user text over 32 bytes long without escapes 1234567890".into(),
+            },
+            Message::User {
+                content: "\x00\x07\x08\t\n\x0c\r\x1f\"\\\x7f日本語\u{2028}✨".into(),
+            },
+            Message::UserParts {
+                content: vec![crate::InputPart::Text {
+                    text: "only text part 中文".into(),
+                }],
+            },
+            Message::UserParts {
+                content: vec![
+                    crate::InputPart::Text {
+                        text: "with media".into(),
+                    },
+                    crate::InputPart::Media {
+                        reference: media_ref.clone(),
+                    },
+                    crate::InputPart::Image {
+                        url: "data:image/png;base64,AAAA".into(),
+                    },
+                ],
+            },
+            Message::Assistant {
+                content: "assistant no tools 中文 \"escaped\"".into(),
+                tool_calls: Vec::new(),
+            },
+            assistant(&["call-1", "call-2"]),
+            Message::Tool {
+                call_id: "t1".into(),
+                content: json!("plain tool string"),
+                is_error: false,
+            },
+            Message::Tool {
+                call_id: "t2".into(),
+                content: json!({"tool_id":"read","value":{"secret":"hidden"},"model_output":[{"type":"text","text":"visible 中文"}]}),
+                is_error: false,
+            },
+            Message::Tool {
+                call_id: "t3".into(),
+                content: json!({"tool_id":"read","value":{"only":"value"},"model_output":[]}),
+                is_error: true,
+            },
+            Message::Tool {
+                call_id: "t4".into(),
+                content: json!({"tool_id":"read","value":{},"model_output":[{"type":"image","data":"AAAA"}]}),
+                is_error: false,
+            },
+            Message::Tool {
+                call_id: "t5".into(),
+                content: json!({"content":[{"type":"text","text":"untyped"}],"structuredContent":{"k":1}}),
+                is_error: false,
+            },
+            Message::Tool {
+                call_id: "t6".into(),
+                content: json!({"content":[{"type":"text","text":"untyped-no-sc"}]}),
+                is_error: false,
+            },
+            Message::Tool {
+                call_id: "t7".into(),
+                content: json!({"structuredContent":{"only":"sc"}}),
+                is_error: false,
+            },
+            Message::Tool {
+                call_id: "t8".into(),
+                content: json!({"content":[{"type":"image","data":"BBBB"}]}),
+                is_error: false,
+            },
+            Message::Tool {
+                call_id: "t9".into(),
+                content: json!({"tool_id":"read","value":{},"model_output":[{"type":"media","reference":media_ref.descriptor()}]}),
+                is_error: false,
+            },
+            Message::Opaque {
+                provider: "fixture/v1".into(),
+                value: json!({"role":"assistant","reasoning":"中文 🚀"}),
+            },
+        ];
+        for (idx, msg) in samples.iter().enumerate() {
+            assert_eq!(
+                text_size(msg).unwrap(),
+                ref_text_size(msg),
+                "text_size mismatch at sample {idx}"
+            );
+            assert_eq!(
+                visible_model_message_size(msg).unwrap(),
+                ref_visible_model_size(msg),
+                "visible_model_message_size mismatch at sample {idx}"
+            );
+            assert_eq!(
+                visible_or_raw_text_size(msg).unwrap(),
+                ref_visible_or_raw_size(msg),
+                "visible_or_raw_text_size mismatch at sample {idx}"
+            );
+        }
     }
 }

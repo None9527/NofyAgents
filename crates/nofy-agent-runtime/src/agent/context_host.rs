@@ -92,23 +92,27 @@ impl AgentHost<'_> {
                 let mut native_epoch = None;
                 let mut proposal = if policy.selects_native_epochs() {
                     let model = self.agent.sampled_model()?;
-                    let candidates = match model.native_epoch_identity()? {
-                        Some(adapter) => native_epoch_candidates(&self.state, &adapter)?,
-                        None => Vec::new(),
-                    };
-                    let candidates: Vec<_> = candidates
-                        .into_iter()
-                        .filter(|candidate| {
-                            !self
-                                .state
-                                .context_progress
-                                .rejected_native_epochs
-                                .get(identity)
-                                .is_some_and(|items| items.contains(&candidate.operation_id))
-                        })
-                        .collect();
+                    let adapter = model.native_epoch_identity()?;
                     policy
-                        .plan_with_native_candidates(&self.state, &self.context, &candidates)
+                        .plan_with_native_candidate_loader(&self.state, &self.context, &|| {
+                            let candidates = match adapter.as_deref() {
+                                Some(adapter) => native_epoch_candidates(&self.state, adapter)?,
+                                None => Vec::new(),
+                            };
+                            Ok(candidates
+                                .into_iter()
+                                .filter(|candidate| {
+                                    !self
+                                        .state
+                                        .context_progress
+                                        .rejected_native_epochs
+                                        .get(identity)
+                                        .is_some_and(|items| {
+                                            items.contains(&candidate.operation_id)
+                                        })
+                                })
+                                .collect())
+                        })
                         .await?
                 } else {
                     policy.plan(&self.state, &self.context).await?

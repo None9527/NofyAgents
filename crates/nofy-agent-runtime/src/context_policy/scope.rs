@@ -115,10 +115,83 @@ pub fn historical_scope_original(
     Ok(Some(result))
 }
 
+// Zero-clone exact eligibility check mirroring `historical_scope_original(state, start, end)?.is_some()`.
+fn historical_scope_eligible(state: &RunState, start: usize, end: usize) -> Result<bool, Error> {
+    let Some(turn) = state.hook_progress.input_start_index else {
+        return Ok(false);
+    };
+    if start >= end
+        || end > turn
+        || !state.messages.get(start).is_some_and(user)
+        || !state.messages.get(end).is_some_and(user)
+    {
+        return Ok(false);
+    }
+    let mut cursor = start;
+    while cursor < end {
+        if let Some(epoch) = state
+            .native_epoch_projections
+            .iter()
+            .find(|p| p.start == cursor)
+        {
+            if epoch.end > end {
+                return Ok(false);
+            }
+            epoch.visible_evidence(state)?;
+            cursor = epoch.end;
+            continue;
+        }
+        if let Some(proof) = state.native_scope_proofs.iter().find(|p| p.start == cursor) {
+            if proof.end > end {
+                return Ok(false);
+            }
+            proof.evidence(state)?;
+            cursor = proof.end;
+            continue;
+        }
+        let message = state
+            .messages
+            .get(cursor)
+            .ok_or_else(|| invalid("missing historical source"))?;
+        match message {
+            Message::User { .. } => {
+                cursor += 1;
+            }
+            Message::UserParts { content }
+                if content.iter().all(|p| match p {
+                    InputPart::Text { .. } => true,
+                    InputPart::Media { reference } => reference.validate().is_ok(),
+                    InputPart::Image { .. } => false,
+                }) =>
+            {
+                cursor += 1;
+            }
+            Message::Assistant { .. } => {
+                let Some(next) = active::ordinary_end(&state.messages, cursor) else {
+                    return Ok(false);
+                };
+                if next > end {
+                    return Ok(false);
+                }
+                let group = state
+                    .messages
+                    .get(cursor..next)
+                    .ok_or_else(|| invalid("invalid historical source group"))?;
+                if !group.iter().all(active::is_visible_source_message) {
+                    return Ok(false);
+                }
+                cursor = next;
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
 impl HistoricalContextScope {
     pub(super) fn validate(&self, state: &RunState) -> Result<(), Error> {
         if self.note.trim().is_empty()
-            || historical_scope_original(state, self.start, self.end)?.is_none()
+            || !historical_scope_eligible(state, self.start, self.end)?
             || system::content_digest(
                 &state
                     .messages
@@ -312,7 +385,104 @@ pub fn historical_scope_contains_media(state: &RunState, start: usize, end: usiz
     })
 }
 
-pub fn historical_scope_spans(state: &RunState) -> Result<Vec<HistoricalScopeSpan>, Error> {
+fn scope_source_size(
+    state: &RunState,
+    start: usize,
+    end: usize,
+    ranges: &[(usize, usize, Message)],
+    range_sizes: Option<&[(u64, usize)]>,
+    uncovered_sizes: Option<&[Option<(u64, usize)>]>,
+) -> Result<(u64, usize), Error> {
+    let mut quarters = 0u64;
+    let mut bytes = 0usize;
+    let mut cursor = start;
+    let first_range = ranges.partition_point(|(_, e, _)| *e <= start);
+    let mut selected = ranges
+        .get(first_range..)
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+        .take_while(|(_, (s, _, _))| *s < end)
+        .peekable();
+    while cursor < end {
+        if let Some(&(rel_idx, (s, e, note))) = selected.peek() {
+            if *s < cursor || *e > end {
+                return Err(invalid("partial source overlay"));
+            }
+            if *s == cursor {
+                let (dq, db) = match range_sizes
+                    .and_then(|sizes| sizes.get(first_range + rel_idx))
+                    .copied()
+                {
+                    Some(size) => size,
+                    None => active::text_size(note)?,
+                };
+                quarters = quarters.saturating_add(dq);
+                bytes = bytes.saturating_add(db);
+                cursor = *e;
+                selected.next();
+                continue;
+            }
+        }
+        if let Some(proof) = state.native_scope_proofs.iter().find(|p| p.start == cursor) {
+            let e = proof.end;
+            while selected.peek().is_some_and(|(_, (s, _, _))| *s < e) {
+                if selected
+                    .peek()
+                    .is_some_and(|(_, (_, range_end, _))| *range_end > e)
+                {
+                    return Err(invalid("partial native source overlay"));
+                }
+                selected.next();
+            }
+            let (dq, db) = active::visible_size(&proof.evidence(state)?)?;
+            quarters = quarters.saturating_add(dq);
+            bytes = bytes.saturating_add(db);
+            cursor = e;
+            continue;
+        }
+        let message = state
+            .messages
+            .get(cursor)
+            .ok_or_else(|| invalid("missing scoped source"))?;
+        if matches!(message, Message::Opaque { .. }) {
+            return Err(invalid("uncertified opaque source"));
+        }
+        let (dq, db) = match message {
+            // `render_scope_source` keeps full `UserParts` (including `Media`),
+            // whereas `visible_model_message_size` filters `UserParts` to `Text`.
+            Message::UserParts { content }
+                if content.iter().any(|p| !matches!(p, InputPart::Text { .. })) =>
+            {
+                active::text_size(message)?
+            }
+            // `render_scope_source` falls back to raw `Tool` when non-projectable,
+            // whereas `visible_model_message_size` substitutes a placeholder.
+            Message::Tool { .. } if !active::is_visible_source_message(message) => {
+                active::text_size(message)?
+            }
+            _ => match uncovered_sizes
+                .and_then(|sizes| sizes.get(cursor))
+                .copied()
+                .flatten()
+            {
+                Some(size) => size,
+                None => active::visible_or_raw_text_size(message)?,
+            },
+        };
+        quarters = quarters.saturating_add(dq);
+        bytes = bytes.saturating_add(db);
+        cursor += 1;
+    }
+    Ok((quarters, bytes))
+}
+
+fn historical_scope_spans_inner(
+    state: &RunState,
+    ranges: &[(usize, usize, Message)],
+    range_sizes: Option<&[(u64, usize)]>,
+    uncovered_sizes: Option<&[Option<(u64, usize)>]>,
+) -> Result<Vec<HistoricalScopeSpan>, Error> {
     let Some(turn) = state.hook_progress.input_start_index else {
         return Ok(Vec::new());
     };
@@ -320,7 +490,6 @@ pub fn historical_scope_spans(state: &RunState) -> Result<Vec<HistoricalScopeSpa
     {
         return Ok(Vec::new());
     }
-    let ranges = active::projection_ranges(state)?;
     let mut result = Vec::new();
     let mut i = 1;
     while i < turn {
@@ -341,9 +510,9 @@ pub fn historical_scope_spans(state: &RunState) -> Result<Vec<HistoricalScopeSpa
         if end <= i {
             return Err(invalid("invalid scope index"));
         }
-        if historical_scope_original(state, i, end)?.is_some() {
-            let view = render_scope_source(state, i, end, &ranges)?;
-            let (quarters, bytes) = active::visible_size(&view)?;
+        if historical_scope_eligible(state, i, end)? {
+            let (quarters, bytes) =
+                scope_source_size(state, i, end, ranges, range_sizes, uncovered_sizes)?;
             result.push(HistoricalScopeSpan {
                 start: i,
                 end,
@@ -355,6 +524,27 @@ pub fn historical_scope_spans(state: &RunState) -> Result<Vec<HistoricalScopeSpa
         i = end;
     }
     Ok(result)
+}
+
+pub(super) fn historical_scope_spans_from_view(
+    state: &RunState,
+    ranges: &[(usize, usize, Message)],
+    range_sizes: &[(u64, usize)],
+    uncovered_sizes: &[Option<(u64, usize)>],
+) -> Result<Vec<HistoricalScopeSpan>, Error> {
+    historical_scope_spans_inner(state, ranges, Some(range_sizes), Some(uncovered_sizes))
+}
+
+pub fn historical_scope_spans(state: &RunState) -> Result<Vec<HistoricalScopeSpan>, Error> {
+    if state.hook_progress.input_start_index.is_none()
+        || state.pending_model.is_some()
+        || !state.pending_tools.is_empty()
+        || state.in_flight.is_some()
+    {
+        return Ok(Vec::new());
+    }
+    let ranges = active::projection_ranges(state)?;
+    historical_scope_spans_inner(state, &ranges, None, None)
 }
 
 #[cfg(test)]

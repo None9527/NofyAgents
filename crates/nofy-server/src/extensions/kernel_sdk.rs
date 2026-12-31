@@ -32,6 +32,7 @@ use nofy_agent_runtime::{
     supervisor::WorkCaller,
     system::{ProgramDefinition, SystemBundle},
     tasks::Scope as TaskScope,
+    tools::AdvertisedTools,
 };
 use nofy_protocol::{
     ErrorCode, ExactU64, OperationSpec, PackageInitInput, PackageInspectInput, PackageListInput,
@@ -547,6 +548,16 @@ impl ToolDispatch for KernelSdkDispatch {
         context: &nofy_tool::runtime::TypedExtensions,
         call: Option<&Value>,
     ) -> Option<Value> {
+        if self.spec.operation == "run.control" {
+            // Advertise only agent-callable control actions (cancel/resume/retry_model)
+            // while keeping full DTO validation on calls so operator-only actions fail
+            // closed in handle_run_control with explicit structured denial reasons.
+            return if call.is_none() {
+                scoped_schema::advertised_input_schema(self.spec)
+            } else {
+                None
+            };
+        }
         if self.spec.operation != "run.start" {
             return None;
         }
@@ -558,11 +569,22 @@ impl ToolDispatch for KernelSdkDispatch {
             None => None,
         };
         let targets = context.get::<TaskScope>()?;
+        let advertised = context.get::<AdvertisedTools>();
         let schemas: Vec<_> = self
             .policy
             .attached_targets
             .iter()
             .filter(|name| selected.is_none_or(|target| name.as_str() == target))
+            .filter(|name| {
+                // On catalog advertisement (call == None), omit duplicating schemas of
+                // attached targets already advertised top-level in the same tool catalog.
+                // On actual calls (call == Some), always supply the target's full schema
+                // for coercion and strict validation.
+                call.is_some()
+                    || advertised
+                        .as_ref()
+                        .is_none_or(|tools| !tools.0.contains(name.as_str()))
+            })
             .filter_map(|name| {
                 targets
                     .drivers()
@@ -573,7 +595,7 @@ impl ToolDispatch for KernelSdkDispatch {
         let mut schema = self.spec.input_schema();
         match schemas.as_slice() {
             [] => return None,
-            [(_, parameters)] => {
+            [(_, parameters)] if call.is_some() || self.policy.attached_targets.len() == 1 => {
                 *schema.pointer_mut("/properties/arguments")? = (*parameters).clone()
             }
             _ => {
@@ -830,7 +852,11 @@ impl KernelSdkDispatch {
                     && let Some(spec) = nofy_protocol::lookup_operation(operation)
                     && let Some(obj) = result.as_object_mut()
                 {
-                    obj.insert("input_schema".into(), scoped_schema::input_schema(spec));
+                    obj.insert(
+                        "input_schema".into(),
+                        scoped_schema::advertised_input_schema(spec)
+                            .unwrap_or_else(|| scoped_schema::input_schema(spec)),
+                    );
                     obj.insert(
                         "summary".into(),
                         json!(scoped_schema::description_for_view(
@@ -1844,6 +1870,49 @@ mod tests {
             assert_eq!(entry.dispatch.approval_effect(), expected_effect);
             assert!(!entry.dispatch.is_resumable());
         }
+    }
+
+    #[test]
+    fn run_control_scoped_parameters_narrows_advertisement_without_weakening_call_validation() {
+        let (_dir, factory) = test_factory();
+        let instance = factory
+            .build(
+                &json!({
+                    "allow_operations": ["run.control"]
+                }),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        let ModuleInstance::ToolPack(catalog) = instance else {
+            panic!("expected ToolPack");
+        };
+        let control = catalog.get("nofy_run_control").unwrap();
+        let ext = nofy_tool::runtime::TypedExtensions::default();
+
+        // Advertisement (call == None) narrows to the 3 agent-callable actions.
+        let advertised = control.dispatch.scoped_parameters(&ext, None).unwrap();
+        assert_eq!(
+            advertised["properties"]["action"]["enum"],
+            json!(["cancel", "resume", "retry_model"])
+        );
+        assert!(advertised["properties"].get("approval_id").is_none());
+        assert!(advertised["properties"].get("gate_id").is_none());
+        assert!(advertised["properties"].get("limits").is_none());
+        assert!(advertised["properties"].get("value").is_none());
+
+        // Call validation (call == Some) uses full DTO so operator-only actions reach
+        // handle_run_control and fail closed with explicit structured reason codes.
+        assert!(
+            control
+                .dispatch
+                .scoped_parameters(&ext, Some(&json!({"run_id": "r", "action": "approve"})))
+                .is_none()
+        );
+        assert!(
+            control.definition.function.parameters["properties"]
+                .get("approval_id")
+                .is_some()
+        );
     }
 }
 

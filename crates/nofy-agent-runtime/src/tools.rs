@@ -5,7 +5,17 @@ use nofy_tool::runtime::{
     Tool, ToolCallContext, ToolDispatch, ToolDyn, ToolStream, TypedToolOutput,
 };
 use nofy_tool::types::ToolDefinition;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+/// Top-level tool names advertised to the model on the current request.
+/// Populated by the runtime before calling `ToolDispatch::scoped_parameters(..., None)`
+/// so dispatchers (such as `nofy_run_start`) can avoid duplicating schemas of tools
+/// already visible in the same catalog.
+#[derive(Clone, Debug, Default)]
+pub struct AdvertisedTools(pub BTreeSet<String>);
 
 struct TypedDispatch<T>(T);
 

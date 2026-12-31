@@ -7,7 +7,8 @@ use std::collections::BTreeSet;
 pub(super) fn is_scoped(op: &str) -> bool {
     matches!(
         op,
-        "release.check"
+        "run.control"
+            | "release.check"
             | "release.deploy"
             | "release.inspect"
             | "eval.run"
@@ -19,6 +20,9 @@ pub(super) fn is_scoped(op: &str) -> bool {
 }
 pub(super) fn description(spec: &OperationSpec) -> &'static str {
     match spec.operation {
+        "run.control" => {
+            "Control an owned background or attached run via cancel, resume, or retry_model."
+        }
         "release.check" => {
             "Check authorized project_id only; compact release digest/module references by default; include_bundle=true for full locked bundle."
         }
@@ -129,6 +133,38 @@ pub(super) fn input_schema(spec: &OperationSpec) -> Value {
     schema
 }
 
+/// Model-facing advertised schema for operations whose in-process authority is
+/// narrower than the full call-validation DTO. Validation still uses `input_schema`
+/// so operator-only actions fail closed with explicit structured reason codes.
+pub(super) fn advertised_input_schema(spec: &OperationSpec) -> Option<Value> {
+    if spec.operation != "run.control" {
+        return None;
+    }
+    let mut schema = spec.input_schema();
+    let allowed: BTreeSet<&str> = [
+        "run_id",
+        "action",
+        "work_id",
+        "ticket_id",
+        "expected_revision",
+        "idempotency_key",
+    ]
+    .into_iter()
+    .collect();
+    if let Some(root) = schema.as_object_mut() {
+        if let Some(properties) = root.get_mut("properties").and_then(Value::as_object_mut) {
+            properties.retain(|k, _| allowed.contains(k.as_str()));
+            properties.insert(
+                "action".into(),
+                json!({"type":"string","enum":["cancel","resume","retry_model"]}),
+            );
+        }
+        root.insert("required".into(), json!(["run_id", "action"]));
+        root.insert("additionalProperties".into(), json!(false));
+    }
+    Some(schema)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,5 +206,40 @@ mod tests {
         );
         let export = input_schema(lookup_operation("release.inspect").unwrap());
         assert_eq!(export["properties"]["view"]["const"], "deployment");
+
+        // In-process run.control advertises only agent-callable actions while keeping
+        // full DTO validation for explicit operator_only_control_action denial receipts.
+        let control_spec = lookup_operation("run.control").unwrap();
+        assert!(is_scoped("run.control"));
+        let advertised = advertised_input_schema(control_spec).unwrap();
+        assert_eq!(
+            advertised["properties"]["action"]["enum"],
+            json!(["cancel", "resume", "retry_model"])
+        );
+        for omitted in [
+            "approval_id",
+            "allow",
+            "continue_run",
+            "scope",
+            "gate_id",
+            "value",
+            "reconcile_kind",
+            "receipt",
+            "limits",
+            "profile_identity",
+            "reason",
+            "acknowledge_unresolved",
+        ] {
+            assert!(
+                advertised["properties"].get(omitted).is_none(),
+                "advertised run.control must omit {omitted}"
+            );
+        }
+        assert_eq!(advertised["additionalProperties"], false);
+        // Full operator DTO schema stays intact for HTTP/CLI and call validation.
+        let full = input_schema(control_spec);
+        assert!(full["properties"].get("approval_id").is_some());
+        assert!(full["properties"].get("gate_id").is_some());
+        assert!(full["properties"].get("limits").is_some());
     }
 }
