@@ -345,6 +345,35 @@ class TestHttpClientErrorsAndZeroLeakage(unittest.TestCase):
             srv.server_close()
 
 
+    def test_running_parent_subtask_approval_is_observed_once_and_human_gate_is_not_approved(self):
+        client = NofyHttpClient("http://127.0.0.1:1", "fixture-only")
+        client.run_wait = Mock(side_effect=[
+            Mock(status=200, body={"settled": False}),
+            Mock(status=200, body={"settled": False}),
+            Mock(status=200, body={"settled": False}),
+            Mock(status=200, body={"settled": True}),
+        ])
+        # Parent never enters paused during the original attached child's gate.
+        # Repeated recovery projection must not repeat the approval.
+        child_gate = {"approvals": [{"approval_id": "apr_child"}], "human_gates": []}
+        client.run_inspect = Mock(side_effect=[
+            Mock(status=200, body=child_gate),
+            Mock(status=200, body=child_gate),
+            Mock(status=200, body={"approvals": [{"approval_id": "apr_other"}],
+                                   "human_gates": [{"gate_id": "hum_question"}]}),
+            Mock(status=200, body={"status": "completed"}),
+        ])
+        client.run_control = Mock(return_value=Mock(status=200, body={}))
+        result, timed_out = client.wait_run_settled("root", timeout_sec=5,
+            auto_approve=True, watch_running_approvals=True)
+        self.assertEqual(result["status"], "completed")
+        self.assertFalse(timed_out)
+        client.run_control.assert_called_once_with("root", {
+            "action": "approve", "approval_id": "apr_child", "allow": True,
+            "continue_run": True, "scope": "once", "idempotency_key": "live-apr-apr_child",
+        })
+
+
 class TestTelemetryAndFrictionClassification(unittest.TestCase):
     def test_shared_rust_usage_fixture_against_independent_ledger(self):
         path = ROOT / "crates/nofy-agent-eval/tests/fixtures/fallback_usage.json"

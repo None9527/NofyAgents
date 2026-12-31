@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify module repository integrity, Omni preset import resolution, schemas, and single-source bans."""
+"""Verify module source inventory, Main Agent import resolution, schemas, and single-source bans."""
 from __future__ import annotations
 
 import hashlib
@@ -20,6 +20,21 @@ REQUIRED_TYPED_OBJECTS = (
     "process_tree",
     "process_namespace",
 )
+# Tracked support files deliberately outside current package manifests. These
+# are documentation, standalone semantic-memory sources, or compatibility
+# sources referenced by the older protocol/compaction regression tests.
+AUXILIARY_MODULE_SOURCES = frozenset({
+    "README.md",
+    "agent-foundation/文件说明.md",
+    "agent-foundation/context-compaction/compact.rhai",
+    "embedding/embeddings.rhai",
+    "embedding/parameters.schema.json",
+    "embedding/文件说明.md",
+    "models/chat-completions/chat_completions.rhai",
+    "models/chat-completions/common.rhai",
+    "models/messages/messages.rhai",
+    "models/responses/responses.rhai",
+})
 FORBIDDEN_PATHS = (
     ("presets/coding", "retired `coding` preset must not re-enter the repository"),
     ("presets/omni", "retired Omni source must not coexist with the canonical main-agent preset"),
@@ -130,6 +145,7 @@ def load_module_repository(
         return {}
 
     catalog: dict[tuple[str, str], dict] = {}
+    declared_sources = {"module-repository.json"} | set(AUXILIARY_MODULE_SOURCES)
 
     for rel in packages:
         try:
@@ -167,6 +183,10 @@ def load_module_repository(
                 if name.endswith(".json"):
                     json.loads(raw.decode("utf-8"))
                 files[name] = (raw, False)
+                module_source = f"{rel}/{name}"
+                if module_source in AUXILIARY_MODULE_SOURCES:
+                    problems.append(f"modules/{module_source}: auxiliary source cannot also be a package entry; update its classification")
+                declared_sources.add(module_source)
             except (OSError, ValueError, UnicodeDecodeError) as exc:
                 problems.append(f"modules/{rel}/{name}: {exc}")
                 ok = False
@@ -211,7 +231,35 @@ def load_module_repository(
             "factories": factories,
         }
 
+    verify_module_inventory(root, declared_sources, problems)
     return catalog
+
+
+def verify_module_inventory(root: Path, declared_sources: set[str], problems: list[str]) -> None:
+    """Strict inventory only for the shipped source tree, not external ModuleStore repositories."""
+    package_root = root / "modules"
+    missing_auxiliary = set(AUXILIARY_MODULE_SOURCES)
+    for dirpath, dirnames, filenames in os.walk(package_root, followlinks=False):
+        current = Path(dirpath)
+        for name in list(dirnames):
+            full = current / name
+            if full.is_symlink():
+                problems.append(f"{full.relative_to(root).as_posix()}: symlink directory forbidden")
+                dirnames.remove(name)
+            elif name == "__pycache__":
+                # Python's ignored bytecode cache is transient, not module source.
+                dirnames.remove(name)
+        for name in filenames:
+            full = current / name
+            rel = full.relative_to(package_root).as_posix()
+            if full.is_symlink():
+                problems.append(f"modules/{rel}: symlink file forbidden")
+            elif rel not in declared_sources and name != ".DS_Store":
+                problems.append(f"modules/{rel}: unlisted module source (index, package manifest or explicit auxiliary source required)")
+            else:
+                missing_auxiliary.discard(rel)
+    for rel in sorted(missing_auxiliary):
+        problems.append(f"modules/{rel}: missing auxiliary source; update its classification")
 
 
 def verify_preset_module_imports(
@@ -340,15 +388,15 @@ def check_max_safe_integers(node, path: str, problems: list[str]) -> None:
 
 
 def verify_schemas_and_wiring(root: Path, problems: list[str]) -> None:
-    omni_schema_path = root / "presets/main-agent/settings.schema.json"
+    main_schema_path = root / "presets/main-agent/settings.schema.json"
     try:
-        ensure_regular_no_symlink(omni_schema_path, root)
-        omni_schema = json.loads(omni_schema_path.read_text(encoding="utf-8"))
+        ensure_regular_no_symlink(main_schema_path, root)
+        main_schema = json.loads(main_schema_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         problems.append(f"presets/main-agent/settings.schema.json: {exc}")
         return
 
-    props = omni_schema.get("properties", {})
+    props = main_schema.get("properties", {})
     for key in REQUIRED_TYPED_OBJECTS:
         prop = props.get(key)
         if not isinstance(prop, dict):
@@ -362,18 +410,18 @@ def verify_schemas_and_wiring(root: Path, problems: list[str]) -> None:
                 f"presets/main-agent/settings.schema.json: property {key!r} must define nested 'properties' (not bare object)"
             )
 
-    check_max_safe_integers(omni_schema, "presets/main-agent/settings.schema.json", problems)
+    check_max_safe_integers(main_schema, "presets/main-agent/settings.schema.json", problems)
 
-    # Check dead coordination.tools wire stays removed from Omni main-tools.
-    omni_preset_path = root / "presets/main-agent/preset.json"
+    # Check dead coordination.tools wire stays removed from Main's tool pack.
+    main_preset_path = root / "presets/main-agent/preset.json"
     try:
-        omni_preset = json.loads(omni_preset_path.read_text(encoding="utf-8"))
-        programs = omni_preset.get("system", {}).get("programs", {})
+        main_preset = json.loads(main_preset_path.read_text(encoding="utf-8"))
+        programs = main_preset.get("system", {}).get("programs", {})
         main = programs.get("main", {}).get("definition", {})
         if (set(programs) != {"main"} or main.get("name") != "main-agent"
                 or main.get("prompt") != {"$module": "main-agent-prompt"}):
             problems.append("presets/main-agent/preset.json: expected one canonical main Agent and prompt identity")
-        for mod in omni_preset.get("system", {}).get("modules", []):
+        for mod in main_preset.get("system", {}).get("modules", []):
             body = mod["$when"]["value"] if "$when" in mod else mod
             if body.get("reference", {}).get("$module") == "main-tools":
                 if "tasks" in body.get("dependencies", {}) or "tasks" in body.get("config", {}).get("packs", []):
@@ -396,12 +444,12 @@ def verify_forbidden_artifacts(root: Path, problems: list[str]) -> None:
             ensure_regular_no_symlink(index_path, root)
             index = json.loads(index_path.read_text(encoding="utf-8"))
             presets = index.get("presets", [])
-            coordinate = {"id": "main-agent", "version": "0.3.21"}
+            coordinate = {"id": "main-agent", "version": "0.3.22"}
             ref = presets[0] if isinstance(presets, list) and len(presets) == 1 else {}
             if (index.get("format") != "nofy.preset-registry/v1" or index.get("default") != coordinate
                     or not isinstance(ref, dict) or any(ref.get(k) != v for k,v in coordinate.items())
                     or ref.get("path") != "main-agent" or ref.get("status") != "source-template"):
-                problems.append("presets/index.json: expected exactly one canonical main-agent@0.3.21 source template")
+                problems.append("presets/index.json: expected exactly one canonical main-agent@0.3.22 source template")
             if isinstance(presets, list):
                 for entry in presets:
                     if isinstance(entry, dict) and entry.get("id") == "coding":
@@ -479,15 +527,15 @@ def verify_all(root: Path = ROOT) -> tuple[list[str], dict]:
     problems: list[str] = []
     verify_forbidden_artifacts(root, problems)
     catalog = load_module_repository(root, problems)
-    omni_imports = verify_preset_module_imports(root, "presets/main-agent", catalog, problems)
-    omni_files = verify_source_files_sync(root, "presets/main-agent", problems)
+    main_imports = verify_preset_module_imports(root, "presets/main-agent", catalog, problems)
+    main_files = verify_source_files_sync(root, "presets/main-agent", problems)
     verify_schemas_and_wiring(root, problems)
     official_provider_schemas(root, problems)
     examples = verify_embedded_model_examples(root, problems)
     summary = {
         "repository_packages": len(catalog),
-        "main_agent_module_imports": omni_imports,
-        "main_agent_source_files": omni_files,
+        "main_agent_module_imports": main_imports,
+        "main_agent_source_files": main_files,
         "embedded_model_examples": examples,
     }
     return problems, summary

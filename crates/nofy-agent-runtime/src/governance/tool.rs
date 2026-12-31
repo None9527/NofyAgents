@@ -176,10 +176,10 @@ where
         tool_calls: 1,
         ..Default::default()
     };
-    let activity = if resumable {
-        BudgetActivity::None
-    } else {
+    let activity = if dispatch.requires_operation_slot(&context.extensions, &call.arguments) {
         BudgetActivity::Operation
+    } else {
+        BudgetActivity::None
     };
     let held = match runtime::reserve(
         &run,

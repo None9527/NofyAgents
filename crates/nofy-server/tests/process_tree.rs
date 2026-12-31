@@ -289,7 +289,7 @@ async fn lifecycle(work: &Path, config: Config) {
     assert!(!scratch.exists());
     assert!(dropped.load(Ordering::SeqCst));
 
-    // Admission is bounded before any blocking acquisition is scheduled.
+    // Physical admission is bounded; excess callers wait without creating another owner.
     let first = workspace(work, "parallel-first");
     let second = workspace(work, "parallel-second");
     let (a, ac, _, _) = start(&manager, &config, &first, Duration::from_secs(20));
@@ -309,21 +309,37 @@ async fn lifecycle(work: &Path, config: Config) {
         })
         .flatten()
         .collect();
-    let third = invocation(work, "raise Exception('must not execute')".into());
+    let third = workspace(work, "parallel-queued");
+    let (mut c, cc, queued_scratch, queued_dropped) =
+        start(&manager, &config, &third, Duration::from_secs(20));
     assert!(
-        manager
-            .supervise(
-                config.clone(),
-                daemon_bin(),
-                third,
-                CancellationToken::new(),
-                ()
-            )
+        tokio::time::timeout(Duration::from_millis(150), &mut c)
             .await
-            .unwrap_err()
-            .to_string()
-            .contains("two supervised owners")
+            .is_err(),
+        "capacity pressure must wait rather than fail or launch a third owner"
     );
+    assert_eq!(manager.active(), 2);
+    assert_eq!(manager.pending().unwrap(), 2);
+    assert!(!third.join("ready.json").exists());
+    assert!(queued_scratch.exists());
+    assert!(!queued_dropped.load(Ordering::SeqCst));
+    cc.cancel();
+    let cancelled = tokio::time::timeout(Duration::from_secs(5), &mut c)
+        .await
+        .expect("queued cancellation must not wait for a physical owner to finish")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        cancelled
+            .to_string()
+            .contains("cancelled before acquisition"),
+        "{cancelled}"
+    );
+    assert!(!third.join("ready.json").exists());
+    assert!(!queued_scratch.exists());
+    assert!(queued_dropped.load(Ordering::SeqCst));
+    assert_eq!(manager.active(), 2);
+    assert_eq!(manager.pending().unwrap(), 2);
     ac.cancel();
     bc.cancel();
     assert!(a.await.unwrap().is_err());

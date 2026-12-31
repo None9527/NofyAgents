@@ -215,6 +215,63 @@ impl<A: RuntimeAuthority> DurableApprovalPolicy<A> {
     pub fn new(store: A) -> Self {
         Self { store }
     }
+
+    // An owned async tool child can remain alive at its approval gate while
+    // Main continues independent work. No physical operation is admitted yet.
+    // Observe the original decision via the existing work-change stream and
+    // recorded approvals; never infer permission from a model's claim or a
+    // changed request. Recording a decision alone must not wake this live wait.
+    async fn wait_attached_approval(
+        &self,
+        request: &ApprovalRequest,
+        context: &RunContext,
+    ) -> Result<bool, Error> {
+        use crate::runtime_contract::{GovernanceQueries, WorkQueries};
+        let key = request.key()?;
+        let lineage = context
+            .capabilities
+            .get::<crate::events::RunLineage>()
+            .ok_or_else(|| {
+                Error::Checkpoint("live approval requires the authoritative root lineage".into())
+            })?;
+        let root_run_id = &lineage.root_run_id;
+        let mut after = None;
+        loop {
+            let approvals =
+                GovernanceQueries::recorded_approvals(&self.store, &request.run_id).await?;
+            let mut exists = false;
+            for (original, decision, _, continuation) in approvals {
+                if original.key()? != key {
+                    continue;
+                }
+                exists = true;
+                if original.call != request.call {
+                    return Err(Error::Checkpoint(
+                        "live approval request identity changed".into(),
+                    ));
+                }
+                if continuation.as_deref() == Some(root_run_id.as_str())
+                    && let Some(decision) = decision
+                {
+                    return Ok(decision);
+                }
+            }
+            if !exists {
+                return Err(Error::Checkpoint(
+                    "original live approval request disappeared".into(),
+                ));
+            }
+            let changed = tokio::select! {
+                biased;
+                _ = context.cancel.cancelled() => return Err(crate::governance::cancellation_error(context)),
+                changed = WorkQueries::wait_work(
+                    &self.store, false, root_run_id, after,
+                    vec![request.run_id.clone()], 64, Duration::from_secs(1)
+                ) => changed?,
+            };
+            after = Some(changed.watermark);
+        }
+    }
 }
 #[async_trait::async_trait]
 impl<A: RuntimeAuthority> Policy for DurableApprovalPolicy<A> {
@@ -255,6 +312,16 @@ impl<A: RuntimeAuthority> Policy for DurableApprovalPolicy<A> {
             rule,
         )
         .await?;
+        let decision = if decision.is_none()
+            && let Some(wait) = context
+                .capabilities
+                .get::<crate::composition::LiveAttachedApproval>()
+            && wait.may_wait(context)?
+        {
+            Some(self.wait_attached_approval(&request, context).await?)
+        } else {
+            decision
+        };
         Ok(match decision {
             Some(true) => {
                 if let Some(approval) = context.capabilities.get::<ToolApprovalState>() {

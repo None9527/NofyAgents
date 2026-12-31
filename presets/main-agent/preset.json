@@ -704,7 +704,8 @@
           },
           "attached_targets": [
             "task",
-            "assemble"
+            "assemble",
+            "run_command"
           ],
           "build_targets": {
             "$parameter": "/sdk_build_targets"
@@ -786,6 +787,9 @@
           },
           "schema_version": 1,
           "settings": {
+            "attached_tool_programs": [
+              "run_command"
+            ],
             "input_delivery": {
               "duplex": true
             },

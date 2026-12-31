@@ -32,6 +32,18 @@ pub trait ToolDispatch: Send + Sync {
         ApprovalEffect::Unknown
     }
 
+    /// Physical operation capacity is distinct from logical tool accounting
+    /// and durable resumability. A trusted passive observer can wait on work
+    /// without occupying the capacity needed by that work. Legacy dispatchers
+    /// preserve the original resumable/non-resumable classification.
+    fn requires_operation_slot(
+        &self,
+        _context: &super::context::TypedExtensions,
+        _arguments: &Value,
+    ) -> bool {
+        !self.is_resumable()
+    }
+
     /// Optional native executor boundary, never inferred from a tool name,
     /// schema, model argument or result. A trusted dispatcher may certify
     /// this only when execution is confined to the identified workspace,

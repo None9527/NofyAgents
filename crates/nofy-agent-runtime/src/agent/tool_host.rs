@@ -41,6 +41,82 @@ impl Agent {
         }
     }
 
+    /// Build an opt-in attached view of present static tools. The physical
+    /// primitive remains unmodified and non-resumable; only the child
+    /// ToolRuntime is resumable, with the parent's actual local policies and
+    /// middleware. The inherited floor/governance remain in RunContext.
+    pub(super) fn attached_drivers(
+        &self,
+        context: &RunContext,
+    ) -> Result<Option<(ToolCatalog, Vec<String>)>, Error> {
+        if self.settings.attached_tool_programs.is_empty() {
+            // Do not alter old/frozen resumable target discovery.
+            return Ok(None);
+        }
+        if let Some(inherited) = context.capabilities.get::<crate::tasks::Drivers>() {
+            for name in &self.settings.attached_tool_programs {
+                if inherited.0.get(name).is_some() {
+                    return Err(Error::Composition(format!(
+                        "attached primitive conflicts with an inherited driver: {name}"
+                    )));
+                }
+            }
+        }
+        let exposes = crate::policy::exposed_tools(context, &self.policies);
+        let mut tools = ToolCatalog::new();
+        let mut primitives = Vec::new();
+        for name in self.tools.names() {
+            if name == "agent_messages" || name.starts_with("nofy_") {
+                continue;
+            }
+            let Some(entry) = self.tools.get(&name) else {
+                continue;
+            };
+            if entry.dispatch.is_resumable() {
+                // Existing resumable controllers keep their original semantics.
+                tools.insert(entry.clone())?;
+            } else if self.model.is_some()
+                && self.settings.attached_tool_programs.contains(&name)
+                && self.checkpoint.is_some()
+                && exposes(&name)
+                && entry.dispatch.should_advertise(&context.capabilities)
+            {
+                let mut primitive = ToolCatalog::new();
+                if entry.dispatch.direct_result_contract().is_some() {
+                    // Direct-final-response contracts rely on a sampled model
+                    // turn and are not ordinary primitive task results.
+                    return Err(Error::Composition(format!(
+                        "attached primitive cannot be a direct-result tool: {name}"
+                    )));
+                }
+                primitive.insert(entry.clone())?;
+                let mut program = Self::tool_program(format!("attached:{name}"), primitive);
+                program.settings.scope_identity = self.settings.scope_identity;
+                program.settings.tool_argument_coercion = self.settings.tool_argument_coercion;
+                program.policies = self.policies.clone();
+                program.required_policies = self.required_policies.clone();
+                program.middleware = self.middleware.clone();
+                // Preserve admission/control hooks and recipe boundaries for
+                // the actual primitive. The program has no model or context
+                // sources; its root declares only the addressed static tool.
+                program.hooks = self.hooks.clone();
+                program.recipe = self.recipe.clone();
+                program.composition = crate::identity::extend(
+                    self.settings.scope_identity,
+                    serde_json::to_string(&(
+                        &self.composition,
+                        "attached-primitive/v1",
+                        &entry.definition,
+                    ))
+                    .map_err(|e| Error::Composition(e.to_string()))?,
+                );
+                tools.insert(crate::composition::attached_primitive(program, entry))?;
+                primitives.push(name);
+            }
+        }
+        Ok(Some((tools, primitives)))
+    }
+
     pub(crate) fn tool_policy(&mut self, policy: Arc<dyn Policy>) {
         self.policies.push(policy);
     }

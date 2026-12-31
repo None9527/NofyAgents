@@ -511,17 +511,44 @@ class NofyHttpClient:
         auto_approve: bool = False,
         on_paused: Callable[[dict[str, Any]], bool] | None = None,
         approval_scope: Callable[[dict[str, Any]], str] | None = None,
+        watch_running_approvals: bool = False,
     ) -> tuple[dict[str, Any], bool]:
         """Poll `run.wait(mode=settled)` until terminal. Returns (result_body, timed_out)."""
         deadline = time.monotonic() + timeout_sec
         approved_ids: set[str] = set()
         max_auto_approvals = 64
+
+        def approve_pending(recovery: dict[str, Any]) -> set[str]:
+            approved_now = set()
+            # Explicit isolated operator policy only; never approve a human
+            # answer or manufacture an approval from model-provided IDs.
+            if recovery.get("human_gates"):
+                return approved_now
+            for apr in recovery.get("approvals") or []:
+                aid = str(apr.get("approval_id") or "")
+                if not aid.startswith("apr_") or aid in approved_ids:
+                    continue
+                if len(approved_ids) >= max_auto_approvals:
+                    break
+                scope = approval_scope(apr) if approval_scope is not None else "once"
+                if scope not in ("once", "root"):
+                    raise ValueError("invalid isolated evaluation approval scope")
+                ctl = self.run_control(run_id, {
+                    "action": "approve", "approval_id": aid, "allow": True,
+                    "continue_run": True, "scope": scope, "idempotency_key": f"live-apr-{aid}",
+                })
+                if 200 <= ctl.status < 300:
+                    approved_ids.add(aid)
+                    approved_now.add(aid)
+            return approved_now
+
+        watch = watch_running_approvals and auto_approve and on_paused is None
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 res = self.run_inspect(run_id, view="result")
                 return res.body, True
-            wait_ms = min(15000, max(500, int(remaining * 1000)))
+            wait_ms = min(1000 if watch else 15000, max(1, int(remaining * 1000)))
             resp = self.run_wait(run_id, mode="settled", timeout_ms=wait_ms)
             if resp.status != 200:
                 raise RuntimeError(
@@ -529,6 +556,10 @@ class NofyHttpClient:
                         f"run.wait({run_id}) returned HTTP {resp.status}: {resp.body}"
                     )
                 )
+            if watch and not resp.body.get("settled"):
+                recovery = self.run_inspect(run_id, view="recovery")
+                if recovery.status == 200:
+                    approve_pending(recovery.body)
             if resp.body.get("settled"):
                 res = self.run_inspect(run_id, view="result")
                 status = str(res.body.get("status") or "")
@@ -539,34 +570,10 @@ class NofyHttpClient:
                     if on_paused is not None:
                         handled = bool(on_paused(recovery))
                     elif auto_approve:
-                        # Never auto-approve human input gates (`hum_*`).
                         if recovery.get("human_gates"):
                             return res.body, False
-                        approvals = recovery.get("approvals") or []
-                        for apr in approvals:
-                            aid = str(apr.get("approval_id") or "")
-                            if not aid.startswith("apr_") or aid in approved_ids:
-                                continue
-                            if len(approved_ids) >= max_auto_approvals:
-                                break
-                            scope = approval_scope(apr) if approval_scope is not None else "once"
-                            if scope not in ("once", "root"):
-                                raise ValueError("invalid isolated evaluation approval scope")
-                            ctl = self.run_control(
-                                run_id,
-                                {
-                                    "action": "approve",
-                                    "approval_id": aid,
-                                    "allow": True,
-                                    "continue_run": True,
-                                    "scope": scope,
-                                    "idempotency_key": f"live-apr-{aid}",
-                                },
-                            )
-                            if 200 <= ctl.status < 300:
-                                handled = True
-                                approved_ids.add(aid)
-                                approved_now.add(aid)
+                        approved_now = approve_pending(recovery)
+                        handled = bool(approved_now)
                     if handled:
                         # Avoid race where run.wait(settled) reads stale paused snapshot before worker resumes:
                         # after `approve` writes the decision, `recovery.approvals` immediately empties while

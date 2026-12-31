@@ -231,14 +231,37 @@ impl Agent {
                 ),
             };
             context.capabilities.insert_arc(board);
-            let (scope, owner) = crate::tasks::Scope::open(
-                &context,
-                self.checkpoint.clone(),
-                &self.composition,
-                Some(&self.tools),
-            )
-            .await?;
+            let drivers = self.attached_drivers(&context)?;
+            let (scope, owner) = if let Some((drivers, primitives)) = &drivers {
+                crate::tasks::Scope::open_with_wait_policy(
+                    &context,
+                    self.checkpoint.clone(),
+                    &self.composition,
+                    Some(drivers),
+                    true,
+                    primitives.clone(),
+                )
+                .await?
+            } else {
+                crate::tasks::Scope::open(
+                    &context,
+                    self.checkpoint.clone(),
+                    &self.composition,
+                    Some(&self.tools),
+                )
+                .await?
+            };
             context.capabilities.insert(scope.clone());
+            #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+            if !self.settings.attached_tool_programs.is_empty() && self.model.is_some() {
+                // With actual attached primitive siblings, pausing the whole
+                // root for another approval would destroy their owned futures.
+                context
+                    .capabilities
+                    .insert(crate::composition::LiveAttachedApproval::new(
+                        &context, true,
+                    ));
+            }
             task_owner = Some(owner);
             task_scope = Some(scope.clone());
             if input.resume {

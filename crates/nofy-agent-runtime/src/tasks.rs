@@ -131,11 +131,16 @@ struct PreparedLaunch {
     token: CancellationToken,
     ctx: ToolCallContext,
     control: ChildControl,
+    primitive: bool,
+}
+struct ActiveTask {
+    token: CancellationToken,
+    primitive: bool,
 }
 /// Only the invocation owns this value. Task futures never hold it strongly.
 pub(crate) struct Owner {
     tasks: Mutex<JoinSet<()>>,
-    cancels: Mutex<BTreeMap<String, CancellationToken>>,
+    cancels: Mutex<BTreeMap<String, ActiveTask>>,
     parent_cancel: CancellationToken,
     lease_lost: Option<Arc<LeaseLost>>,
 }
@@ -180,10 +185,34 @@ pub struct Scope {
     drivers: ToolCatalog,
     context: RunContext,
     store: Option<Arc<dyn Checkpointer>>,
+    passive_waits: bool,
+    primitive_drivers: Vec<String>,
 }
 impl Scope {
     pub fn drivers(&self) -> &ToolCatalog {
         &self.drivers
+    }
+
+    /// New model-free attached execution opts into separately accounted
+    /// passive waits. Historical scopes retain their release semantics.
+    pub fn supports_passive_waits(&self) -> bool {
+        self.passive_waits
+    }
+
+    // Presence in the owner (not a historical journal entry) is the native
+    // proof that unwinding the current invocation may destroy another live
+    // primitive task. Existing model tasks retain their pause/reconcile boundary.
+    // No extra scheduler or cumulative task count.
+    #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+    pub(crate) fn has_owned_live_primitives(&self) -> Result<bool, Error> {
+        let Some(owner) = self.owner.upgrade() else {
+            return Ok(false);
+        };
+        let cancels = owner
+            .cancels
+            .lock()
+            .map_err(|_| Error::Checkpoint("task cancellation lock poisoned".into()))?;
+        Ok(cancels.values().any(|task| task.primitive))
     }
 
     pub(crate) async fn open(
@@ -191,6 +220,25 @@ impl Scope {
         store: Option<Arc<dyn Checkpointer>>,
         composition: &str,
         fallback_tools: Option<&ToolCatalog>,
+    ) -> Result<(Self, Arc<Owner>), Error> {
+        Self::open_with_wait_policy(
+            context,
+            store,
+            composition,
+            fallback_tools,
+            false,
+            Vec::new(),
+        )
+        .await
+    }
+
+    pub(crate) async fn open_with_wait_policy(
+        context: &RunContext,
+        store: Option<Arc<dyn Checkpointer>>,
+        composition: &str,
+        fallback_tools: Option<&ToolCatalog>,
+        passive_waits: bool,
+        primitive_drivers: Vec<String>,
     ) -> Result<(Self, Arc<Owner>), Error> {
         let journal = TaskStorage::open(
             store.clone(),
@@ -237,6 +285,8 @@ impl Scope {
                 drivers,
                 context: context.clone(),
                 store,
+                passive_waits,
+                primitive_drivers,
             },
             owner,
         ))
@@ -350,6 +400,7 @@ impl Scope {
         if entry.dispatch.recovery_identity().as_deref() != Some(task.identity.as_str()) {
             return Err(Error::Checkpoint("task driver changed on recovery".into()));
         }
+        let primitive = self.primitive_drivers.contains(&task.tool);
         let tool_id = nofy_tool::protocol::ToolId::new(task.tool)
             .map_err(|e| Error::Checkpoint(format!("invalid task tool name on recovery: {e}")))?;
         let token = self.context.cancel.child_token();
@@ -374,6 +425,7 @@ impl Scope {
             token,
             ctx,
             control,
+            primitive,
         })
     }
     fn start_prepared(&self, owner: &Arc<Owner>, prepared: PreparedLaunch) -> Result<(), Error> {
@@ -385,6 +437,7 @@ impl Scope {
             token,
             ctx,
             control,
+            primitive,
         } = prepared;
         {
             let mut cancels = owner
@@ -396,7 +449,7 @@ impl Scope {
                     "attached task already owns a live launch".into(),
                 ));
             }
-            cancels.insert(task_id.clone(), token);
+            cancels.insert(task_id.clone(), ActiveTask { token, primitive });
         }
         let shared = self.shared.clone();
         let weak_owner = Arc::downgrade(owner);
@@ -494,8 +547,8 @@ impl Scope {
                 .cancels
                 .lock()
                 .map_err(|_| Error::Checkpoint("task cancellation lock poisoned".into()))?;
-            if let Some(token) = cancels.get(id) {
-                token.cancel();
+            if let Some(task) = cancels.get(id) {
+                task.token.cancel();
             }
         }
         self.peek(Some(id)).await

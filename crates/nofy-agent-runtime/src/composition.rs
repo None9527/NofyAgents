@@ -20,6 +20,37 @@ pub(crate) enum ChildOutcome {
 #[derive(Clone)]
 pub(crate) struct ParentCheckpointer(pub Arc<dyn crate::Checkpointer>);
 
+/// New opt-in attached primitive (or its root with live owned siblings)
+/// can await the original durable approval without unwinding the task owner.
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+pub(crate) struct LiveAttachedApproval {
+    run_id: String,
+    thread_id: String,
+    require_owned_children: bool,
+}
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+impl LiveAttachedApproval {
+    pub(crate) fn new(run: &RunContext, require_owned_children: bool) -> Self {
+        Self {
+            run_id: run.run_id.clone(),
+            thread_id: run.thread_id.clone(),
+            require_owned_children,
+        }
+    }
+    pub(crate) fn may_wait(&self, run: &RunContext) -> Result<bool, Error> {
+        if self.run_id != run.run_id || self.thread_id != run.thread_id {
+            return Ok(false);
+        }
+        if self.require_owned_children {
+            return match run.capabilities.get::<crate::tasks::Scope>() {
+                Some(scope) => scope.has_owned_live_primitives(),
+                None => Ok(false),
+            };
+        }
+        Ok(true)
+    }
+}
+
 #[async_trait::async_trait]
 pub(crate) trait ChildObserver: Send + Sync {
     #[cfg(feature = "workflow")]
@@ -61,7 +92,12 @@ pub(crate) struct ControlNodeRecord {
 #[derive(Clone)]
 pub(crate) struct ChildObserverBinding(pub Arc<dyn ChildObserver>);
 
-struct ChildAgent(Agent);
+struct ChildAgent {
+    program: Agent,
+    // A primitive tool is a model-free program, not a resumable physical
+    // dispatcher. The child checkpoint protects the actual tool admission.
+    primitive: Option<String>,
+}
 
 // A task boundary prevents recursive Agent polling from consuming one host
 // stack per level. JoinSet owns the child: dropping an interrupted parent
@@ -197,7 +233,7 @@ impl ToolDispatch for ChildAgent {
         true
     }
     fn recovery_identity(&self) -> Option<String> {
-        Some(self.0.composition_identity().to_string())
+        Some(self.program.composition_identity().to_string())
     }
     async fn call(
         &self,
@@ -213,12 +249,16 @@ impl ToolDispatch for ChildAgent {
                 )
             })?;
             let mut child_context = (*parent).clone();
-            crate::identity::bind(&mut child_context, self.0.settings().scope_identity)
+            crate::identity::bind(&mut child_context, self.program.settings().scope_identity)
                 .map_err(|error| nofy_tool::runtime::ToolError::custom("child_identity", error.to_string()))?;
             let identity = crate::identity::child_id(&child_context, &parent.thread_id, &parent.run_id,
                 context.get::<crate::context::ToolInvocationState>().map(|view|view.state().model_sequence), context.call_id.as_str());
             child_context.thread_id = identity.clone();
             child_context.run_id = identity;
+            #[cfg(any(feature = "sqlite", feature = "network-storage"))]
+            if self.primitive.is_some() {
+                child_context.capabilities.insert(LiveAttachedApproval::new(&child_context, false));
+            }
             if let Some(control) = parent.capabilities.get::<crate::governance::BudgetControl>() {
                 let mut control = (*control).clone();
                 control.depth = control.depth.checked_add(1).ok_or_else(|| nofy_tool::runtime::ToolError::custom("child_depth", "child depth overflow"))?;
@@ -229,10 +269,18 @@ impl ToolDispatch for ChildAgent {
                 root_run_id:lineage.as_ref().map_or_else(||parent.run_id.clone(),|lineage|lineage.root_run_id.clone()),
                 parent_run_id:Some(parent.run_id.clone()),node_id:Some(context.call_id.as_str().to_string()),
             });
-            let input = args.get("prompt").and_then(|v| v.as_str()).ok_or_else(|| {
-                nofy_tool::runtime::ToolError::invalid_arguments("prompt must be a string")
-            })?;
-            let mut child=self.0.clone();
+            let (mut child, input, initial) = if let Some(name) = &self.primitive {
+                let call = crate::ToolCall { id: "attached-root".into(), name: name.clone(), arguments: args };
+                let input = serde_json::to_string(&call).map_err(|e| nofy_tool::runtime::ToolError::invalid_arguments(e.to_string()))?;
+                let program = self.program.bind_tool_program(call)
+                    .map_err(|e| nofy_tool::runtime::ToolError::invalid_arguments(e.to_string()))?;
+                (program, input, RunInput::default())
+            } else {
+                let input = args.get("prompt").and_then(|v| v.as_str()).ok_or_else(|| {
+                    nofy_tool::runtime::ToolError::invalid_arguments("prompt must be a string")
+                })?.to_owned();
+                (self.program.clone(), input.clone(), RunInput::new(input))
+            };
             // One root owns the execution tree's transactional fence. A child
             // keeps its standalone backend only when no parent store is bound.
             if let Some(store)=context.get::<ParentCheckpointer>() {
@@ -254,12 +302,14 @@ impl ToolDispatch for ChildAgent {
                 if cancelled.address.run_id!=child_context.run_id || cancelled.address.thread_id!=child_context.thread_id || cancelled.address.agent!=child.name() || root.as_deref()!=Some(&cancelled.address.root_run_id) {
                     return Err(nofy_tool::runtime::ToolError::custom("child_control","cancel resume recipient changed"));
                 }
-                if has_state {RunInput::resume_after_cancel(cancelled.through)} else {RunInput::new(input)}
+                if has_state {RunInput::resume_after_cancel(cancelled.through)} else {initial.clone()}
             }else if let Some(command)=retry {
                 if !has_state {return Err(nofy_tool::runtime::ToolError::custom("child_control","retry target has no checkpoint"));}
                 RunInput::retry_model(command)
-            }else if has_state {RunInput::resume()} else {RunInput::new(input)};
-            child_hook(&parent,&child_context,"subagent_start",serde_json::json!({"id":child_context.run_id,"agent":child.name()}),&context).await?;
+            }else if has_state {RunInput::resume()} else {initial.clone()};
+            if self.primitive.is_none() {
+                child_hook(&parent,&child_context,"subagent_start",serde_json::json!({"id":child_context.run_id,"agent":child.name()}),&context).await?;
+            }
             let observer=parent.capabilities.get::<ChildObserverBinding>();
             if let Some(observer)=&observer {
                 observer.0.started(&parent,&child_context,&child).await
@@ -275,7 +325,7 @@ impl ToolDispatch for ChildAgent {
                 "child-control",
                 &[&child_context.run_id, &epoch.to_string()],
             );
-            let fingerprint = crate::governance::child_fingerprint(child.composition_identity(), input);
+            let fingerprint = crate::governance::child_fingerprint(child.composition_identity(), &input);
             let admission = crate::governance::reserve(&child_context, &operation, &fingerprint, cost,
                 crate::governance::BudgetActivity::Child, false, resume).await;
             let outcome = match admission {
@@ -311,12 +361,24 @@ impl ToolDispatch for ChildAgent {
                 observer.0.finished(&child_context,&outcome).await
                     .map_err(|e| nofy_tool::runtime::ToolError::custom("child_receipt",e.to_string()))?;
             }
-            if !matches!(&outcome,Ok(RunOutcome::Paused{..}) | Err(Error::Checkpoint(_))) {
+            if self.primitive.is_none() && !matches!(&outcome,Ok(RunOutcome::Paused{..}) | Err(Error::Checkpoint(_))) {
                 let status=outcome.as_ref().map_or("failed", crate::runtime_contract::run_outcome_status);
                 child_hook(&parent,&child_context,"subagent_finished",serde_json::json!({"id":child_context.run_id,"agent":child.name(),"status":status}),&context).await?;
             }
             let nonterminal = match outcome {
                 Ok(RunOutcome::Completed { output, state }) => {
+                    if self.primitive.is_some() {
+                        // Preserve the actual primitive outcome, including non-zero
+                        // command exits. A policy denial is an error, not success.
+                        let Some(crate::Message::Tool { content, is_error, .. }) = state.messages.last() else {
+                            return Err(nofy_tool::runtime::ToolError::custom("attached_result", "tool program completed without its result"));
+                        };
+                        if *is_error {
+                            return Err(nofy_tool::runtime::ToolError::custom("attached_tool_failed", content.to_string()));
+                        }
+                        let value = content.get("value").cloned().ok_or_else(|| nofy_tool::runtime::ToolError::custom("attached_result", "tool program result has no value"))?;
+                        return Ok(TypedToolOutput::from_value(id, value));
+                    }
                     return Ok(TypedToolOutput::from_value(
                         id,
                         serde_json::json!({"output":output,"status":state.completion_info.terminal_status(),"info":state.completion_info}),
@@ -352,6 +414,17 @@ impl ToolDispatch for ChildAgent {
     }
 }
 
+/// Adapt the exact static tool to a model-free, governed child program.
+pub(crate) fn attached_primitive(program: Agent, entry: &ToolEntry) -> ToolEntry {
+    ToolEntry {
+        definition: entry.definition.clone(),
+        dispatch: Arc::new(ChildAgent {
+            program,
+            primitive: Some(entry.definition.function.name.clone()),
+        }),
+    }
+}
+
 impl Agent {
     pub fn as_tool(&self, name: impl Into<String>, description: impl Into<String>) -> ToolEntry {
         ToolEntry {
@@ -362,7 +435,10 @@ impl Agent {
                     "type":"object", "properties":{"prompt":{"type":"string"}}, "required":["prompt"], "additionalProperties":false
                 }),
             ),
-            dispatch: Arc::new(ChildAgent(self.clone())),
+            dispatch: Arc::new(ChildAgent {
+                program: self.clone(),
+                primitive: None,
+            }),
         }
     }
 }

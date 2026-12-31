@@ -29,7 +29,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 const MAX_HELPER_BYTES: u64 = 512 * 1024 * 1024;
@@ -233,6 +233,7 @@ struct WorkerState {
     gate: Mutex<()>,
     stop: CancellationToken,
     quiescing: AtomicBool,
+    maintenance: Notify,
     tasks: TaskTracker,
     slots: Arc<Semaphore>,
 }
@@ -246,6 +247,7 @@ impl Default for Workers {
             gate: Mutex::new(()),
             stop: CancellationToken::new(),
             quiescing: AtomicBool::new(false),
+            maintenance: Notify::new(),
             tasks: TaskTracker::new(),
             slots: Arc::new(Semaphore::new(MAX_TREE_OWNERS as usize)),
         }))
@@ -261,20 +263,43 @@ impl Workers {
         self.0.stop.is_cancelled()
     }
 
-    fn spawn(&self, future: impl std::future::Future<Output = ()> + Send + 'static) -> Result<()> {
-        let _gate = self.0.gate.lock().map_err(tree_unavailable)?;
+    fn check_admission(&self, cancel: &CancellationToken) -> Result<()> {
         if self.stopped() {
             return Err(tree_unavailable("manager is shutting down"));
         }
         if self.0.quiescing.load(Ordering::Acquire) {
             return Err(tree_unavailable("manager is quiescing for maintenance"));
         }
-        let slot = self
-            .0
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| tree_unavailable("two supervised owners are still active"))?;
+        if cancel.is_cancelled() {
+            return Err(tree_unavailable("cancelled before acquisition"));
+        }
+        Ok(())
+    }
+
+    /// Capacity is a recyclable physical owner slot, not a command failure.
+    /// A queued caller holds no owner task and cannot cross a maintenance fence.
+    async fn spawn(
+        &self,
+        cancel: &CancellationToken,
+        future: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Result<()> {
+        let maintenance = self.0.maintenance.notified();
+        tokio::pin!(maintenance);
+        maintenance.as_mut().enable();
+        {
+            let _gate = self.0.gate.lock().map_err(tree_unavailable)?;
+            self.check_admission(cancel)?;
+        }
+        let slot = tokio::select! {
+            biased;
+            _ = self.0.stop.cancelled() => return Err(tree_unavailable("manager is shutting down")),
+            _ = cancel.cancelled() => return Err(tree_unavailable("cancelled before acquisition")),
+            _ = &mut maintenance => return Err(tree_unavailable("manager is quiescing for maintenance")),
+            permit = self.0.slots.clone().acquire_owned() =>
+                permit.map_err(|_| tree_unavailable("manager is shutting down"))?,
+        };
+        let _gate = self.0.gate.lock().map_err(tree_unavailable)?;
+        self.check_admission(cancel)?;
         self.0.tasks.spawn(async move {
             let _slot = slot;
             future.await;
@@ -308,6 +333,9 @@ impl Workers {
             if self.0.quiescing.swap(true, Ordering::AcqRel) {
                 return Err(tree_unavailable("manager is already quiescing"));
             }
+            // Reject already-queued admissions before maintenance acquires
+            // all permits: their held scratch/cache leases must be released.
+            self.0.maintenance.notify_waiters();
         }
         let reset = QuiesceFlagReset(self.0.clone());
         let permits = tokio::time::timeout(
@@ -1412,24 +1440,27 @@ impl ProcessTreeManager {
         let daemon = self.daemon.clone();
         let stop_token = self.workers.0.stop.clone();
 
-        self.workers.spawn(async move {
-            let _hold = hold;
-            let combined_cancel = CancellationToken::new();
-            let combined_watch = combined_cancel.clone();
-            let monitor = tokio::spawn(async move {
-                tokio::select! {
-                    biased;
-                    _ = dropped.cancelled() => combined_watch.cancel(),
-                    _ = cancel.cancelled() => combined_watch.cancel(),
-                    _ = stop_token.cancelled() => combined_watch.cancel(),
-                }
-            });
-            let result = daemon
-                .run_namespace_one_shot(invocation, sandbox, limits, combined_cancel)
-                .await;
-            monitor.abort();
-            let _ = tx.send(result);
-        })?;
+        let admission_cancel = cancel.clone();
+        self.workers
+            .spawn(&admission_cancel, async move {
+                let _hold = hold;
+                let combined_cancel = CancellationToken::new();
+                let combined_watch = combined_cancel.clone();
+                let monitor = tokio::spawn(async move {
+                    tokio::select! {
+                        biased;
+                        _ = dropped.cancelled() => combined_watch.cancel(),
+                        _ = cancel.cancelled() => combined_watch.cancel(),
+                        _ = stop_token.cancelled() => combined_watch.cancel(),
+                    }
+                });
+                let result = daemon
+                    .run_namespace_one_shot(invocation, sandbox, limits, combined_cancel)
+                    .await;
+                monitor.abort();
+                let _ = tx.send(result);
+            })
+            .await?;
 
         rx.await.map_err(|_| {
             tree_unavailable("namespace supervision owner stopped without a receipt")
@@ -1477,7 +1508,8 @@ impl ProcessTreeManager {
         let _drop = dropped.clone().drop_guard();
         let manager = self.clone();
 
-        self.workers.spawn(async move {
+        let admission_cancel = cancel.clone();
+        self.workers.spawn(&admission_cancel, async move {
             let _hold = hold;
             let mut sender = Some(sender);
 
@@ -1613,7 +1645,7 @@ impl ProcessTreeManager {
 
             writer_done.cancel();
             let _ = control_task.await;
-        })?;
+        }).await?;
 
         receiver
             .await
@@ -1655,6 +1687,134 @@ fn has_pending_journal_entries(journal_dir: &Path) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod owner_queue_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn physical_capacity_waits_and_recycles_without_extra_owner() {
+        let workers = Workers::default();
+        let cancel = CancellationToken::new();
+        let release = CancellationToken::new();
+        for _ in 0..MAX_TREE_OWNERS {
+            let release = release.clone();
+            workers
+                .spawn(&cancel, async move { release.cancelled().await })
+                .await
+                .unwrap();
+        }
+        assert_eq!(workers.0.tasks.len(), MAX_TREE_OWNERS as usize);
+        let (sent, received) = oneshot::channel();
+        let queued = workers.spawn(&cancel, async move {
+            sent.send(()).unwrap();
+        });
+        tokio::pin!(queued);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut queued)
+                .await
+                .is_err()
+        );
+        assert_eq!(workers.0.tasks.len(), MAX_TREE_OWNERS as usize);
+        release.cancel();
+        tokio::time::timeout(Duration::from_secs(2), &mut queued)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), received)
+            .await
+            .unwrap()
+            .unwrap();
+        workers.drain().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancel_and_shutdown_prevent_queued_dispatch() {
+        for shutdown in [false, true] {
+            let workers = Workers::default();
+            let cancel = CancellationToken::new();
+            let held = workers
+                .0
+                .slots
+                .clone()
+                .acquire_many_owned(MAX_TREE_OWNERS)
+                .await
+                .unwrap();
+            let observed = Arc::new(AtomicBool::new(false));
+            let witness = observed.clone();
+            let queued = workers.spawn(&cancel, async move {
+                witness.store(true, Ordering::Release);
+            });
+            tokio::pin!(queued);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), &mut queued)
+                    .await
+                    .is_err()
+            );
+            if shutdown {
+                workers.stop().unwrap();
+            } else {
+                cancel.cancel();
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), &mut queued)
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+            drop(held);
+            workers.drain().await.unwrap();
+            assert!(!observed.load(Ordering::Acquire));
+        }
+    }
+
+    #[tokio::test]
+    async fn maintenance_rejects_queued_admission_before_holding_all_permits() {
+        let workers = Workers::default();
+        let cancel = CancellationToken::new();
+        let held = workers
+            .0
+            .slots
+            .clone()
+            .acquire_many_owned(MAX_TREE_OWNERS)
+            .await
+            .unwrap();
+        let observed = Arc::new(AtomicBool::new(false));
+        let witness = observed.clone();
+        let queued = workers.spawn(&cancel, async move {
+            witness.store(true, Ordering::Release);
+        });
+        tokio::pin!(queued);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut queued)
+                .await
+                .is_err()
+        );
+        let maintenance = workers.quiesce();
+        tokio::pin!(maintenance);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut maintenance)
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), &mut queued)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        drop(held);
+        let guard = tokio::time::timeout(Duration::from_secs(2), &mut maintenance)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(workers.spawn(&cancel, async {}).await.is_err());
+        drop(guard);
+        workers.spawn(&cancel, async {}).await.unwrap();
+        workers.drain().await.unwrap();
+        assert!(!observed.load(Ordering::Acquire));
+    }
 }
 
 #[cfg(all(test, unix))]

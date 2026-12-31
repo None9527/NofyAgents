@@ -30,6 +30,8 @@ pub struct DefinitionSettings {
     pub tool_argument_coercion: crate::settings::ToolArgumentCoercion,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recover_confirmed_length: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attached_tool_programs: Vec<String>,
 }
 
 /// Versioned declarative configuration entry point for compiling an `Agent`;
@@ -256,6 +258,7 @@ pub fn compile_agent(
             scope_identity: definition.settings.scope_identity,
             tool_argument_coercion: definition.settings.tool_argument_coercion,
             recover_confirmed_length: definition.settings.recover_confirmed_length,
+            attached_tool_programs: definition.settings.attached_tool_programs.clone(),
         });
     for reference in &definition.tool_packs {
         if let ModuleInstance::ToolPack(tools) = get(reference, ModuleKind::ToolPack)? {

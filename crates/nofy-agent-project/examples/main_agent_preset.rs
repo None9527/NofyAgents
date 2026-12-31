@@ -932,7 +932,7 @@ fn main() -> Result<()> {
                     "config": {
                         "allow_operations": {"$parameter":"/sdk_operations"},
                         "build_targets": {"$parameter":"/sdk_build_targets"},
-                        "attached_targets": ["task", "assemble"]
+                        "attached_targets": ["task", "assemble", "run_command"]
                     }
                 }
             ],
@@ -975,7 +975,8 @@ fn main() -> Result<()> {
                             "max_steps": {"$parameter": "/max_steps"},
                             "model": {"$parameter": "/model_settings"},
                             "tool_argument_coercion": {"$parameter": "/tool_argument_coercion"},
-                            "recover_confirmed_length": true
+                            "recover_confirmed_length": true,
+                            "attached_tool_programs": ["run_command"]
                         }
                     }
                 }

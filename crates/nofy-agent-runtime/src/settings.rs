@@ -53,6 +53,10 @@ pub struct Settings {
     /// fresh semantic decision. Legacy definitions retain terminal behavior.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recover_confirmed_length: bool,
+    /// Existing static tools eligible for model-free attached execution.
+    /// This does not grant a tool or bypass its ordinary admission policy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attached_tool_programs: Vec<String>,
 }
 
 impl Default for Settings {
@@ -64,6 +68,7 @@ impl Default for Settings {
             scope_identity: None,
             tool_argument_coercion: ToolArgumentCoercion::default(),
             recover_confirmed_length: false,
+            attached_tool_programs: Vec::new(),
         }
     }
 }

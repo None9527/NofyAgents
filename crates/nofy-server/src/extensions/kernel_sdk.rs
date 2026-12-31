@@ -597,6 +597,26 @@ impl ToolDispatch for KernelSdkDispatch {
         }
     }
 
+    fn requires_operation_slot(
+        &self,
+        context: &nofy_tool::runtime::context::TypedExtensions,
+        args: &Value,
+    ) -> bool {
+        // Observing existing work or requesting its cancellation cannot
+        // dispatch new physical work. Count logical calls without acquiring
+        // the very capacity they must observe or release. Resume/retry/start
+        // retain ordinary admission; authorization is still checked by the
+        // handlers. Preserve the accounting of older frozen task scopes.
+        let coordination = matches!(self.spec.operation, "run.list" | "run.inspect" | "run.wait")
+            || (self.spec.operation == "run.control"
+                && serde_json::from_value::<RunControlInput>(args.clone())
+                    .is_ok_and(|input| input.action == RunControlAction::Cancel));
+        !(coordination
+            && context
+                .get::<TaskScope>()
+                .is_some_and(|scope| scope.supports_passive_waits()))
+    }
+
     async fn call(
         &self,
         id: nofy_tool::protocol::ToolId,

@@ -190,11 +190,11 @@ impl ModuleFactory for DynamicAssemblyFactory {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Agent {
-        document: AgentDocument,
+        document: Box<AgentDocument>,
         prompt: String,
     },
     Workflow {
-        document: WorkflowDocument,
+        document: Box<WorkflowDocument>,
         input: Value,
     },
 }
@@ -359,7 +359,7 @@ impl Assembly {
                 // Stable child name prevents a changed name from selecting a fresh
                 // checkpoint; full original request still participates in identity.
                 document.agent.name = "dynamic-agent".into();
-                let compiled = compile_document(document, &self.registry)?;
+                let compiled = compile_document(*document, &self.registry)?;
                 self.verify_snapshot(&compiled.snapshot.modules)?;
                 let child = compiled.agent.with_binding(
                     format!("dynamic-request:{fingerprint}"),
@@ -424,7 +424,7 @@ impl Assembly {
                     dependencies: Default::default(),
                 });
                 document.host.bindings.push(request_ref);
-                let workflow = compile_workflow(document, &self.registry)?;
+                let workflow = compile_workflow(*document, &self.registry)?;
                 self.verify_snapshot(&workflow.snapshot.modules)?;
                 Ok((
                     workflow.as_tool(&self.config.name, "Dynamic workflow"),

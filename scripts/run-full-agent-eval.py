@@ -175,6 +175,10 @@ def task_result(client, gateway, manifest_case, deploy, out, scrubber, *, sessio
     payload = {"session_id": session_id, "text": manifest_case["prompt"]} if session_id else {
         "system": deploy["system"], "release": deploy["release"], "program": "main",
         "text": manifest_case["prompt"]}
+    if "approval_mode" in manifest_case:
+        # An isolated operator-selected mode is distinct from a model asking
+        # to approve its own child command. Never infer this from the prompt.
+        payload["approval_mode"] = manifest_case["approval_mode"]
     sent = client.expect_ok(client.session_send(payload), cid)
     rid = str(sent["run_id"])
     write_once(out / (cid + ".run.json"), {"run_id": rid, "session_id": sent.get("session_id")})
@@ -191,6 +195,8 @@ def finish_task_result(client, gateway, manifest_case, deploy, out, scrubber, *,
         from live_eval.confined_workspace_smoke import fixture_root_scope
         kwargs["approval_scope"] = lambda approval: fixture_root_scope(
             approval, manifest_case["confined_approval_workspace"])
+    if manifest_case.get("watch_running_approvals"):
+        kwargs["watch_running_approvals"] = True
     result, timed_out = client.wait_run_settled(
         rid, timeout_sec=manifest_case.get("timeout_sec",300),
         auto_approve=manifest_case.get("approval_policy") == "auto_approve_effects",

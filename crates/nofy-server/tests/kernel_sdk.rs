@@ -33,6 +33,9 @@ use std::{
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+#[path = "kernel_sdk/attached_primitive.rs"]
+mod attached_primitive;
+
 const ADMIN: &str = "kernel-sdk-admin-token-000000000001";
 
 struct NoCredentials;
@@ -187,7 +190,7 @@ async fn authoring_routes_metadata_schema_deploy_and_legacy_404() {
     assert_eq!(protocol["protocol"], "nofy.kernel");
     let presets = protocol["presets"].as_array().expect("presets array");
     assert!(
-        presets.len() == 1 && presets[0]["id"] == "main-agent" && presets[0]["version"] == "0.3.21",
+        presets.len() == 1 && presets[0]["id"] == "main-agent" && presets[0]["version"] == "0.3.22",
         "expected exactly one canonical main-agent preset in protocol metadata: {protocol}"
     );
     assert!(protocol["repositories"].is_array());

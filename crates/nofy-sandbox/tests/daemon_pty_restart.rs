@@ -5,8 +5,8 @@
 #![allow(clippy::disallowed_methods)]
 
 use nofy_sandbox::{
-    DaemonClient, IdleShutdownOutcome, NamespaceLimits, RuntimeSpec, SandboxSpec,
-    SingleProcessProfile,
+    DaemonClient, IdleShutdownOutcome, Invocation, NamespaceLimits, ProcessTreeManager,
+    RuntimeSpec, SandboxSpec, SingleProcessProfile,
 };
 use std::{
     collections::BTreeMap,
@@ -564,4 +564,89 @@ async fn daemon_double_fork_leaves_no_zombie_and_enforces_lock_and_socket_harden
         "symlink at daemon.lock must be rejected fail-closed"
     );
     assert_eq!(std::fs::read(&decoy).unwrap(), b"untouched");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn namespace_command_capacity_waits_for_actual_owner_instead_of_rejecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    make_private_dir(&state_dir);
+    let client = DaemonClient::open_for_state_dir(&state_dir).unwrap();
+    client.install_helper(Path::new(DAEMON_BIN)).unwrap();
+    let probe_scratch = state_dir.join("loader/scratch");
+    make_private_dir(&probe_scratch);
+    let probe = match client.probe_sync(
+        &probe_scratch,
+        &std::fs::canonicalize(&state_dir).unwrap(),
+        None,
+    ) {
+        Ok(report) => report,
+        Err(err) if err.to_string().contains("isolation_unavailable") => return,
+        Err(err) => panic!("daemon probe failed: {err}"),
+    };
+    assert_eq!(probe["enforced"], true, "{probe}");
+    let manager = ProcessTreeManager::from_daemon(client.clone(), None);
+    let launch = |name: &str| {
+        let (sandbox, _) = prepare_sandbox_spec(&state_dir, name);
+        let manager = manager.clone();
+        let invocation = Invocation {
+            program: "/usr/bin/python3".into(),
+            arguments: vec![
+                "-I".into(),
+                "-c".into(),
+                "import json,time; a=time.monotonic_ns(); time.sleep(4); print(json.dumps([a,time.monotonic_ns()]),flush=True)".into(),
+            ],
+            environment: BTreeMap::new(),
+            cwd: "/nofy/scratch".into(),
+            input: vec![],
+            timeout: Duration::from_secs(20),
+            output_limit: 4096,
+        };
+        tokio::spawn(async move {
+            manager
+                .supervise_namespace(
+                    invocation,
+                    sandbox,
+                    NamespaceLimits::default(),
+                    CancellationToken::new(),
+                    (),
+                )
+                .await
+        })
+    };
+    let first = launch("queue-first");
+    let second = launch("queue-second");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while manager.active() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut third = launch("queue-third");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut third)
+            .await
+            .is_err(),
+        "third command must await a physical owner slot, not return a busy error"
+    );
+    assert_eq!(manager.active(), 2);
+    let decode = |out: nofy_sandbox::ExecOutput| {
+        assert_eq!(out.exit_code, Some(0), "{out:?}");
+        let interval: (u64, u64) = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(interval.1 - interval.0 >= 4_000_000_000, "{interval:?}");
+        interval
+    };
+    let (a, b, c) = tokio::join!(first, second, third);
+    let a = decode(a.unwrap().unwrap());
+    let b = decode(b.unwrap().unwrap());
+    let c = decode(c.unwrap().unwrap());
+    assert!(c.0 >= a.1.min(b.1), "{a:?} {b:?} {c:?}");
+    assert!(
+        a.0.max(b.0) < a.1.min(b.1),
+        "first two commands did not overlap: {a:?} {b:?}"
+    );
+    manager.drain().await.unwrap();
+    assert_eq!(manager.active(), 0);
+    client.shutdown_daemon(true).await.unwrap();
 }

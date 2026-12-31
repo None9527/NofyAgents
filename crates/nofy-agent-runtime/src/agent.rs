@@ -97,6 +97,18 @@ impl AgentBuilder {
                 "name and positive max_steps required".into(),
             ));
         }
+        let mut attached = std::collections::BTreeSet::new();
+        for name in &self.settings.attached_tool_programs {
+            if name == "agent_messages"
+                || name.starts_with("nofy_")
+                || nofy_tool::protocol::ToolId::new(name).is_err()
+                || !attached.insert(name)
+            {
+                return Err(Error::Composition(format!(
+                    "invalid attached primitive tool: {name}"
+                )));
+            }
+        }
         let model = components
             .models
             .get(&self.model)
