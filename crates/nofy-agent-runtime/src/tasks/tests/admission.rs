@@ -922,6 +922,18 @@ async fn native_settled_outcome_is_immutable_and_exact_replay_is_noop() {
     );
 }
 
+// The shared fixture must compile with SQLite alone as well as network storage.
+// Test identity uses the existing tempfile dependency; no production UUID feature.
+#[cfg(any(feature = "sqlite", feature = "network-storage"))]
+fn frozen_fixture_suffix() -> String {
+    let dir = tempfile::Builder::new()
+        .prefix("frozen-")
+        .rand_bytes(24)
+        .tempdir()
+        .unwrap();
+    dir.path().file_name().unwrap().to_str().unwrap().to_owned()
+}
+
 #[cfg(any(feature = "sqlite", feature = "network-storage"))]
 async fn exercise_frozen_task_snapshot_native(
     handle: &crate::runtime_contract::RuntimeHandle,
@@ -935,7 +947,7 @@ async fn exercise_frozen_task_snapshot_native(
     };
     use std::time::{Duration, Instant};
 
-    let suffix = uuid::Uuid::new_v4().to_string();
+    let suffix = frozen_fixture_suffix();
     let source_key = format!("frozen-source-{suffix}");
     let context = RunContext::new(format!("thread-{suffix}"), format!("root-{suffix}"));
     let journal_key =
@@ -1252,7 +1264,7 @@ pub(crate) async fn freeze_media_task(
     reference: crate::media::MediaReference,
 ) -> FrozenMediaTask {
     use crate::{lease::LeaseAuthority, state::NativeHistoryWrite};
-    let suffix = uuid::Uuid::new_v4().to_string();
+    let suffix = frozen_fixture_suffix();
     let source_key = format!("frozen-media-parent-{suffix}");
     let context = RunContext::new(
         format!("media-thread-{suffix}"),

@@ -1328,7 +1328,10 @@ fn main() -> Result<()> {
     );
     properties.insert(
         "context_window".into(),
-        json!({"type": "integer", "minimum": 256, "maximum": 10000000, "default": 262144}),
+        json!({
+            "type": "integer", "minimum": 256, "maximum": 10000000, "default": 262144,
+            "description": "Context organization and compaction target, not a hard model capacity limit."
+        }),
     );
     properties.insert(
         "compaction_threshold_percent".into(),

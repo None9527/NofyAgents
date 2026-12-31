@@ -219,3 +219,28 @@ token accounting and terminal checks match. No unknown receipts, orphan or zombi
 without invoking context_evidence in this run; do not mislabel this as
 an observed original-evidence API read. Exact original evidence remains
 covered by the native projection and storage tests.
+
+## CI follow-up (2026-12-31)
+
+The first combined candidate ef8bcc0d produced 11 successful jobs, two
+failed jobs, and four macOS runner cancellations before any job steps.
+The Windows default-feature workspace failed to compile the shared frozen
+snapshot fixture (job 163653279891: optional network-storage UUID was not
+available with SQLite alone). The release gate failed exact preset
+regeneration (job 163653280164: context_window description was missing
+from the generator). Neither demonstrated an execution-semantic defect.
+The shared test fixture now uses the existing tempfile random identity
+instead of the optional UUID dependency. The preset generator emits the
+existing schema's identical advisory description, without changing the
+schema constraints. Assertions and production execution are unchanged.
+
+Corrected local gates completed in WSL with exit 0: SQLite-only 214
+passed / 0 failed / 11 ignored; default whole workspace 1,939 passed /
+0 failed / 38 ignored (167 suites); preset regeneration exact diff;
+scripts/check-release.sh 1,258 Rust passes / 0 failures / 53 ignores
+(99 suites, including 15 real sandbox tests with zero ignores),
+Python 213 passed / 4 skipped, and deterministic replay 7/7 with zero
+regressions, no orphans and full recovery parity. Dependency boundary and
+platform ratchets passed. These invocations overlap and are not additive.
+The earlier remote real backend contract passed; the corrected candidate
+still requires remote CI, including the cancelled macOS jobs.
