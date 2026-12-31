@@ -12,7 +12,6 @@ impl AgentHost<'_> {
         revisions: &[Option<String>],
     ) -> Result<Option<Vec<Message>>, Error> {
         let count = self.agent.context_sources.len();
-        let input_digest = content_digest(&self.state.messages)?;
         let mut progress = self.state.hook_progress.prepared_sources.clone();
         if let Some(saved) = &progress {
             if saved.protocol != "nofy.context-source-preparation/v1"
@@ -30,7 +29,8 @@ impl AgentHost<'_> {
             // An admitted effect must consume its original plan before a new
             // input/revision can replace it. Completed contributions are local.
             if saved.pending.is_none()
-                && (saved.revisions != revisions || saved.input_digest != input_digest)
+                && (saved.revisions != revisions
+                    || saved.input_digest != content_digest(&self.state.messages)?)
             {
                 self.state.hook_progress_mut().prepared_sources = None;
                 self.commit().await?;
@@ -115,14 +115,22 @@ impl AgentHost<'_> {
                         plan,
                         scope,
                     };
-                    let saved = progress.get_or_insert_with(|| PreparedSources {
-                        protocol: "nofy.context-source-preparation/v1".into(),
-                        revisions: revisions.to_vec(),
-                        input_digest: input_digest.clone(),
-                        next,
-                        messages: messages.clone(),
-                        pending: None,
-                    });
+                    // Only a durable prepared plan needs an input identity.
+                    // Ordinary (read-only) context contributions never mutate
+                    // the owned transcript; hashing it on every model turn
+                    // would be pure O(history bytes) work. An existing plan
+                    // retains its original identity across later sources.
+                    let saved = match &mut progress {
+                        Some(saved) => saved,
+                        slot @ None => slot.insert(PreparedSources {
+                            protocol: "nofy.context-source-preparation/v1".into(),
+                            revisions: revisions.to_vec(),
+                            input_digest: content_digest(&self.state.messages)?,
+                            next,
+                            messages: messages.clone(),
+                            pending: None,
+                        }),
+                    };
                     saved.pending = Some(pending.clone());
                     self.state.hook_progress_mut().prepared_sources = progress.clone();
                     self.commit().await?;

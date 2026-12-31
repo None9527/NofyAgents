@@ -55,11 +55,12 @@ def write_once(path, value):
 
 
 class GatewaySession:
-    def __init__(self, state: Path, *, request_limit=REQUEST_LIMIT, observe_context=False, port=0, allow_loopback_http=False):
+    def __init__(self, state: Path, *, request_limit=REQUEST_LIMIT, observe_context=False, observe_shape=False, port=0, allow_loopback_http=False):
         self.state = state
         self.request_limit=request_limit
         self.port=port
         self.observe_context=observe_context
+        self.observe_shape=observe_shape
         self.allow_loopback_http=allow_loopback_http
         self.model = os.environ["NOFY_RSI_LIVE_MODEL"]
         self.token = secrets.token_hex(32)
@@ -82,6 +83,7 @@ class GatewaySession:
                  "--state-dir", str(self.state / "authority"),
                  "--request-limit", str(self.request_limit), "--window-seconds", str(WINDOW_SECONDS), "--port", str(self.port)]
                 + (["--observe-context"] if self.observe_context else [])
+                 + (["--observe-shape"] if self.observe_shape else [])
                  + (["--allow-loopback-http"] if self.allow_loopback_http else []),
                 cwd=ROOT / "scripts", env=env, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, text=True,

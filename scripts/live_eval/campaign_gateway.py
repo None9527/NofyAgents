@@ -50,13 +50,52 @@ def context_receipt(obj):
     return matches
 
 
+def request_shape(obj, raw_bytes, key):
+    """Provider-wire shape only: canonical sizes and campaign-keyed identities.
+
+    A repeated byte-identical message is not necessarily redundant evidence.
+    No content, tool names, or unkeyed component hashes are retained.
+    """
+    def encoded(value):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+
+    def item(value):
+        raw = encoded(value)
+        return {"bytes": len(raw), "id": hmac.new(key, raw, hashlib.sha256).hexdigest()}
+
+    def message(value):
+        if not isinstance(value, dict):
+            return {"role": "other", **item(value), "parts": []}
+        role = value.get("role")
+        content = value.get("content")
+        parts = content if isinstance(content, list) else [content]
+        shapes = []
+        for part in parts:
+            kind = part.get("type") if isinstance(part, dict) else "text" if isinstance(part, str) else "other"
+            if kind not in ("text", "input_text", "image_url", "input_image", "input_audio", "audio", "video", "file", "input_file"):
+                kind = "other"
+            shapes.append({"kind": kind, "bytes": len(encoded(part))})
+        return {"role": role if role in ("system", "developer", "user", "assistant", "tool") else "other",
+                **item(value), "parts": shapes}
+
+    messages = obj.get("messages")
+    tools = obj.get("tools")
+    messages = [message(v) for v in messages] if isinstance(messages, list) else []
+    tools = [item(v) for v in tools] if isinstance(tools, list) else []
+    canonical = len(encoded(obj))
+    return {"wire_bytes": raw_bytes, "canonical_bytes": canonical,
+            "identity_epoch": hmac.new(key, b"nofy.context-wire-audit/v1", hashlib.sha256).hexdigest(),
+            "messages": messages, "tools": tools,
+            "container_and_settings_bytes": canonical - sum(v["bytes"] for v in messages + tools)}
+
+
 
 class AdmissionDenied(Exception):
     pass
 
 
 class CampaignLedger:
-    def __init__(self, directory: Path, identity: str, cap: int, seconds: int, *, observe_context=False):
+    def __init__(self, directory: Path, identity: str, cap: int, seconds: int, *, observe_context=False, observe_shape=False):
         if cap < 1 or seconds < 1:
             raise ValueError("invalid campaign authorization")
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -64,6 +103,7 @@ class CampaignLedger:
             raise ValueError("campaign state must be private")
         self.path = directory / "dispatch.sqlite3"
         self.observe_context = observe_context
+        self.observe_shape = observe_shape
         self.lock_file = (directory / "gateway.lock").open("a+b")
         try:
             fcntl.flock(self.lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -88,12 +128,17 @@ class CampaignLedger:
                 old = db.execute("SELECT identity,cap,seconds FROM authority WHERE id=1").fetchone()
                 previous_observer = db.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='context_receipt_v1'").fetchone() is not None
+                previous_shape = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='request_shape_v1'").fetchone() is not None
                 if old is None:
                     db.execute("INSERT INTO authority(id,identity,cap,seconds) VALUES(1,?,?,?)",
                                (identity, cap, seconds))
                     if observe_context:
                         db.execute("CREATE TABLE context_receipt_v1(attempt_id INTEGER PRIMARY KEY REFERENCES attempt(id), matches TEXT NOT NULL)")
-                elif tuple(old) != (identity, cap, seconds) or previous_observer != observe_context:
+                    if observe_shape:
+                        db.execute("CREATE TABLE request_shape_v1(attempt_id INTEGER PRIMARY KEY REFERENCES attempt(id), shape TEXT NOT NULL)")
+                elif (tuple(old) != (identity, cap, seconds)
+                      or previous_observer != observe_context or previous_shape != observe_shape):
                     raise ValueError("campaign identity or authorization changed")
                 # The lock ensures this is a new owner; outstanding admissions
                 # cannot be proved undispatched, so never refund or replay them.
@@ -113,7 +158,7 @@ class CampaignLedger:
         finally:
             db.close()
 
-    def admit(self, digest: str, *, context_matches=None) -> int:
+    def admit(self, digest: str, *, context_matches=None, shape=None) -> int:
         now = time.time()
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -138,11 +183,16 @@ class CampaignLedger:
                     raise ValueError("observed campaign requires context receipt")
                 db.execute("INSERT INTO context_receipt_v1(attempt_id,matches) VALUES(?,?)",
                            (sequence,json.dumps(context_matches,separators=(",",":"))))
+            if self.observe_shape:
+                if shape is None:
+                    raise ValueError("observed campaign requires request shape")
+                db.execute("INSERT INTO request_shape_v1(attempt_id,shape) VALUES(?,?)",
+                           (sequence,json.dumps(shape,separators=(",",":"))))
             db.commit()
             return int(sequence)
 
     def settle(self, sequence: int, status: str, http_status: int | None,
-               usage: tuple[int, int] | None):
+               usage: tuple[int, int] | None, *, response_shape=None):
         if status not in ("completed", "rejected", "unknown", "usage_unknown"):
             raise ValueError("invalid receipt state")
         if status == "completed" and usage is None:
@@ -154,6 +204,14 @@ class CampaignLedger:
                 (status, time.time(), http_status, *(usage or (None, None)), sequence))
             if result.rowcount != 1:
                 raise RuntimeError("attempt receipt already settled or missing")
+            if self.observe_shape and response_shape is not None:
+                row = db.execute("SELECT shape FROM request_shape_v1 WHERE attempt_id=?", (sequence,)).fetchone()
+                if row is None:
+                    raise RuntimeError("missing request shape")
+                shape = json.loads(row[0])
+                shape["response"] = response_shape
+                db.execute("UPDATE request_shape_v1 SET shape=? WHERE attempt_id=?",
+                           (json.dumps(shape,separators=(",",":")),sequence))
             db.commit()
 
     def diagnostic(self, sequence: int, detail: dict):
@@ -270,7 +328,9 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
             return self.send_error_json(400, "gateway_invalid_request")
         try:
             seq = self.server.ledger.admit(hashlib.sha256(raw).hexdigest(),
-                context_matches=context_receipt(obj) if self.server.ledger.observe_context else None)
+                context_matches=context_receipt(obj) if self.server.ledger.observe_context else None,
+                shape=request_shape(obj, len(raw), self.server.local_token.encode())
+                    if self.server.ledger.observe_shape else None)
         except AdmissionDenied as exc:
             # Terminal operator authorization boundary, not temporary contention.
             return self.send_error_json(403, str(exc))
@@ -284,6 +344,26 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
         terminal = False
         delivery_incomplete = False
         settled = False
+        started_at = time.monotonic()
+        response_shape = {"response_headers_ms": None, "first_data_ms": None,
+                          "provider_observed_ms": None, "cached_input_tokens": None}
+        def elapsed():
+            return round((time.monotonic() - started_at) * 1000, 3)
+        observed_cache_values: set[int] = set()
+        def observe_usage(value, confirmed):
+            if confirmed is None:
+                return
+            details = value["usage"].get("prompt_tokens_details")
+            cached = details.get("cached_tokens") if isinstance(details, dict) else None
+            if type(cached) is int and 0 <= cached <= confirmed[0]:
+                observed_cache_values.add(cached)
+                # A repeated terminal usage frame may disagree on cache
+                # metadata even when the confirmed input/output totals match.
+                # Do not turn conflicting observations into a known value.
+                response_shape["cached_input_tokens"] = (
+                    cached if len(observed_cache_values) == 1 else None)
+                if len(observed_cache_values) > 1:
+                    response_shape["cache_conflict"] = True
         try:
             request = urllib.request.Request(
                 self.server.upstream, data=raw, method="POST",
@@ -294,6 +374,7 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                 response = self.server.opener.open(request, timeout=300)
             except urllib.error.HTTPError as exc:
                 status_code = exc.code
+                response_shape["response_headers_ms"] = elapsed()
                 # Retain bounded private operator diagnosis, not raw prompts,
                 # credentials, or arbitrary response headers. Never forward it.
                 try:
@@ -318,13 +399,15 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                 # A complete HTTP error response can be consumed before this
                 # handler returns. Publish the durable receipt before sending
                 # the terminal response, so status observers see its closure.
-                self.server.ledger.settle(seq, status, status_code, None)
+                response_shape["provider_observed_ms"] = elapsed()
+                self.server.ledger.settle(seq, status, status_code, None, response_shape=response_shape)
                 settled = True
                 self.send_error_json(status_code if 400 <= status_code < 600 else 502,
                                      "provider_http_error")
                 return
             with response:
                 status_code = response.status
+                response_shape["response_headers_ms"] = elapsed()
                 if not 200 <= status_code < 300:
                     self.send_error_json(502, "provider_invalid_status")
                     return
@@ -352,7 +435,12 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                                 # are observed, a closed client cannot undo them.
                                 status = "completed" if usage is not None else "usage_unknown"
                             elif payload:
-                                observed = parse_usage(json.loads(payload))
+                                if response_shape["first_data_ms"] is None:
+                                    response_shape["first_data_ms"] = elapsed()
+                                value = json.loads(payload)
+                                observed = parse_usage(value)
+                                if self.server.ledger.observe_shape:
+                                    observe_usage(value, observed)
                                 if observed is not None:
                                     if usage is not None and usage != observed:
                                         raise ValueError("conflicting usage receipts")
@@ -367,7 +455,10 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                         raise ValueError("response exceeds bound")
                     if any(secret in body for secret in self.server.private_wire_values):
                         raise ValueError("private provider metadata echoed")
-                    usage = parse_usage(json.loads(body))
+                    value = json.loads(body)
+                    usage = parse_usage(value)
+                    if self.server.ledger.observe_shape:
+                        observe_usage(value, usage)
                     terminal = True
                     status = "completed" if usage is not None else "usage_unknown"
                     self.wfile.write(body)
@@ -401,7 +492,8 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                 self.server.ledger.diagnostic(seq, {"kind":"missing_usage",
                     "http_status":status_code,"provider_terminal_observed":terminal})
             if not settled:
-                self.server.ledger.settle(seq, status, status_code, usage)
+                response_shape["provider_observed_ms"] = elapsed()
+                self.server.ledger.settle(seq, status, status_code, usage, response_shape=response_shape)
 
 
 def main():
@@ -411,6 +503,7 @@ def main():
     parser.add_argument("--request-limit", type=int, default=1500)
     parser.add_argument("--window-seconds", type=int, default=21600)
     parser.add_argument("--observe-context",action="store_true")
+    parser.add_argument("--observe-shape",action="store_true")
     parser.add_argument("--allow-loopback-http",action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
@@ -420,7 +513,7 @@ def main():
     model = os.environ["NOFY_RSI_LIVE_MODEL"]
     identity = hashlib.sha256(json.dumps([upstream, model], separators=(",", ":")).encode()).hexdigest()
     with contextlib.ExitStack() as stack:
-        ledger = CampaignLedger(args.state_dir, identity, args.request_limit, args.window_seconds, observe_context=args.observe_context)
+        ledger = CampaignLedger(args.state_dir, identity, args.request_limit, args.window_seconds, observe_context=args.observe_context, observe_shape=args.observe_shape)
         stack.callback(ledger.close)
         gateway = Gateway(("127.0.0.1", args.port), ledger, upstream, model,
                           os.environ["NOFY_RSI_LIVE_API_KEY"], os.environ["NOFY_EVAL_GATEWAY_TOKEN"],

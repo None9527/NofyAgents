@@ -184,6 +184,9 @@ def main():
     for name in ("source", "state-dir", "nofyd-bin", "nofy-bin"):
         p.add_argument("--" + name, required=True, type=Path)
     p.add_argument("--cohort", choices=["release", "data"], default="release")
+    p.add_argument("--observe-shape", action="store_true")
+    p.add_argument("--compact-follow-up", action="store_true",
+                   help="Experimental manual compaction at the closed first task boundary")
     a = p.parse_args()
     os.umask(0o077)
     a.state_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -212,6 +215,7 @@ def main():
                 "source_sha256": sha(source_bytes), "source": source_url,
                 "runner_sha256":sha(Path(__file__).read_bytes()),
                 "model_preset": main_agent_preset_version(), "restart_before": [2],
+                "operator_manual_compaction_on_followup": a.compact_follow_up,
                 "case_contracts": [{"id": i,"prompt": prompt,
                                     "source_names": sorted(src),
                                     "oracle_digest": sha(full.canonical(expected).encode())}
@@ -221,7 +225,7 @@ def main():
     manager = None
     failure = None
     cleanup = None
-    with full.GatewaySession(a.state_dir, request_limit=600, observe_context=True) as gateway:
+    with full.GatewaySession(a.state_dir, request_limit=600, observe_context=True, observe_shape=a.observe_shape) as gateway:
         scrub = SecretScrubber()
         scrub.register(gateway.token)
         try:
@@ -250,6 +254,8 @@ def main():
                     write_fixture(manager.omni_ws_dir/filename,body)
                     sources[filename]=sha(body.encode())
                 prev = session
+                if index and a.compact_follow_up:
+                    prompt = "/compact " + prompt
                 record=full.task_result(client,gateway,{"id":cid,
                     "prompt":prompt+" Work only in this isolated workspace; do not use external network or modify sources. Report DONE when the artifact is complete.",
                     "expected":"DONE","timeout_sec":2100,"approval_policy":"auto_approve_effects"},

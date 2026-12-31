@@ -207,6 +207,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     for n in ("ref","nofyd-bin","nofy-bin","output"):p.add_argument("--"+n,type=Path,required=True)
     p.add_argument("--live",action="store_true");p.add_argument("--preflight",type=Path);p.add_argument("--diagnostic-record",type=Path)
+    p.add_argument("--observe-shape",action="store_true")
     a=p.parse_args();os.umask(0o077);a.output=a.output.resolve(); c=case_for(a.ref)
     if not a.live:
         if a.output.exists():p.error("output already exists")
@@ -228,7 +229,7 @@ def main():
     full.write_once(a.output/"manifest.json",{"protocol":"nofy.c11.software/v1","case":control["manifest"][0],
                                              "preflight_sha256":full.hashlib.sha256(a.preflight.read_bytes()).hexdigest(),
                                              "goal":c["goal"],"verifier_boundary":"native isolated verifier, deterministic executor protocol double; not OS process termination"})
-    with full.GatewaySession(a.output,request_limit=600,observe_context=True) as gateway:
+    with full.GatewaySession(a.output,request_limit=600,observe_context=True,observe_shape=a.observe_shape) as gateway:
         scrub=SecretScrubber();scrub.register(gateway.token)
         manager=NofyDaemonManager(repo_root=ROOT,nofyd_bin=a.nofyd_bin,nofy_bin=a.nofy_bin,
                                   api_key_env=full.LOCAL_KEY_ENV,scrubber=scrub,concurrency=4,keep_state=True)

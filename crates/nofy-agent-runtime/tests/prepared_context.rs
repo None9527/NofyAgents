@@ -121,6 +121,61 @@ fn agent(probe: Arc<Probe>, store: Arc<dyn Checkpointer>) -> Agent {
         .unwrap()
         .with_checkpointer(store)
 }
+struct ReadOnlySource(&'static str);
+
+#[async_trait::async_trait]
+impl ContextSource for ReadOnlySource {
+    async fn contribute(&self, _: &RunState, _: &RunContext) -> Result<Vec<Message>, Error> {
+        Ok(vec![Message::User {
+            content: self.0.into(),
+        }])
+    }
+}
+
+#[tokio::test]
+async fn direct_sources_keep_order_and_do_not_create_a_durable_plan() {
+    let probe = Arc::new(Probe::default());
+    let mut components = Components::default();
+    components
+        .models
+        .insert("model".into(), Arc::new(Echo(probe.clone())));
+    components
+        .prompts
+        .insert("prompt".into(), Arc::new(StaticPrompt("system".into())));
+    components.context_sources.insert(
+        "read-one".into(),
+        Arc::new(ReadOnlySource("current observation one")),
+    );
+    components.context_sources.insert(
+        "read-two".into(),
+        Arc::new(ReadOnlySource("current observation two")),
+    );
+    let agent = AgentBuilder::new("direct-context")
+        .model("model")
+        .prompt("prompt")
+        .context_source("read-one")
+        .context_source("read-two")
+        .compile(&components)
+        .unwrap();
+    let RunOutcome::Completed { output, state } = agent
+        .invoke(RunInput::new("user goal"), RunContext::new("thread", "run"))
+        .await
+        .unwrap()
+    else {
+        panic!("direct context must complete");
+    };
+    assert_eq!(
+        output,
+        "user goal|current observation one|current observation two"
+    );
+    assert!(state.hook_progress.prepared_sources.is_none());
+    assert_eq!(state.hook_progress.source_sequence, 0);
+    assert_eq!(probe.requests.lock().unwrap().len(), 1);
+    assert!(!state.messages.iter().any(|m| matches!(
+        m, Message::User { content } if content.starts_with("current observation")
+    )));
+}
+
 #[tokio::test]
 async fn original_plan_settles_before_revision_replacement_and_never_enters_transcript() {
     let dir = tempfile::tempdir().unwrap();
@@ -149,6 +204,15 @@ async fn original_plan_settles_before_revision_replacement_and_never_enters_tran
             .is_some()
     );
     assert_eq!(probe.requests.lock().unwrap().len(), 0);
+    assert_eq!(
+        state
+            .hook_progress
+            .prepared_sources
+            .as_ref()
+            .unwrap()
+            .input_digest,
+        nofy_agent_runtime::system::content_digest(&state.messages).unwrap()
+    );
     probe.revision.store(1, Ordering::SeqCst);
     probe.pause.store(false, Ordering::SeqCst);
     let result = agent
@@ -454,4 +518,27 @@ async fn denied_primary_inference_retires_completed_source_work_without_a_model_
     assert!(state.hook_progress.prepared_sources.is_none());
     assert!(probe.requests.lock().unwrap().is_empty());
     assert_eq!(probe.executed.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+#[ignore = "explicit discarded context input digest cost profile"]
+fn discarded_read_only_source_digest_profile() {
+    // Isolate the exact removed operation; this is not a model or SLO benchmark.
+    use std::{hint::black_box, time::Instant};
+    for mib in [1, 10, 100] {
+        let messages = vec![Message::User {
+            content: "x".repeat(mib * 1024 * 1024),
+        }];
+        let mut samples = Vec::new();
+        for _ in 0..5 {
+            let start = Instant::now();
+            black_box(nofy_agent_runtime::system::content_digest(black_box(&messages)).unwrap());
+            samples.push(start.elapsed().as_micros());
+        }
+        samples.sort_unstable();
+        println!(
+            "discarded_context_source_digest mib={mib} median_us={} min_us={} max_us={}",
+            samples[2], samples[0], samples[4]
+        );
+    }
 }

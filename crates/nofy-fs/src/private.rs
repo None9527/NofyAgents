@@ -268,12 +268,16 @@ mod tests {
         let file = path.join("credentials.json");
         std::fs::write(&file, b"{}").unwrap();
         let open = std::fs::File::open(&file).unwrap();
-        // Unix makes a new file 0644 by default, so only Windows inherits privacy.
+        // Windows inherits the parent ACL. Unix creation depends on the process umask.
         #[cfg(windows)]
         verify_private_open_file(&open, &file).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            // Establish the negative fixture explicitly: a restrictive
+            // process umask may already have created this file owner-only.
+            // The file remains within an owner-only temporary directory.
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
             assert!(verify_private_open_file(&open, &file).is_err());
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
             verify_private_open_file(&open, &file).unwrap();
