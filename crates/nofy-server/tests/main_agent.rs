@@ -1335,13 +1335,39 @@ fn main_agent_tier_b_tool_catalog_eliminates_duplication_without_hiding_tools() 
             let mut source = omni_source(&registry, false, false, None);
             let temp = tempfile::tempdir().unwrap();
             if with_workspace {
+                let single_preflight = nofy_sandbox::ProcessSandboxConfig {
+                    processes: nofy_sandbox::SandboxProcesses::Single,
+                    ..Default::default()
+                }
+                .preflight();
+                let namespace_preflight = nofy_sandbox::ProcessSandboxConfig {
+                    backend: nofy_sandbox::SandboxBackend::Namespace,
+                    processes: nofy_sandbox::SandboxProcesses::Tree,
+                    ..Default::default()
+                }
+                .preflight();
+                if let Err(err) = single_preflight.and(namespace_preflight) {
+                    assert_ne!(
+                        std::env::var("NOFY_REQUIRE_SANDBOX").as_deref(),
+                        Ok("1"),
+                        "{err}"
+                    );
+                    nofy_test_support::capability::skip(
+                        "confined workspace and namespace command isolation",
+                        &err.to_string(),
+                    );
+                    continue;
+                }
                 let workspace_dir = temp.path().join("workspace");
                 std::fs::create_dir_all(&workspace_dir).unwrap();
+                let workspace_dir = std::fs::canonicalize(&workspace_dir).unwrap();
+                let executable = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+                let exec_dir = executable.parent().unwrap().to_path_buf();
                 let env_cfg = json!({
-                    "executable": "/usr/bin/python3",
-                    "prefix_args": ["-s", "-B"],
-                    "env": {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
-                    "paths": [{"path": "/usr", "execute": true}]
+                    "executable": executable,
+                    "prefix_args": [],
+                    "env": {"LANG": "C.UTF-8"},
+                    "paths": [{"path": exec_dir, "execute": true}]
                 });
                 let configure: PatchOp = serde_json::from_value(json!({
                     "op": "configure",
