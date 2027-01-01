@@ -104,7 +104,8 @@ def _gateway_attempt_evidence(gateway: LocalCampaignGateway, before: dict, after
 
 
 def classify_turn(checks: dict, attempts: list[dict], *, terminal_kind: str | None,
-                  observer_timeout: bool, status: str | None) -> dict[str, Any]:
+                  observer_timeout: bool, status: str | None,
+                  terminal_model_failure_code: str | None = None) -> dict[str, Any]:
     """Independent evidence axes. A provider failure is not a kernel diagnosis."""
     unsettled = any(a.get("status") in ("unknown","usage_unknown","admitted") for a in attempts)
     rejected = any(a.get("status") == "rejected" for a in attempts)
@@ -128,6 +129,17 @@ def classify_turn(checks: dict, attempts: list[dict], *, terminal_kind: str | No
         origin = "observer_deadline_unattributed"
     elif terminal_kind == "model_semantic_stalled" and all_complete:
         origin = "model_semantic_stall_settled"
+    elif terminal_kind == "recipe_stalled" and all_complete and runtime == "consistent":
+        origin = "agent_semantic_stall_settled"
+    elif all_complete and runtime == "consistent" and terminal_model_failure_code in (
+        "completion_terminal", "refusal_tool_conflict", "invalid_tool_call_identity",
+        "invalid_tool_call_parse_metadata",
+    ):
+        origin = "protocol_response_invalid_settled"
+    elif all_complete and runtime == "consistent" and terminal_model_failure_code in (
+        "empty_response", "structured_output_invalid", "tool_arguments", "completion_length",
+    ):
+        origin = "model_semantic_failure_settled"
     elif checks.get("terminal") is True and runtime == "consistent":
         origin = "completed"
     elif terminal_kind in ("approval","human","human_input"):
@@ -138,7 +150,8 @@ def classify_turn(checks: dict, attempts: list[dict], *, terminal_kind: str | No
         "classification":origin,"runtime_evidence":runtime,
         "runtime_mismatches":runtime_mismatches,"upstream_http_statuses":http_codes,
         "upstream_unsettled":unsettled,"upstream_rejected":rejected,"downstream_incomplete":downstream,
-        "terminal_kind":terminal_kind,"status":status,"observer_timeout":observer_timeout,
+        "terminal_kind":terminal_kind,"terminal_model_failure_code":terminal_model_failure_code,
+        "status":status,"observer_timeout":observer_timeout,
         "provider_sampling_effective":"unknown",
     }
 
@@ -1036,15 +1049,32 @@ class RealNofyHostExecutor:
             "settled_gateway": not any(after["states"].get(k, 0) for k in ("unknown", "usage_unknown", "admitted")),
         }
         terminal_kind = None
+        terminal_model_failure_code = None
         for raw in events:
             ev = raw.get("event") or raw
             scope = raw.get("scope") or {}
             if ev.get("type") == "terminated" and scope.get("run_id") == scope.get("root_run_id") == run_id:
                 reason = ev.get("reason")
                 terminal_kind = reason.get("kind") if isinstance(reason, dict) else reason
+                stop = reason.get("budget_stop") if isinstance(reason, dict) else None
+                cause = stop.get("cause") if isinstance(stop, dict) and stop.get("kind") == "recipe_stalled" else None
+                if (isinstance(cause, dict) and cause.get("kind") in ("malformed_tool_arguments", "repeated_action")
+                        and type(cause.get("attempts")) is int and cause["attempts"] > 0
+                        and isinstance(cause.get("tool"), str) and cause["tool"]):
+                    terminal_kind = "recipe_stalled"
+                failure = reason.get("model_failure") if isinstance(reason, dict) else None
+                code = failure.get("code") if isinstance(failure, dict) else None
+                # Only safe, known contract codes cross the campaign summary.
+                # Provider text and arbitrary metadata are intentionally absent.
+                terminal_model_failure_code = code if code in (
+                    "completion_terminal", "refusal_tool_conflict", "invalid_tool_call_identity",
+                    "invalid_tool_call_parse_metadata", "empty_response", "structured_output_invalid",
+                    "tool_arguments", "completion_length",
+                ) else None
         attempts = _gateway_attempt_evidence(self.gateway, before, after)
         attribution = classify_turn(checks, attempts, terminal_kind=terminal_kind,
-                                    observer_timeout=timed_out, status=result.get("status"))
+                                    observer_timeout=timed_out, status=result.get("status"),
+                                    terminal_model_failure_code=terminal_model_failure_code)
         attached_starts = sum(
             1
             for raw in events

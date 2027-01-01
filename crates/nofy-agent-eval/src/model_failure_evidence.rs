@@ -2,6 +2,8 @@
 //! termination events. Arbitrary provider strings and payloads are not copied.
 use nofy_agent_runtime::events::{EventEnvelope, RunEvent};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
 
 const MAX_RECEIPTS: usize = 32;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,10 +79,67 @@ pub struct ModelFailureEvidence {
     pub receipts: Vec<ModelFailureReceipt>,
     pub omitted: usize,
 }
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct RuntimeConfirmedFailure {
+    version: u8,
+    operation_id: String,
+    attempt: u64,
+    generation: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    physical_requests: u64,
+}
+
+#[derive(Debug)]
+struct FailedUsageObservation {
+    operation_id: String,
+    attempt: u64,
+    generation: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct Tracker {
     receipts: Vec<ModelFailureReceipt>,
     omitted: usize,
+    // Bounded, most recent runtime-owned usage for each live run. A missing
+    // match is unknown, never a reason to synthesize a settlement.
+    failed_usage: BTreeMap<String, FailedUsageObservation>,
+    // Parent terminal projections can retain a child proof: they are not
+    // another physical request. Keep a bounded exact lineage index.
+    verified_failure: BTreeMap<String, RuntimeConfirmedFailure>,
+}
+
+fn matched_runtime_usage(
+    raw: &Value,
+    observation: Option<FailedUsageObservation>,
+) -> Option<ConfirmedFailedResponseUsage> {
+    let observation = observation?;
+    let value = raw
+        .get("details")?
+        .get(nofy_agent_runtime::model::CONFIRMED_FAILED_USAGE_KEY)?;
+    let proof: RuntimeConfirmedFailure = serde_json::from_value(value.clone()).ok()?;
+    (proof.version == 1
+        && proof.operation_id == observation.operation_id
+        && proof.attempt.checked_add(1) == Some(observation.attempt)
+        && proof.generation == observation.generation
+        && proof.input_tokens == observation.input_tokens
+        && proof.output_tokens == observation.output_tokens
+        && proof
+            .input_tokens
+            .checked_add(proof.output_tokens)
+            .is_some_and(|n| n > 0)
+        && proof.physical_requests > 0
+        && raw
+            .pointer("/details/_model_runtime_partial_usage")
+            .is_none())
+    .then_some(ConfirmedFailedResponseUsage {
+        input_tokens: proof.input_tokens,
+        output_tokens: proof.output_tokens,
+        physical_requests: proof.physical_requests,
+    })
 }
 fn category(raw: &str) -> &'static str {
     match raw {
@@ -99,6 +158,10 @@ fn category(raw: &str) -> &'static str {
 fn code(raw: &str) -> &'static str {
     match raw {
         "completion_length" => "completion_length",
+        "completion_terminal" => "completion_terminal",
+        "refusal_tool_conflict" => "refusal_tool_conflict",
+        "invalid_tool_call_identity" => "invalid_tool_call_identity",
+        "invalid_tool_call_parse_metadata" => "invalid_tool_call_parse_metadata",
         "tool_arguments" => "tool_arguments",
         "structured_output_invalid" => "structured_output_invalid",
         "usage_unavailable" => "usage_unavailable",
@@ -119,14 +182,56 @@ fn code(raw: &str) -> &'static str {
 }
 impl Tracker {
     pub(crate) fn observe(&mut self, event: &EventEnvelope) {
-        let RunEvent::Terminated {
-            reason: Some(reason),
-            ..
+        if let RunEvent::ModelUsage {
+            input_tokens,
+            output_tokens,
+            info,
         } = &event.event
-        else {
+            && event.scope.agent == "runtime.model"
+            && info.provider.get("purpose").and_then(Value::as_str) == Some("failed_model_response")
+        {
+            let observation = (|| {
+                let gov = info.provider.get("governance")?;
+                let operation_id = gov.get("operation_id")?.as_str()?;
+                let parts: Vec<Value> = serde_json::from_str(operation_id).ok()?;
+                if parts.len() != 4
+                    || parts.first()?.as_str() != Some("model")
+                    || parts.get(1)?.as_str() != Some(event.scope.thread_id.as_str())
+                    || parts.get(2)?.as_str() != Some(event.scope.run_id.as_str())
+                    || parts.get(3)?.as_u64().is_none_or(|n| n == 0)
+                    || info
+                        .provider
+                        .pointer("/_nofy_physical_usage/unknown_requests")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|n| n > 0)
+                {
+                    return None;
+                }
+                Some(FailedUsageObservation {
+                    operation_id: operation_id.to_owned(),
+                    attempt: gov.get("attempts")?.as_u64().filter(|n| *n > 0)?,
+                    generation: gov.get("user_retry_generation")?.as_u64()?,
+                    input_tokens: *input_tokens,
+                    output_tokens: *output_tokens,
+                })
+            })();
+            if let Some(observation) = observation
+                && (self.failed_usage.len() < MAX_RECEIPTS
+                    || self.failed_usage.contains_key(&event.scope.run_id))
+            {
+                self.failed_usage
+                    .insert(event.scope.run_id.clone(), observation);
+            }
+            return;
+        }
+        let RunEvent::Terminated { reason, .. } = &event.event else {
             return;
         };
-        let Some(raw) = reason.get("model_failure") else {
+        let observation = self.failed_usage.remove(&event.scope.run_id);
+        let Some(raw) = reason
+            .as_ref()
+            .and_then(|reason| reason.get("model_failure"))
+        else {
             return;
         };
         let Some(category_raw) = raw.get("category").and_then(serde_json::Value::as_str) else {
@@ -135,6 +240,34 @@ impl Tracker {
         let Some(retryable) = raw.get("retryable").and_then(serde_json::Value::as_bool) else {
             return;
         };
+        let proof = raw
+            .get("details")
+            .and_then(|d| d.get(nofy_agent_runtime::model::CONFIRMED_FAILED_USAGE_KEY))
+            .and_then(|v| serde_json::from_value::<RuntimeConfirmedFailure>(v.clone()).ok());
+        let matched = matched_runtime_usage(raw, observation);
+        if let Some(proof) = &proof {
+            // A wrapper may copy the exact failure of its child. Only an
+            // already-verified original proof and explicit runtime lineage
+            // qualify as the same observed failure; an unmatched projection
+            // remains a separate unknown observation.
+            let propagated = raw
+                .pointer("/details/_nofy_child_scope/run_id")
+                .and_then(Value::as_str)
+                .filter(|child| *child != event.scope.run_id)
+                .and_then(|child| self.verified_failure.get(child))
+                == Some(proof);
+            if propagated || matched.is_some() {
+                if self.verified_failure.len() < MAX_RECEIPTS
+                    || self.verified_failure.contains_key(&event.scope.run_id)
+                {
+                    self.verified_failure
+                        .insert(event.scope.run_id.clone(), proof.clone());
+                }
+                if propagated && matched.is_none() {
+                    return;
+                }
+            }
+        }
         if self.receipts.len() >= MAX_RECEIPTS {
             self.omitted = self.omitted.saturating_add(1);
             return;
@@ -153,7 +286,13 @@ impl Tracker {
                 .and_then(|v| u16::try_from(v).ok())
                 .filter(|v| (100..=599).contains(v)),
             retryable,
-            confirmed_response_usage: if category_raw == "protocol"
+            confirmed_response_usage: if raw
+                .get("details")
+                .and_then(|d| d.get(nofy_agent_runtime::model::CONFIRMED_FAILED_USAGE_KEY))
+                .is_some()
+            {
+                matched
+            } else if category_raw == "protocol"
                 && raw.get("code").and_then(serde_json::Value::as_str) == Some("completion_length")
             {
                 raw.get("details")
@@ -172,6 +311,10 @@ impl Tracker {
                 .get("details")
                 .and_then(|d| d.get("_model_runtime_failure_usage"))
                 .is_none()
+                && raw
+                    .get("details")
+                    .and_then(|d| d.get(nofy_agent_runtime::model::CONFIRMED_FAILED_USAGE_KEY))
+                    .is_none()
             {
                 raw.get("details")
                     .and_then(|d| d.get("_model_runtime_partial_usage"))
@@ -226,6 +369,114 @@ mod tests {
             invalid_value[key] = invalid;
             assert!(!check(invalid_value), "{key}");
         }
+    }
+
+    #[test]
+    fn generic_failure_usage_requires_exact_runtime_event_binding() {
+        let operation = json!(["model", "leaf", "leaf", 1]).to_string();
+        let scope = EventScope {
+            root_run_id: "root".into(),
+            run_id: "leaf".into(),
+            thread_id: "leaf".into(),
+            parent_run_id: Some("root".into()),
+            node_id: None,
+            agent: "runtime.model".into(),
+        };
+        let usage = EventEnvelope {
+            version: 1,
+            cursor: 10,
+            timestamp_ms: 0,
+            scope: scope.clone(),
+            event: RunEvent::ModelUsage {
+                input_tokens: 10,
+                output_tokens: 5,
+                info: nofy_agent_runtime::CompletionInfo {
+                    provider: json!({"purpose":"failed_model_response","governance":{
+                        "operation_id":operation, "attempts":1,"user_retry_generation":0
+                    }}),
+                    ..Default::default()
+                },
+            },
+        };
+        let proof = json!({"version":1,"operation_id":operation,"attempt":0,"generation":0,
+            "input_tokens":10,"output_tokens":5,"physical_requests":1});
+        let terminal = |proof: Value, agent: &str| EventEnvelope {
+            version: 1,
+            cursor: 11,
+            timestamp_ms: 0,
+            scope: EventScope {
+                agent: agent.into(),
+                ..scope.clone()
+            },
+            event: RunEvent::Terminated {
+                status: RunStatus::Failed,
+                reason: Some(json!({
+                    "model_failure":{"category":"protocol","code":"empty_response","retryable":false,
+                        "details":{(nofy_agent_runtime::model::CONFIRMED_FAILED_USAGE_KEY): proof}}
+                })),
+            },
+        };
+        let observe = |usage: Option<EventEnvelope>, proof: Value| {
+            let mut tracker = Tracker::default();
+            if let Some(usage) = usage {
+                tracker.observe(&usage);
+            }
+            tracker.observe(&terminal(proof, "leaf"));
+            tracker
+                .finish("digest")
+                .receipts
+                .remove(0)
+                .confirmed_response_usage
+        };
+        assert_eq!(
+            observe(Some(usage.clone()), proof.clone()),
+            Some(ConfirmedFailedResponseUsage {
+                input_tokens: 10,
+                output_tokens: 5,
+                physical_requests: 1
+            })
+        );
+        assert_eq!(observe(None, proof.clone()), None);
+        for (key, value) in [
+            ("attempt", json!(1)),
+            ("generation", json!(2)),
+            ("input_tokens", json!(11)),
+            ("operation_id", json!("foreign")),
+            ("physical_requests", json!(0)),
+        ] {
+            let mut invalid = proof.clone();
+            invalid[key] = value;
+            assert_eq!(observe(Some(usage.clone()), invalid), None);
+        }
+        let mut tracker = Tracker::default();
+        tracker.observe(&usage);
+        let child = terminal(proof.clone(), "leaf");
+        tracker.observe(&child);
+        let mut parent = child;
+        parent.cursor += 1;
+        parent.scope.run_id = "root".into();
+        parent.scope.thread_id = "root".into();
+        parent.scope.parent_run_id = None;
+        if let RunEvent::Terminated {
+            reason: Some(reason),
+            ..
+        } = &mut parent.event
+        {
+            reason["model_failure"]["details"]["_nofy_child_scope"] =
+                json!({"run_id":"leaf","thread_id":"leaf"});
+        }
+        tracker.observe(&parent);
+        let retained = tracker.finish("digest");
+        assert_eq!(
+            retained.receipts.len(),
+            1,
+            "same child physical proof is not a second request"
+        );
+        assert_eq!(retained.receipts[0].run_id, "leaf");
+
+        let mut foreign = usage;
+        foreign.scope.agent = "provider-agent".into();
+        assert_eq!(observe(Some(foreign), proof), None);
     }
 
     #[test]

@@ -130,6 +130,8 @@ impl ToolDispatch for HostedGraphDispatch {
                 && !matches!(
                     &outcome,
                     Err(Error::Checkpoint(_)
+                        | Error::Storage(_)
+                        | Error::PolicyEvaluation { .. }
                         | Error::Cancelled
                         | Error::BudgetExceeded
                         | Error::GovernancePaused(_))
@@ -176,6 +178,15 @@ impl ToolDispatch for HostedGraphDispatch {
                         ChildOutcome::BudgetExceeded
                     }
                     Err(Error::Checkpoint(error)) => ChildOutcome::Checkpoint(error),
+                    Err(Error::Storage(error)) => ChildOutcome::Storage(error),
+                    Err(Error::PolicyEvaluation {
+                        message,
+                        safe_to_retry,
+                    }) => ChildOutcome::PolicyEvaluation {
+                        message,
+                        safe_to_retry,
+                    },
+                    Err(Error::ModelFailure(failure)) => ChildOutcome::ModelFailure(failure),
                     Err(error) => ChildOutcome::Failed(error.to_string()),
                     Ok(RunOutcome::Completed { .. }) => ChildOutcome::Checkpoint(
                         "unexpected completed workflow host outcome".into(),

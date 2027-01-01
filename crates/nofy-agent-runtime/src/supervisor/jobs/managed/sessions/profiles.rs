@@ -220,11 +220,29 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
             Some(frozen) => {
                 let registry = registry
                     .or(self.session_registry.as_deref())
-                    .ok_or_else(|| policy::invalid("session policy registry required"))?;
-                frozen
-                    .restore(registry)?
+                    .ok_or_else(|| Error::PolicyEvaluation {
+                        message: "session policy registry unavailable".into(),
+                        safe_to_retry: true,
+                    })?;
+                let policy = frozen
+                    .restore(registry)
+                    .map_err(|_| Error::PolicyEvaluation {
+                        message: "frozen session policy could not be restored".into(),
+                        safe_to_retry: true,
+                    })?;
+                policy
                     .evaluate(input.clone(), tokio_util::sync::CancellationToken::new())
-                    .await?
+                    .await
+                    .map_err(|e| match e {
+                        Error::PolicyEvaluation { .. } | Error::Cancelled => e,
+                        Error::Composition(ref text) if text.starts_with("policy_invalid:") => e,
+                        // A third-party evaluator may have external effects.
+                        // An unclassified error is not evidence it did nothing.
+                        _ => Error::PolicyEvaluation {
+                            message: "policy evaluator outcome is unconfirmed".into(),
+                            safe_to_retry: false,
+                        },
+                    })?
             }
         };
         proposal.validate(&input)?;

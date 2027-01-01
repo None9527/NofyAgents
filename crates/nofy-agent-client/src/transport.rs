@@ -27,6 +27,29 @@ impl Native {
                 .map_err(|_| Error::new("unsupported_protocol", "kernel returned invalid JSON"))
         }
     }
+
+    /// A malformed write-success response cannot prove what happened.
+    pub(crate) fn value_for_write(&self, operation: &str) -> Result<Value> {
+        if self.text.trim().is_empty() {
+            return Err(unconfirmed_response(
+                operation,
+                self.status,
+                "missing_write_receipt",
+            ));
+        }
+        self.value()
+            .map_err(|_| unconfirmed_response(operation, self.status, "malformed_success_response"))
+    }
+}
+
+pub(crate) fn unconfirmed_response(operation: &str, status: u16, reason: &str) -> Error {
+    let mut err = Error::new(
+        "result_unconfirmed",
+        "kernel write response could not be verified; inspect its original receipt",
+    );
+    err.unconfirmed = true;
+    err.details = json!({"origin":"transport", "operation":operation, "http_status":status, "reason":reason, "delivery":"unconfirmed"});
+    err
 }
 
 impl KernelClient {
@@ -186,7 +209,16 @@ impl KernelClient {
                 .and_then(Value::as_str)
                 .filter(plain)
         };
-        if let Some(current_rev) = value.pointer("/error/details/current_revision") {
+        for field in [
+            "expected_revision",
+            "current_revision",
+            "expected",
+            "actual",
+        ] {
+            let Some(current_rev) = value.pointer(&format!("/error/details/{field}")) else {
+                continue;
+            };
+
             match current_rev {
                 Value::String(s)
                     if !s.is_empty()
@@ -195,10 +227,10 @@ impl KernelClient {
                             b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':')
                         }) =>
                 {
-                    set_field(&mut details, "current_revision", json!(s));
+                    set_field(&mut details, field, json!(s));
                 }
                 Value::Number(n) => {
-                    set_field(&mut details, "current_revision", json!(n.to_string()));
+                    set_field(&mut details, field, json!(n.to_string()));
                 }
                 _ => {}
             }
@@ -222,6 +254,17 @@ impl KernelClient {
             if !issues.is_empty() {
                 set_field(&mut details, "issues", Value::Array(issues));
             }
+        }
+        for field in ["backend", "phase", "kind", "native_code"] {
+            if let Some(value) = kernel(field) {
+                set_field(&mut details, field, json!(value));
+            }
+        }
+        if let Some(value) = value
+            .pointer("/error/details/safe_to_retry")
+            .and_then(Value::as_bool)
+        {
+            set_field(&mut details, "safe_to_retry", json!(value));
         }
         if let Some(reason) = kernel("reason") {
             set_field(&mut details, "reason", json!(reason));
@@ -315,7 +358,26 @@ impl KernelClient {
             err
         })?;
         if !status.is_success() {
-            return Err(self.map_http_error(status, &body));
+            let err = self.map_http_error(status, &body);
+            if write
+                && status.is_server_error()
+                && !(nofy_protocol::lookup_error_code(&err.code)
+                    .is_some_and(|spec| spec.http_status.contains(&status.as_u16()))
+                    && serde_json::from_str::<Value>(&body)
+                        .ok()
+                        .is_some_and(|json| {
+                            json.pointer("/error/message")
+                                .and_then(Value::as_str)
+                                .is_some()
+                        }))
+            {
+                return Err(unconfirmed_response(
+                    "http_write",
+                    status.as_u16(),
+                    "unclassified_server_response",
+                ));
+            }
+            return Err(err);
         }
         Ok(Native {
             status: status.as_u16(),

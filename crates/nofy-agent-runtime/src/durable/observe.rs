@@ -99,10 +99,15 @@ impl Observer {
         tx: &Transaction<'_>,
     ) -> Result<CommittedEvents, Error> {
         let (rowids, overflow) = {
-            let mut events = self
-                .pending_events
-                .lock()
-                .map_err(|_| Error::Checkpoint("observer pending events lock poisoned".into()))?;
+            let mut events = match self.pending_events.lock() {
+                Ok(events) => events,
+                Err(_) => {
+                    // A lost advisory index cannot make a valid transaction
+                    // fail. Broad wake-ups let consumers reread their cursors.
+                    eprintln!("SQLite runtime event hint index unavailable; waking all observers");
+                    return Ok(CommittedEvents::All);
+                }
+            };
             let overflow = events.overflow;
             let rowids = std::mem::take(&mut events.rowids);
             events.overflow = false;
@@ -219,6 +224,68 @@ mod tests {
     use super::super::SqliteStore;
     use crate::Error;
     use rusqlite::params;
+
+    #[tokio::test]
+    async fn post_commit_observer_fault_does_not_reverse_durable_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&directory.path().join("runtime.sqlite")).unwrap();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = store.observer.runs.lock().unwrap();
+            panic!("fixture observer failure");
+        }));
+        assert!(poisoned.is_err());
+        // The event commit succeeds, while the advisory channel is broken.
+        store
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO agent_runtime_events(root_id,payload) VALUES('committed','{}')",
+                    [],
+                )
+                .map_err(super::db_error)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let count = store
+            .read_transaction(|tx| {
+                tx.query_row(
+                    "SELECT COUNT(*) FROM agent_runtime_events WHERE root_id='committed'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(super::db_error)
+            })
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(store.watch_run("committed").is_err());
+    }
+
+    #[tokio::test]
+    async fn poisoned_pending_hint_index_degrades_to_broad_notification() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&directory.path().join("runtime.sqlite")).unwrap();
+        let watcher = store.watch_run("known").unwrap();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = store.observer.pending_events.lock().unwrap();
+                panic!("fixture hint failure");
+            }))
+            .is_err()
+        );
+        store
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO agent_runtime_events(root_id,payload) VALUES('known','{}')",
+                    [],
+                )
+                .map_err(super::db_error)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(watcher.has_changed().unwrap());
+    }
 
     #[tokio::test]
     async fn publishes_only_committed_changes_and_leaves_reads_quiet() {

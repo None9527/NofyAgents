@@ -171,7 +171,7 @@ impl NetworkRuntimeCore {
                 .map_err(db_error)?;
         }
         self.check_binding(&mut tx).await?;
-        tx.commit().await.map_err(db_error)
+        tx.commit().await.map_err(commit_error)
     }
     async fn declaration_rail(&self, tx: &mut NativeTransaction<'_>) -> Result<(), Error> {
         // The persistent token survives a crashed/disconnected maintainer.

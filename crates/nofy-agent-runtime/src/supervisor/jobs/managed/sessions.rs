@@ -1311,6 +1311,14 @@ impl SessionLifecycle for SqliteStore {
         self.persist_session_admission_proposal_native(original, proposal)
             .await
     }
+    async fn persist_session_admission_fault(
+        &self,
+        original: crate::runtime_contract::SessionAdmissionIntent,
+        fault: crate::runtime_contract::SessionError,
+    ) -> Result<(), Error> {
+        self.persist_session_admission_fault_native(original, fault)
+            .await
+    }
     async fn finalize_session_admission(&self, run_id: &str) -> Result<Option<String>, Error> {
         self.finalize_session_admission_native(run_id).await
     }

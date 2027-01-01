@@ -40,6 +40,7 @@ pub(super) fn read_intent(
             "session admission identity changed".into(),
         ));
     }
+    intent.validate_evaluation()?;
     if let Some(proposal) = &intent.proposal {
         proposal.validate(&intent.input)?;
     }
@@ -127,6 +128,7 @@ pub(in crate::supervisor) fn enqueue(
             policy: binding.profile.policy.clone(),
             input,
             proposal: None,
+            evaluation_error: None,
         },
     )?;
     if binding.profile.idle_since_ms.is_some() {
@@ -156,6 +158,7 @@ pub(in crate::supervisor::jobs::managed::sessions) fn enroll_intents(
             policy: binding.profile.policy.clone(),
             input,
             proposal: Some(proposal),
+            evaluation_error: None,
         },
     )?;
     let mut q = tx
@@ -252,6 +255,17 @@ pub(in crate::supervisor) fn finish(
     Ok(())
 }
 
+fn evaluation_error(fault: &crate::runtime_contract::SessionError) -> Error {
+    if fault.code == "policy_invalid" {
+        Error::Composition(fault.message.clone())
+    } else {
+        Error::PolicyEvaluation {
+            message: fault.message.clone(),
+            safe_to_retry: false,
+        }
+    }
+}
+
 impl<A: RuntimeAuthority> RunSupervisor<A> {
     pub(in crate::supervisor) async fn prepare_session_policy(
         &self,
@@ -261,23 +275,52 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
         let Some(intent) = self.store.prepare_session_admission(run).await? else {
             return Ok(());
         };
+        if let Some(fault) = &intent.evaluation_error {
+            return Err(evaluation_error(fault));
+        }
         if intent.proposal.is_none() {
-            let proposal = match self
+            match self
                 .evaluate_policy(intent.policy.as_ref(), intent.input.clone(), registry)
                 .await
             {
-                Ok(p) => p,
-                Err(e) => policy::Proposal {
-                    decision: policy::Decision::Deny,
-                    reason: policy::diagnostic(e),
-                    session_id: intent.input.request.session_id.clone(),
-                    display_name: None,
-                    archive: false,
-                },
-            };
-            self.store
-                .persist_session_admission_proposal(intent, proposal)
-                .await?;
+                Ok(proposal) => {
+                    self.store
+                        .persist_session_admission_proposal(intent, proposal)
+                        .await?
+                }
+                Err(Error::Composition(ref message)) if message.starts_with("policy_invalid:") => {
+                    let fault = crate::runtime_contract::SessionError {
+                        code: "policy_invalid".into(),
+                        message: policy::diagnostic(message),
+                    };
+                    self.store
+                        .persist_session_admission_fault(intent, fault.clone())
+                        .await?;
+                    return Err(evaluation_error(&fault));
+                }
+                Err(Error::PolicyEvaluation {
+                    safe_to_retry: false,
+                    ..
+                }) => {
+                    let fault = crate::runtime_contract::SessionError {
+                        code: "policy_evaluation_unconfirmed".into(),
+                        message:
+                            "policy evaluator outcome is unconfirmed; inspect original admission"
+                                .into(),
+                    };
+                    // Never retry a known uncertain evaluator just because its
+                    // diagnostic write failed: report the uncertain state.
+                    if let Err(error) = self
+                        .store
+                        .persist_session_admission_fault(intent, fault.clone())
+                        .await
+                    {
+                        eprintln!("could not persist uncertain policy evaluation: {error}");
+                    }
+                    return Err(evaluation_error(&fault));
+                }
+                Err(error) => return Err(error),
+            }
         }
         self.store
             .finalize_session_admission(run)
@@ -313,12 +356,14 @@ impl SqliteStore {
                         .unwrap_or_else(|| "0".into()),
                     "policy_revision": i.policy_revision.to_string(),
                     "policy": i.policy.as_ref().map(|p| p.identity.clone()),
-                    "phase": match &i.proposal {
-                        None => "prepared",
-                        Some(p) if p.decision == policy::Decision::Allow => "allowed",
+                    "phase": match (&i.evaluation_error, &i.proposal) {
+                        (Some(_), _) => "evaluation_failed",
+                        (_, None) => "prepared",
+                        (_, Some(p)) if p.decision == policy::Decision::Allow => "allowed",
                         _ => "rejected",
                     },
                     "proposal": i.proposal,
+                    "error": i.evaluation_error,
                 })
             }))
         })
@@ -358,6 +403,11 @@ impl SqliteStore {
             if old.preparation_digest()? != original.preparation_digest()? {
                 return Err(Error::Checkpoint("session intent changed".into()));
             }
+            if old.evaluation_error.is_some() {
+                return Err(Error::Checkpoint(
+                    "session admission evaluation already failed".into(),
+                ));
+            }
             if old.proposal.is_none() {
                 proposal.validate(&old.input)?;
                 old.proposal = Some(proposal);
@@ -366,6 +416,44 @@ impl SqliteStore {
             Ok(())
         })
         .await
+    }
+
+    pub(in crate::supervisor::jobs::managed::sessions) async fn persist_session_admission_fault_native(
+        &self,
+        original: Intent,
+        fault: crate::runtime_contract::SessionError,
+    ) -> Result<(), Error> {
+        let clock = self.clock.clone();
+        self.transaction(move |tx| {
+            let mut old = read_intent(tx, &original.run_id)?
+                .ok_or_else(|| Error::Checkpoint("session intent disappeared".into()))?;
+            if old.preparation_digest()? != original.preparation_digest()? || old.proposal.is_some() {
+                return Err(Error::Checkpoint("session intent changed".into()));
+            }
+            if old.evaluation_error.is_some() {
+                return Ok(());
+            }
+            let (_, hash, saved, _) = load(tx, &original.run_id)?
+                .ok_or_else(|| Error::Checkpoint("session job missing".into()))?;
+            if old.job_digest != hash {
+                return Err(Error::Checkpoint("session admission job changed".into()));
+            }
+            old.evaluation_error = Some(fault);
+            old.validate_evaluation()?;
+            save_intent(tx, &old)?;
+            // No Agent body may run. Cancel only the still-unstarted job and
+            // keep a separate typed explanation in the admission evidence.
+            let changed = tx.execute(
+                "UPDATE agent_runtime_jobs SET status='cancelled' WHERE run_id=?1 AND status='queued'
+                  AND NOT EXISTS(SELECT 1 FROM agent_runtime_runs WHERE id=?1)",
+                [&old.run_id],
+            ).map_err(db_error)?;
+            if changed != 1 {
+                return Err(Error::Checkpoint("policy evaluation fault cannot cancel started job".into()));
+            }
+            finish(tx, &saved.submission.thread_key(), clock.now_ms())?;
+            Ok(())
+        }).await
     }
 
     pub(in crate::supervisor::jobs::managed::sessions) async fn finalize_session_admission_native(

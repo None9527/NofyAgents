@@ -1376,6 +1376,9 @@ fn responses_finish(state: &Value, cap: usize) -> Result<Value> {
         }
         messages.push(json!({"role":"opaque","provider":"openai.responses/v1","value":retained}));
     }
+    if reason == "content_filter" && refusal.is_null() {
+        refusal = json!("provider refused the response");
+    }
     let stop = if reason == "max_output_tokens" {
         "length"
     } else if !refusal.is_null() || reason == "content_filter" {
@@ -1558,11 +1561,186 @@ fn messages_finish(state: &Value, cap: usize) -> Result<Value> {
     finish_response(state, answer, cap, Provider::Messages)
 }
 
+// Only the installed native control reaches this envelope. Separately preserve
+// a validated, explicit provider usage observation if semantic acceptance fails.
+// A provider's arbitrary failure details never grant ledger authority.
+fn native_terminal(state: &Value, provider: Provider) -> Result<()> {
+    let invalid = || {
+        reject(
+            "completion_terminal",
+            "provider response has a missing, invalid or conflicting completion terminal state",
+        )
+    };
+    let conflict = || {
+        reject(
+            "refusal_tool_conflict",
+            "provider refusal cannot authorize local tool dispatch",
+        )
+    };
+    match provider {
+        Provider::Chat => {
+            let stop = field(state, "stop");
+            if !matches!(
+                stop.as_str(),
+                Some("stop" | "tool_calls" | "length" | "content_filter")
+            ) {
+                return Err(invalid());
+            }
+            let message = field(state, "message");
+            let calls = !nullable_array(field(state, "calls"))?.is_empty()
+                || !nullable_array(field(message, "tool_calls"))?.is_empty();
+            if calls && (stop == "content_filter" || !field(message, "refusal").is_null()) {
+                return Err(conflict());
+            }
+        }
+        Provider::Responses => {
+            let response = field(state, "response");
+            if field(state, "_native_terminal_invalid_items") == true {
+                return Err(reject(
+                    "truncated_stream",
+                    "Responses has incomplete or missing output items",
+                ));
+            }
+            if field(response, "status") == "failed" || !field(response, "error").is_null() {
+                return Err(super::responses::response_error(field(response, "error")));
+            }
+            let status = field(response, "status");
+            if status == "cancelled" {
+                return Err(reject(
+                    "response_cancelled",
+                    "Responses provider cancelled the completion",
+                ));
+            }
+            let reason = field(field(response, "incomplete_details"), "reason");
+            let event = field(state, "_native_terminal_event").as_str();
+            if !matches!(
+                (status.as_str(), reason.as_str()),
+                (Some("completed"), None)
+                    | (
+                        Some("incomplete"),
+                        Some("max_output_tokens" | "content_filter")
+                    )
+            ) || event.is_some_and(|e| {
+                !matches!(
+                    (e, status.as_str()),
+                    ("response.completed", Some("completed"))
+                        | ("response.incomplete", Some("incomplete"))
+                )
+            }) {
+                return Err(invalid());
+            }
+            let items = nullable_array(field(response, "output"))?;
+            let refused = reason == "content_filter"
+                || items.iter().any(|item| {
+                    field(item, "content").as_array().is_some_and(|parts| {
+                        parts.iter().any(|part| field(part, "type") == "refusal")
+                    })
+                });
+            if refused
+                && items
+                    .iter()
+                    .any(|item| field(item, "type") == "function_call")
+            {
+                return Err(conflict());
+            }
+        }
+        Provider::Messages => {
+            let message = field(state, "message");
+            if field(state, "_native_terminal_open_block") == true {
+                return Err(reject(
+                    "truncated_stream",
+                    "Messages left a content block open",
+                ));
+            }
+            let stop = field(message, "stop_reason");
+            if !matches!(
+                stop.as_str(),
+                Some(
+                    "end_turn"
+                        | "max_tokens"
+                        | "stop_sequence"
+                        | "tool_use"
+                        | "pause_turn"
+                        | "refusal"
+                )
+            ) {
+                return Err(invalid());
+            }
+            if stop == "pause_turn"
+                && nullable_array(field(
+                    field(field(state, "request"), "settings"),
+                    "hosted_tools",
+                ))?
+                .is_empty()
+            {
+                return Err(invalid());
+            }
+            if stop == "refusal"
+                && nullable_array(field(message, "content"))?
+                    .iter()
+                    .any(|part| field(part, "type") == "tool_use")
+            {
+                return Err(conflict());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn finish_observed(state: &Value, cap: usize, provider: Provider) -> Result<Value> {
+    let usage = match provider {
+        Provider::Responses => {
+            let response = field(state, "response");
+            // Nonterminal snapshots may contain provisional usage, not a final receipt.
+            matches!(
+                field(response, "status").as_str(),
+                Some("completed" | "incomplete" | "failed" | "cancelled")
+            )
+            .then(|| field(response, "usage"))
+        }
+        Provider::Messages => {
+            // message_start usage is not terminal output usage. JSON responses
+            // and final usage-bearing message_delta mark this independently.
+            (field(state, "_native_terminal_usage") == true).then(|| field(state, "usage"))
+        }
+        Provider::Chat => Some(field(state, "usage")),
+    }
+    .and_then(|usage| usage_pair(usage, provider).ok())
+    .filter(|(input, output)| input.checked_add(*output).is_some());
+    let result = native_terminal(state, provider).and_then(|()| {
+        if provider == Provider::Messages && usage.is_none() {
+            return Err(reject(
+                "usage_unavailable",
+                "Messages completion is missing final token usage",
+            ));
+        }
+        match provider {
+            Provider::Chat => chat_finish(state, cap),
+            Provider::Responses => responses_finish(state, cap),
+            Provider::Messages => messages_finish(state, cap),
+        }
+    });
+    let mut result = match result {
+        Ok(value) => value,
+        Err(nofy_agent_runtime::Error::ModelFailure(failure)) => json!({"native_failure":failure}),
+        Err(error) => return Err(error),
+    };
+    if let Some((input_tokens, output_tokens)) = usage {
+        put(
+            &mut result,
+            "observed_usage",
+            json!({"input_tokens":input_tokens,"output_tokens":output_tokens}),
+        )?;
+    }
+    Ok(result)
+}
+
 pub(super) fn evaluate(input: &Value, cap: usize, provider: Provider) -> Result<Value> {
     match field(input, "phase").as_str() {
         Some("admit") => admit(input, provider),
         Some("request") => request(input, cap, provider),
         Some("http_error") => http_error(input, cap, provider),
+        Some("finish_observed") => finish_observed(field(input, "state"), cap, provider),
         Some("finish") => {
             let state = field(input, "state");
             match provider {

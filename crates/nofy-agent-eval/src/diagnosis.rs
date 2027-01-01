@@ -77,6 +77,8 @@ pub enum FailureClass {
     VerifierFailed,
     AssertionFailed,
     RunTimeout,
+    UpstreamRequestFault,
+    AgentSemanticStall,
     RunFailed,
     GuardCheckFailed,
     CaseContinuationBlocked,
@@ -96,6 +98,8 @@ impl FailureClass {
             Self::VerifierFailed => "verifier_failed",
             Self::AssertionFailed => "assertion_failed",
             Self::RunTimeout => "run_timeout",
+            Self::UpstreamRequestFault => "upstream_request_fault",
+            Self::AgentSemanticStall => "agent_semantic_stall",
             Self::RunFailed => "run_failed",
             Self::GuardCheckFailed => "guard_check_failed",
             Self::CaseContinuationBlocked => "case_continuation_blocked",
@@ -110,6 +114,7 @@ pub enum CaseClassification {
     Preserved,
     Regressed,
     StillFailing,
+    Incomparable,
 }
 
 impl CaseClassification {
@@ -119,6 +124,20 @@ impl CaseClassification {
             Self::Preserved => "preserved",
             Self::Regressed => "regressed",
             Self::StillFailing => "still_failing",
+            Self::Incomparable => "incomparable",
+        }
+    }
+
+    pub fn from_results(
+        baseline: Option<&CaseExecutionResult>,
+        candidate: &CaseExecutionResult,
+    ) -> Self {
+        if (candidate.upstream_fault && !candidate.passed)
+            || baseline.is_some_and(|row| row.upstream_fault && !row.passed)
+        {
+            Self::Incomparable
+        } else {
+            Self::from_pair(baseline.map(|row| row.passed), candidate.passed)
         }
     }
 
@@ -245,6 +264,8 @@ pub struct AbSummary {
     #[serde(default)]
     pub zero_regression_violations: usize,
     pub still_failing: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub incomparable: usize,
     #[serde(default, skip_serializing_if = "is_false")]
     pub baseline_cache_hit: bool,
     pub candidate_metrics: AggregateMetrics,
@@ -397,9 +418,10 @@ impl EvalDiagnosis {
         self.failed_cases.sort_by_key(|item| {
             let class_rank = match item.classification {
                 CaseClassification::Regressed => 0u8,
-                CaseClassification::StillFailing => 1,
-                CaseClassification::Preserved => 2,
-                CaseClassification::Improved => 3,
+                CaseClassification::Incomparable => 1,
+                CaseClassification::StillFailing => 2,
+                CaseClassification::Preserved => 3,
+                CaseClassification::Improved => 4,
             };
             (class_rank, item.failure_class, item.case_id.clone())
         });
@@ -593,7 +615,7 @@ pub fn truncate_utf8_tail(text: &str, max_bytes: usize) -> String {
 }
 
 /// Version of the root-receipt and run-tree accounting rules used to score a case.
-pub const SCORING_VERSION: u32 = 6;
+pub const SCORING_VERSION: u32 = 7;
 
 /// Complete per-case evaluation result persisted in `eval_case_results` and `eval_baseline_cache`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -652,6 +674,14 @@ pub struct CaseExecutionResult {
     pub native_case_budget_ceiling: Option<crate::NativeCaseBudgetCeiling>,
     pub status: String,
     pub passed: bool,
+    /// A structured, terminal upstream request fault was observed. This is
+    /// independent of business correctness and never proves provider billing.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub upstream_fault: bool,
+    /// Compatibility lifecycle may be budget_exceeded, but the observed
+    /// cause is semantic stagnation, not a resource-budget denial.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub semantic_stall: bool,
     /// None means the required business evidence was not obtained.
     #[serde(default)]
     pub business_passed: Option<bool>,

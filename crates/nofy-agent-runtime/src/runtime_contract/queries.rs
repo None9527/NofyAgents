@@ -90,6 +90,17 @@ pub trait SessionQueries: Send + Sync {
         session: &str,
         id: &str,
     ) -> Result<Option<SessionReceipt>, Error>;
+    /// The original verified canonical command, used solely for exact replay
+    /// of implicit selectors without resolving a newer active release.
+    async fn session_command_request(
+        &self,
+        _session: &str,
+        _id: &str,
+    ) -> Result<Option<Value>, Error> {
+        Err(Error::Checkpoint(
+            "session command request query unsupported by this authority".into(),
+        ))
+    }
     async fn session_tree(&self, session: &str) -> Result<Value, Error>;
     async fn session_policy_view(&self, id: &str) -> Result<Option<Value>, Error>;
     async fn session_policy_admission(

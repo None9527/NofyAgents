@@ -244,6 +244,8 @@ async fn case_view(
             "case_verifier_evidence": r.case_verifier_evidence,
             "case_gate_observation": r.case_gate_observation,
             "business_passed": r.business_passed, "tool_contract_passed": r.tool_contract_passed,
+            "upstream_fault": (r.scoring_version >= 7).then_some(r.upstream_fault),
+            "semantic_stall": (r.scoring_version >= 7).then_some(r.semantic_stall),
             "scoring_version": r.scoring_version,
             "read_fallback_errors": (r.scoring_version == crate::diagnosis::SCORING_VERSION).then(|| r.assertion_diffs.iter().filter(|d| d.kind == "read_fallback").map(|d| &d.actual).collect::<Vec<_>>()),
             "attached_exchange_errors": (r.scoring_version == crate::diagnosis::SCORING_VERSION).then(|| r.assertion_diffs.iter().filter(|d| d.kind == "attached_exchange").map(|d| &d.actual).collect::<Vec<_>>()),

@@ -60,7 +60,7 @@ impl SseStream {
                 return Ok(Some(frame));
             }
             if self.eof {
-                return Ok(self.finish_eof());
+                return self.finish_eof();
             }
             match self.response.chunk().await {
                 Ok(Some(chunk)) => {
@@ -95,35 +95,49 @@ impl SseStream {
                     "kernel SSE line was not valid UTF-8",
                 )
             })?;
-            if let Some(frame) = self.process_line(line) {
+            if let Some(frame) = self.process_line(line)? {
                 return Ok(Some(frame));
             }
         }
         Ok(None)
     }
 
-    fn finish_eof(&mut self) -> Option<SseFrame> {
-        if !self.buffer.is_empty() {
-            let trailing: Vec<u8> = self.buffer.drain(..).collect();
-            let trimmed = strip_line_ending(&trailing);
-            if let Ok(line) = std::str::from_utf8(trimmed) {
-                let _ = self.process_line(line);
-            }
+    fn finish_eof(&mut self) -> Result<Option<SseFrame>> {
+        // Only blank-line terminated frames are complete. A trailing partial
+        // data line, incomplete UTF-8 or event is never committed evidence.
+        if !self.buffer.is_empty() || self.has_data || self.current_event.is_some() {
+            return Err(Error::new(
+                "unsupported_protocol",
+                "kernel SSE stream ended inside a frame",
+            ));
         }
-        self.flush_event()
+        Ok(None)
     }
 
-    fn process_line(&mut self, line: &str) -> Option<SseFrame> {
+    fn process_line(&mut self, line: &str) -> Result<Option<SseFrame>> {
         if line.is_empty() {
-            return self.flush_event();
+            return Ok(self.flush_event());
         }
         if line.starts_with(':') {
-            return None;
+            return Ok(None);
         }
         let (field, raw_value) = match line.split_once(':') {
             Some((name, rest)) => (name, rest.strip_prefix(' ').unwrap_or(rest)),
             None => (line, ""),
         };
+        // Bound retained metadata and accumulated multi-line frame data, not
+        // only the transport chunk/line buffer.
+        let retained = self
+            .current_data
+            .len()
+            .saturating_add(self.current_id.as_ref().map_or(0, String::len))
+            .saturating_add(self.current_event.as_ref().map_or(0, String::len));
+        if retained.saturating_add(raw_value.len()).saturating_add(1) > MAX_BUFFER_BYTES {
+            return Err(Error::new(
+                "unsupported_protocol",
+                "kernel SSE frame exceeded 8 MiB buffer limit",
+            ));
+        }
         match field {
             "id" => {
                 if !raw_value.contains('\0') {
@@ -142,7 +156,7 @@ impl SseStream {
             }
             _ => {}
         }
-        None
+        Ok(None)
     }
 
     fn flush_event(&mut self) -> Option<SseFrame> {
@@ -204,6 +218,52 @@ mod tests {
         assert_eq!(second.json().unwrap()["topic"], "runs");
 
         assert!(stream.next_frame().await.unwrap().is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn truncated_frame_is_not_committed_on_eof() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/stream",
+            axum::routing::get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    "id: 7\nevent: runtime\ndata: {\"partial\":true}",
+                )
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let response = reqwest::get(format!("http://{addr}/stream")).await.unwrap();
+        let error = SseStream::new(response).next_frame().await.unwrap_err();
+        assert_eq!(error.code, "unsupported_protocol");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn multiline_frame_retained_data_is_bounded() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/stream",
+            axum::routing::get(|| async {
+                let line = "data: ".to_owned() + &"x".repeat(1024) + "\n";
+                let data = line.repeat(8193);
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    data,
+                )
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let response = reqwest::get(format!("http://{addr}/stream")).await.unwrap();
+        let error = SseStream::new(response).next_frame().await.unwrap_err();
+        assert_eq!(error.code, "unsupported_protocol");
         server.abort();
     }
 }

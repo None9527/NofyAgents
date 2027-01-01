@@ -125,6 +125,23 @@ impl NetworkRuntimeCore {
         tx.commit().await?;
         Ok(result)
     }
+    pub async fn session_command_request(
+        &self,
+        id: &str,
+        command: &str,
+    ) -> Result<Option<serde_json::Value>, Error> {
+        bounded_name(id)?;
+        bounded_name(command)?;
+        let mut tx = self.begin().await?;
+        let result = self
+            .read_session_operation(&mut tx, command, false)
+            .await?
+            .filter(|op| op.receipt.session_id == id)
+            .map(|op| op.request);
+        tx.commit().await?;
+        Ok(result)
+    }
+
     pub async fn session_command_receipt(
         &self,
         id: &str,
@@ -203,9 +220,10 @@ impl NetworkRuntimeCore {
         let i = self.read_admission_intent(&mut tx, run).await?;
         tx.commit().await?;
         Ok(i.filter(|i| i.session_id == id).map(|i| {
-            let phase = match &i.proposal {
-                None => "prepared",
-                Some(p) if p.decision == policy::Decision::Allow => "allowed",
+            let phase = match (&i.evaluation_error, &i.proposal) {
+                (Some(_), _) => "evaluation_failed",
+                (_, None) => "prepared",
+                (_, Some(p)) if p.decision == policy::Decision::Allow => "allowed",
                 _ => "rejected",
             };
             serde_json::json!({
@@ -218,6 +236,7 @@ impl NetworkRuntimeCore {
                 "policy": i.policy.as_ref().map(|p| p.identity.clone()),
                 "phase": phase,
                 "proposal": i.proposal,
+                "error": i.evaluation_error,
             })
         }))
     }

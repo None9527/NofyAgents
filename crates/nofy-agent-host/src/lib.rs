@@ -464,6 +464,7 @@ impl KernelHost {
 
     /// Evaluate admission hooks across all mounted extensions.
     pub(crate) async fn admit(&self, target: AdmissionTarget<'_>) -> Result<Vec<AdmissionLease>> {
+        self.backend.require_admission()?;
         let mut leases = Vec::new();
         for ext in self.extensions.iter() {
             let step = match &target {
@@ -616,11 +617,21 @@ impl KernelHost {
             self.loader.drain_core_workers(),
             self.drain_extensions(),
         );
+        let closed = self.backend.close().await;
+        if let Err(error) = result {
+            // Preserve the worker's original fault. Every independent
+            // cleanup still ran, and any secondary error remains diagnostic.
+            for cleanup in [trees, sessions, core_workers, extensions, closed] {
+                if let Err(cleanup) = cleanup {
+                    eprintln!("host cleanup after worker fault: {cleanup}");
+                }
+            }
+            return Err(error);
+        }
         trees?;
         sessions?;
         core_workers?;
         extensions?;
-        self.backend.close().await?;
-        result
+        closed
     }
 }

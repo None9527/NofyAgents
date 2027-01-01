@@ -134,7 +134,7 @@ impl NetworkRuntimeCore {
         }
         sqlx::query("SELECT offer_id,mail_seq,recipient_hash,reference_id,digest,payload FROM nofy_runtime_media_handoffs_v1 LIMIT 0")
             .fetch_optional(&mut *tx).await.map_err(db_error)?;
-        tx.commit().await.map_err(db_error)
+        tx.commit().await.map_err(commit_error)
     }
 
     fn verify_media_ticket(&self, ticket: &MediaStageTicket) -> Result<(), Error> {

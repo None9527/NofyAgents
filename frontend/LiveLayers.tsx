@@ -275,7 +275,7 @@ function LiveDecisions({
   const [gateAnswers, setGateAnswers] = useState<Record<string, string>>({})
 
   if (!activeRecovery) {
-    return <p className="empty">当前没有等待你确认的事项。</p>
+    return <p className="empty">尚未读取到恢复状态。</p>
   }
 
   const groups = groupPendingApprovals(activeRecovery.approvals)
@@ -283,7 +283,7 @@ function LiveDecisions({
     groups.length > 0 || activeRecovery.human_gates.length > 0 || Boolean(activeRecovery.model_retry)
 
   if (!hasAnything) {
-    return <p className="empty">所有待决定事项已处理完成。</p>
+    return <p className="empty">{activeRecovery.complete === false ? '恢复状态尚未全部核实，请等待重新读取。' : '所有待决定事项已处理完成。'}</p>
   }
 
   const handleApproval = async (item: PendingApprovalItem, allow: boolean, scope: ApprovalScope) => {

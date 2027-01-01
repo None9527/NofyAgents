@@ -217,9 +217,14 @@ async fn partial_claim_reconciliation_is_atomic_with_both_ledgers_and_immutable_
     .await
     .unwrap_err();
     assert!(
-        error.to_string().contains("injected Hook receipt failure"),
+        matches!(&error, crate::Error::Storage(failure)
+        if failure.kind == crate::StorageFailureKind::Fault
+            && failure.phase == crate::StoragePhase::Operation
+            && failure.backend == "sqlite"
+            && failure.native_code.as_deref() == Some("1811")),
         "{error}"
     );
+    assert!(!error.to_string().contains("injected Hook receipt failure"));
     assert_eq!(snapshot(&f.store).await, before);
     f.store
         .transaction(|tx| {

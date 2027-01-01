@@ -12,7 +12,7 @@ mod messages;
 mod tests;
 use crate::composition::{ChildControl, ChildOutcome, ParentCheckpointer};
 use crate::{Checkpointer, Error, RunContext, RunState, ToolCatalog};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use journal::Journal;
 pub(crate) use messages::Board;
 use nofy_tool::runtime::{ToolCallContext, ToolStreamItem};
@@ -95,11 +95,28 @@ struct Task {
 #[serde(tag = "status", content = "result", rename_all = "snake_case")]
 enum TaskOutcome {
     Completed(Value),
-    Failed(String),
+    Failed(TaskFailure),
     Paused(Value),
     Cancelled,
     BudgetExceeded,
     Checkpoint(String),
+}
+// Old task rows remain readable and old poll consumers still receive a
+// string in result. The additional failure field is a typed observation.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum TaskFailure {
+    Legacy(String),
+    Structured { message: String, failure: Value },
+}
+impl TaskOutcome {
+    fn public_value(&self) -> Result<Value, serde_json::Error> {
+        if let Self::Failed(TaskFailure::Structured { message, failure }) = self {
+            Ok(json!({"status":"failed","result":message,"failure":failure}))
+        } else {
+            serde_json::to_value(self)
+        }
+    }
 }
 struct LaunchTask {
     tool: String,
@@ -460,41 +477,66 @@ impl Scope {
         // Completed JoinSet handles are not historical resource capacity.
         while tasks.try_join_next().is_some() {}
         tasks.spawn(async move {
+            let attempted = std::panic::AssertUnwindSafe(async {
             let mut stream = entry.dispatch.call(tool_id, arguments, ctx).await;
             let mut result = None;
             while let Some(item) = stream.next().await {
                 if let ToolStreamItem::Terminal(terminal) = item {
                     if result.is_some() {
-                        result = Some(TaskOutcome::Failed(
-                            "child returned multiple terminal results".into(),
+                        result = Some(TaskOutcome::Checkpoint(
+                            "child returned multiple terminal results; recovery required".into(),
                         ));
                         break;
                     }
                     result = Some(match terminal {
                         Ok(output) => TaskOutcome::Completed(output.value),
-                        Err(e) => TaskOutcome::Failed(e.to_string()),
+                        Err(e) => TaskOutcome::Failed(TaskFailure::Structured {
+                            message: e.to_string(),
+                            failure: json!({"kind":e.kind.as_str(),"code":e.details.as_ref().and_then(|d| d.get("code")).and_then(Value::as_str).unwrap_or(e.kind.as_str()),
+                                "phase":"dispatch","details":e.details}),
+                        }),
                     });
                 }
             }
-            let outcome = match control.0.lock() {
+            match control.0.lock() {
                 Ok(mut guard) => match guard.take() {
                     Some(ChildOutcome::Paused(reason)) => TaskOutcome::Paused(reason),
                     Some(ChildOutcome::Cancelled) => TaskOutcome::Cancelled,
                     Some(ChildOutcome::BudgetExceeded) => TaskOutcome::BudgetExceeded,
-                    Some(ChildOutcome::Failed(error)) => TaskOutcome::Failed(error),
+                    Some(ChildOutcome::Failed(error)) => TaskOutcome::Failed(TaskFailure::Legacy(error)),
+                    Some(ChildOutcome::ModelFailure(failure)) => TaskOutcome::Failed(TaskFailure::Structured {
+                        message: failure.to_string(),
+                        failure: json!({"kind":"model_failure","model_failure":failure}),
+                    }),
+                    Some(ChildOutcome::Storage(error)) => TaskOutcome::Checkpoint(error.to_string()),
+                    Some(ChildOutcome::PolicyEvaluation { message, safe_to_retry }) =>
+                        TaskOutcome::Paused(json!({"kind":"policy_evaluation_failed","message":message,
+                            "safe_to_retry":safe_to_retry})),
                     Some(ChildOutcome::Checkpoint(error)) => TaskOutcome::Checkpoint(error),
                     None => result.unwrap_or_else(|| {
-                        TaskOutcome::Failed("child ended without a terminal result".into())
+                        TaskOutcome::Checkpoint("child ended without a terminal result; recovery required".into())
                     }),
                 },
                 Err(_) => TaskOutcome::Checkpoint("task control lock poisoned".into()),
-            };
-            let mut journal = shared.journal.lock().await;
-            if journal.check().is_ok()
-                && let Err(error) = journal.settle(&task_id, outcome, &shared.notify).await
-            {
-                journal.poison(error.to_string());
             }
+            }).catch_unwind().await;
+            // A panic is not proof of no effect. Retain the original task
+            // identity and make it recoverable rather than waiting forever for
+            // a worker that can no longer publish a terminal receipt.
+            let outcome = attempted.unwrap_or_else(|_| TaskOutcome::Checkpoint(
+                "attached task worker panicked; recovery required".into()
+            ));
+            let mut journal = shared.journal.lock().await;
+            if journal.check().is_ok() {
+                match std::panic::AssertUnwindSafe(
+                    journal.settle(&task_id, outcome, &shared.notify)
+                ).catch_unwind().await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => journal.poison(error.to_string()),
+                    Err(_) => journal.poison("attached task settlement panicked; reopen required".into()),
+                }
+            }
+            drop(journal);
             shared.notify.notify_waiters();
             if let Some(owner) = weak_owner.upgrade()
                 && let Ok(mut cancels) = owner.cancels.lock()
@@ -584,7 +626,8 @@ impl Scope {
 }
 fn view(id: &str, task: &Task) -> Result<Value, Error> {
     let mut value = match &task.outcome {
-        Some(outcome) => serde_json::to_value(outcome)
+        Some(outcome) => outcome
+            .public_value()
             .map_err(|e| Error::Checkpoint(format!("task outcome serialization failed: {e}")))?,
         None => json!({"status": "running"}),
     };

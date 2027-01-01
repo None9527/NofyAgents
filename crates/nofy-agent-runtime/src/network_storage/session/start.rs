@@ -387,7 +387,7 @@ impl NetworkRuntimeCore {
                 .await?
                 .is_some()
         {
-            return Err(invalid(
+            return Err(session_conflict(
                 "session or first root already exists, or thread not open",
             ));
         }
@@ -529,6 +529,7 @@ impl NetworkRuntimeCore {
                 policy: b.profile.policy.clone(),
                 input,
                 proposal: Some(proposal),
+                evaluation_error: None,
             },
         )
         .await?;

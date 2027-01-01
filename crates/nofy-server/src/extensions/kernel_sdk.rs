@@ -619,6 +619,13 @@ impl ToolDispatch for KernelSdkDispatch {
         }
     }
 
+    fn is_live_wait_result(&self, args: &Value, result: &Value, context: &ToolCallContext) -> bool {
+        self.spec.operation == "run.wait"
+            && context
+                .get::<RunContext>()
+                .is_some_and(|run| sdk_live_wait(args, result, &run.run_id))
+    }
+
     fn requires_operation_slot(
         &self,
         context: &nofy_tool::runtime::context::TypedExtensions,
@@ -659,6 +666,43 @@ impl ToolDispatch for KernelSdkDispatch {
                 .map_err(host_error_to_tool_error),
         )
     }
+}
+
+/// Only the SDK adapter interprets its own wait contract. A deliberate
+/// blocking wait with live work is not failed progress, even when the
+/// observed status has not changed. Empty/short polls and observations of
+/// terminal or paused tasks still take the ordinary repeat path.
+fn sdk_live_wait(args: &Value, result: &Value, caller_run: &str) -> bool {
+    let Ok(wait) = serde_json::from_value::<RunWaitInput>(args.clone()) else {
+        return false;
+    };
+    // Very short polling is not an efficient wait. This is not a hard
+    // admission limit: such calls still run and new observations count.
+    if wait.timeout_ms.is_none_or(|ms| ms < 1000) {
+        return false;
+    }
+    let Some(target) = wait
+        .run_id
+        .as_deref()
+        .filter(|id| *id != "_" && *id != caller_run)
+    else {
+        return false;
+    };
+    if result.get("task_id").and_then(Value::as_str) == Some(target) {
+        return result.get("status").and_then(Value::as_str) == Some("running");
+    }
+    // Managed settled waits return a real Host work observation. Avoid
+    // exempting a self-wait or a session/event/changes query without proof.
+    result.get("mode").and_then(Value::as_str) == Some("settled")
+        && result.get("settled").and_then(Value::as_bool) == Some(false)
+        && result
+            .get("run_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id == target && id != caller_run)
+        && matches!(
+            result.pointer("/status/run/status").and_then(Value::as_str),
+            Some("queued" | "running")
+        )
 }
 
 /// The provider-facing view is not the receipt. Preserve the authorized full
@@ -1754,6 +1798,68 @@ impl KernelSdkDispatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sdk_live_wait_requires_explicit_blocking_wait_on_an_actual_live_target() {
+        let active = json!({"task_id":"child-1","status":"running"});
+        let waiting = json!({"run_id":"child-1","timeout_ms":1000});
+        assert!(sdk_live_wait(&waiting, &active, "root"));
+        assert!(!sdk_live_wait(&waiting, &active, "child-1"));
+        assert!(!sdk_live_wait(
+            &json!({"run_id":"child-1","timeout_ms":0}),
+            &active,
+            "root"
+        ));
+        assert!(!sdk_live_wait(
+            &json!({"run_id":"child-1","timeout_ms":20}),
+            &active,
+            "root"
+        ));
+        assert!(!sdk_live_wait(
+            &json!({"run_id":"child-1"}),
+            &active,
+            "root"
+        ));
+        assert!(!sdk_live_wait(
+            &waiting,
+            &json!({"task_id":"child-2","status":"running"}),
+            "root"
+        ));
+        for status in [
+            "completed",
+            "failed",
+            "paused",
+            "cancelled",
+            "checkpoint",
+            "budget_exceeded",
+        ] {
+            assert!(!sdk_live_wait(
+                &waiting,
+                &json!({"task_id":"child-1","status":status}),
+                "root"
+            ));
+        }
+        let managed = json!({"mode":"settled","settled":false,"run_id":"child-1",
+            "status":{"run":{"status":"running"}}});
+        assert!(sdk_live_wait(&waiting, &managed, "root"));
+        let mut paused = managed.clone();
+        paused["status"]["run"]["status"] = json!("waiting");
+        assert!(!sdk_live_wait(&waiting, &paused, "root"));
+        let mut settled = managed.clone();
+        settled["settled"] = json!(true);
+        assert!(!sdk_live_wait(&waiting, &settled, "root"));
+        assert!(!sdk_live_wait(
+            &json!({"session_id":"s","timeout_ms":1000}),
+            &managed,
+            "root"
+        ));
+        assert!(!sdk_live_wait(
+            &waiting,
+            &json!({"mode":"events","run_id":"child-1","events":[]}),
+            "root"
+        ));
+    }
+
     #[test]
     fn attached_page_keeps_host_cursor_and_exact_large_task_cursor_separate() {
         let mut response = json!({"next_cursor":"host-cursor","runs":[]});

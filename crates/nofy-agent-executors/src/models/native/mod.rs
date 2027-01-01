@@ -115,19 +115,23 @@ impl NativeStream {
         cap: usize,
     ) -> Result<Self, nofy_agent_runtime::Error> {
         Ok(match codec {
-            NativeCodec::ChatCompletionsV1 | NativeCodec::ChatCompletionsV2 => {
-                Self::Chat(chat::ChatStream::new(state, cap)?)
-            }
+            NativeCodec::ChatCompletionsV1 | NativeCodec::ChatCompletionsV2 => Self::Chat(
+                chat::ChatStream::new(state, cap)?.with_native_control(codec.has_native_control()),
+            ),
             NativeCodec::MessagesV1 | NativeCodec::MessagesV2 | NativeCodec::MessagesV3 => {
-                Self::Messages(messages::MessagesStream::new(
-                    state,
-                    cap,
-                    matches!(codec, NativeCodec::MessagesV2 | NativeCodec::MessagesV3),
-                )?)
+                Self::Messages(
+                    messages::MessagesStream::new(
+                        state,
+                        cap,
+                        matches!(codec, NativeCodec::MessagesV2 | NativeCodec::MessagesV3),
+                    )?
+                    .with_native_control(codec.has_native_control()),
+                )
             }
-            NativeCodec::ResponsesV1 | NativeCodec::ResponsesV2 => {
-                Self::Responses(responses::ResponsesStream::new(state, cap)?)
-            }
+            NativeCodec::ResponsesV1 | NativeCodec::ResponsesV2 => Self::Responses(
+                responses::ResponsesStream::new(state, cap)?
+                    .with_native_control(codec.has_native_control()),
+            ),
         })
     }
     pub(crate) fn push(

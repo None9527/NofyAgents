@@ -64,43 +64,125 @@ pub(crate) fn invalid(message: &str) -> Error {
 
 /// Never echo DSNs, SQL values, credential-bearing driver messages or source material.
 pub(crate) fn db_error(error: sqlx::Error) -> Error {
-    let detail = match &error {
+    classify_db_error(error, crate::StoragePhase::Operation)
+}
+
+pub(crate) fn commit_error(error: sqlx::Error) -> Error {
+    classify_db_error(error, crate::StoragePhase::Commit)
+}
+
+fn database_connection_failure(code: &str) -> bool {
+    code.starts_with("08") || matches!(code, "57P01" | "57P02" | "57P03")
+}
+
+fn classify_db_error(error: sqlx::Error, phase: crate::StoragePhase) -> Error {
+    use crate::StorageFailureKind::{Busy, CommitUnknown, Fault, Unavailable};
+    let (mut kind, detail) = match &error {
         sqlx::Error::Database(e) => {
             let code = e.code();
-            if let Some(mysql) = e.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>() {
+            let mysql = e
+                .try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+                .map(|e| e.number());
+            // Serialization failure / deadlock / lock timeout from a server is
+            // an explicit negative response, not a missing COMMIT acknowledgement.
+            let kind = if matches!(code.as_deref(), Some("40001" | "40P01" | "55P03"))
+                || matches!(mysql, Some(1205 | 1213))
+            {
+                Busy
+            } else if code.as_deref().is_some_and(database_connection_failure) {
+                Unavailable
+            } else {
+                Fault
+            };
+            let detail = if let Some(number) = mysql {
                 format!(
-                    "database code {} ({})",
-                    code.as_deref().unwrap_or("unknown"),
-                    mysql.number()
+                    "database code {} ({number})",
+                    code.as_deref().unwrap_or("unknown")
                 )
             } else {
                 format!("database code {}", code.as_deref().unwrap_or("unknown"))
-            }
+            };
+            (kind, detail)
         }
-        sqlx::Error::PoolTimedOut => "pool timeout".into(),
-        sqlx::Error::PoolClosed => "pool closed".into(),
-        sqlx::Error::Io(_) => "connection I/O".into(),
-        sqlx::Error::Configuration(_) => "connection configuration".into(),
-        sqlx::Error::Tls(_) => "TLS operation failed".into(),
-        sqlx::Error::Protocol(_) => "database protocol error".into(),
-        sqlx::Error::ColumnNotFound(_) => "expected database column missing".into(),
-        sqlx::Error::ColumnIndexOutOfBounds { .. } => "database column index out of bounds".into(),
-        sqlx::Error::TypeNotFound { .. } => "database type missing".into(),
-        sqlx::Error::ColumnDecode { .. } => "database column decode failed".into(),
-        sqlx::Error::Decode(_) => "database value decode failed".into(),
-        sqlx::Error::Encode(_) => "database value encode failed".into(),
-        sqlx::Error::AnyDriverError(_) => "database driver mapping failed".into(),
-        sqlx::Error::RowNotFound => "expected database row missing".into(),
-        _ => "database operation failed".into(),
+        sqlx::Error::PoolTimedOut => (Busy, "pool timeout".into()),
+        sqlx::Error::PoolClosed => (Unavailable, "pool closed".into()),
+        sqlx::Error::Io(_) => (Unavailable, "connection I/O".into()),
+        sqlx::Error::Configuration(_) => (Fault, "connection configuration".into()),
+        sqlx::Error::Tls(_) => (Unavailable, "TLS operation failed".into()),
+        sqlx::Error::Protocol(_) => (Fault, "database protocol error".into()),
+        sqlx::Error::ColumnNotFound(_) => (Fault, "expected database column missing".into()),
+        sqlx::Error::ColumnIndexOutOfBounds { .. } => {
+            (Fault, "database column index out of bounds".into())
+        }
+        sqlx::Error::TypeNotFound { .. } => (Fault, "database type missing".into()),
+        sqlx::Error::ColumnDecode { .. } => (Fault, "database column decode failed".into()),
+        sqlx::Error::Decode(_) => (Fault, "database value decode failed".into()),
+        sqlx::Error::Encode(_) => (Fault, "database value encode failed".into()),
+        sqlx::Error::AnyDriverError(_) => (Fault, "database driver mapping failed".into()),
+        sqlx::Error::RowNotFound => (Fault, "expected database row missing".into()),
+        _ => (Fault, "database operation failed".into()),
     };
-    invalid(&detail)
+    // After the COMMIT was attempted, a lost connection or protocol
+    // response does not prove that the database rejected the write.
+    if phase == crate::StoragePhase::Commit
+        && (matches!(
+            &error,
+            sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_)
+        ) || matches!(&error, sqlx::Error::Database(e) if e.code().as_deref().is_some_and(database_connection_failure)))
+    {
+        kind = CommitUnknown;
+    }
+    let mut fault = crate::StorageFailure::new(kind, phase, "network", detail);
+    if let sqlx::Error::Database(e) = &error {
+        if let Some(mysql) = e.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>() {
+            fault = fault.with_native_code(mysql.number().to_string());
+        } else if let Some(code) = e.code() {
+            fault = fault.with_native_code(code.into_owned());
+        }
+    }
+    fault.into()
+}
+
+pub(crate) fn fence_lost(message: &'static str) -> Error {
+    crate::StorageFailure::new(
+        crate::StorageFailureKind::FenceLost,
+        crate::StoragePhase::Operation,
+        "network",
+        message,
+    )
+    .into()
+}
+pub(crate) fn session_conflict(message: &'static str) -> Error {
+    crate::StorageFailure::new(
+        crate::StorageFailureKind::Conflict,
+        crate::StoragePhase::Operation,
+        "network",
+        message,
+    )
+    .into()
 }
 
 pub(crate) fn encode<T: Serialize>(value: &T) -> Result<String, Error> {
-    serde_json::to_string(value).map_err(|_| invalid("encode durable data"))
+    serde_json::to_string(value).map_err(|_| {
+        crate::StorageFailure::new(
+            crate::StorageFailureKind::Fault,
+            crate::StoragePhase::Operation,
+            "network",
+            "encode durable data",
+        )
+        .into()
+    })
 }
 pub(crate) fn decode<T: DeserializeOwned>(payload: &str) -> Result<T, Error> {
-    serde_json::from_str(payload).map_err(|_| invalid("invalid durable data"))
+    serde_json::from_str(payload).map_err(|_| {
+        crate::StorageFailure::new(
+            crate::StorageFailureKind::Fault,
+            crate::StoragePhase::Operation,
+            "network",
+            "invalid durable data",
+        )
+        .into()
+    })
 }
 pub(crate) fn digest_key(value: &str) -> String {
     format!("{:x}", Sha256::digest(value.as_bytes()))
@@ -437,12 +519,12 @@ impl NetworkRuntimeCore {
         let row = self
             .lock_lease(tx, proof.key())
             .await?
-            .ok_or_else(|| invalid("lease fence lost or expired"))?;
+            .ok_or_else(|| fence_lost("lease fence lost or expired"))?;
         if row.owner != proof.owner()
             || row.fence != proof.fence()
             || row.expires_ms <= self.now(tx).await?
         {
-            return Err(invalid("lease fence lost or expired"));
+            return Err(fence_lost("lease fence lost or expired"));
         }
         tx.record_proof(proof);
         Ok(())
@@ -553,9 +635,9 @@ impl NetworkRuntimeCore {
         let row = self
             .lock_lease(&mut tx, proof.key())
             .await?
-            .ok_or_else(|| invalid("lease fence lost"))?;
+            .ok_or_else(|| fence_lost("lease fence lost"))?;
         if row.owner != proof.owner() || row.fence != proof.fence() {
-            return Err(invalid("lease fence lost"));
+            return Err(fence_lost("lease fence lost"));
         }
         let update = self.query(
             "UPDATE nofy_runtime_leases_v1 SET expires_ms=0 WHERE key_hash=$1",
@@ -1255,5 +1337,49 @@ impl crate::lease::LeaseAuthority for NetworkRuntimeCore {
     }
     fn fenced_state(&self, proof: &Lease) -> Result<NetworkFencedState, Error> {
         NetworkRuntimeCore::fenced_state(self, proof)
+    }
+}
+
+#[cfg(test)]
+mod database_error_tests {
+    use super::*;
+    use crate::{StorageFailureKind as Kind, StoragePhase};
+    #[test]
+    fn read_disconnect_and_commit_disconnect_have_different_certainty() {
+        let disconnected = || {
+            sqlx::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "do not reveal credential fixture",
+            ))
+        };
+        for (error, kind, phase) in [
+            (
+                db_error(disconnected()),
+                Kind::Unavailable,
+                StoragePhase::Operation,
+            ),
+            (
+                commit_error(disconnected()),
+                Kind::CommitUnknown,
+                StoragePhase::Commit,
+            ),
+            (
+                db_error(sqlx::Error::PoolTimedOut),
+                Kind::Busy,
+                StoragePhase::Operation,
+            ),
+            (
+                db_error(sqlx::Error::RowNotFound),
+                Kind::Fault,
+                StoragePhase::Operation,
+            ),
+        ] {
+            let Error::Storage(failure) = error else {
+                panic!("not a storage failure")
+            };
+            assert_eq!(failure.kind, kind);
+            assert_eq!(failure.phase, phase);
+            assert!(!failure.to_string().contains("credential fixture"));
+        }
     }
 }

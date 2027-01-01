@@ -631,3 +631,79 @@ async fn http_pin_mode_and_queued_turns_always_execute_target_release() {
     stop.cancel();
     worker.await.unwrap();
 }
+
+#[tokio::test]
+async fn implicit_start_and_fork_replay_freeze_original_release_and_source() {
+    let provider1 = serve(
+        Router::new()
+            .route("/v1/chat/completions", route_post(super::provider))
+            .with_state(Arc::new(Mutex::new(vec![]))),
+    )
+    .await;
+    let provider2 = serve(
+        Router::new()
+            .route("/v1/chat/completions", route_post(super::provider))
+            .with_state(Arc::new(Mutex::new(vec![]))),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let kernel = host(dir.path(), Arc::new(AtomicUsize::new(0))).await;
+    let server = serve(kernel.router()).await;
+    let doc1 = document(&provider1.url);
+    let system = doc1.name.clone();
+    let release1 = import(&server, &doc1).await;
+    activate(&server, &system, &release1, "implicit-release-1", None).await;
+    let run_body = json!({"system":system,"text":"original root","idempotency_key":"implicit-run"});
+    let session_body = json!({"session_id":"implicit-session","system":system,"text":"first turn","idempotency_key":"implicit-start"});
+    let run_first = post(&server, "/api/v1/runs", run_body.clone()).await;
+    let session_first = post(&server, "/api/v1/sessions/send", session_body.clone()).await;
+    let session_root = session_first["run_id"].as_str().unwrap().to_owned();
+    let stop = CancellationToken::new();
+    let worker_stop = stop.clone();
+    let worker_host = kernel.clone();
+    let worker = tokio::spawn(async move { worker_host.run_worker(worker_stop, 2).await.unwrap() });
+    assert_eq!(outcome(&server, &session_root).await["status"], "completed");
+    let fork_body = json!({"source_session_id":"implicit-session","session_id":"implicit-child","idempotency_key":"implicit-fork","text":"new branch"});
+    let fork_first = post(&server, "/api/v1/sessions/branch", fork_body.clone()).await;
+
+    let release2 = import(&server, &document(&provider2.url)).await;
+    assert_ne!(release1, release2);
+    activate(&server, &system, &release2, "implicit-release-2", Some("1")).await;
+    let turn = post(&server, "/api/v1/sessions/send",
+        json!({"session_id":"implicit-session","text":"second turn","idempotency_key":"implicit-turn"})).await;
+    assert_eq!(
+        outcome(&server, turn["run_id"].as_str().unwrap()).await["status"],
+        "completed"
+    );
+
+    let root_replay = post(&server, "/api/v1/runs", run_body).await;
+    assert_eq!(root_replay["run_id"], run_first["run_id"]);
+    assert_eq!(root_replay["release"], release1);
+    assert_eq!(root_replay["created"], false);
+    let start_replay = post(&server, "/api/v1/sessions/send", session_body.clone()).await;
+    assert_eq!(
+        start_replay["request_digest"],
+        session_first["request_digest"]
+    );
+    assert_eq!(start_replay["session"]["release"], release1);
+    assert_eq!(start_replay["created"], false);
+    let fork_replay = post(&server, "/api/v1/sessions/branch", fork_body).await;
+    assert_eq!(fork_replay["request_digest"], fork_first["request_digest"]);
+    assert_eq!(fork_replay["session"]["release"], release1);
+    let mut changed = session_body;
+    changed["release"] = json!(release2);
+    assert_eq!(
+        request(
+            &server,
+            reqwest::Method::POST,
+            "/api/v1/sessions/send",
+            ADMIN,
+            changed
+        )
+        .await
+        .0,
+        409
+    );
+    stop.cancel();
+    worker.await.unwrap();
+}

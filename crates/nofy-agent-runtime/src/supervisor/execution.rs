@@ -503,9 +503,7 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
             Err(error) => {
                 record.status = "failed".into();
                 record.error = Some(error.to_string());
-                if let Error::ModelFailure(failure) = error
-                    && failure.category == crate::model::MODEL_EVALUATOR_FAILURE_CATEGORY
-                {
+                if let Error::ModelFailure(failure) = error {
                     record.model_failure = Some(failure.clone());
                 }
             }

@@ -293,6 +293,95 @@ async fn rejected_start_has_receipt_without_half_job_or_session() {
 }
 
 #[tokio::test]
+async fn missing_policy_registry_keeps_start_prepared_and_exact_retry_can_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, registry, system, calls, _, _) = configured(dir.path(), "queue", 5);
+    let command = start(&system, "retry-policy-start");
+    let error = RunSupervisor::new(store.clone())
+        .start_session(command.clone(), &system)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        nofy_agent_runtime::Error::PolicyEvaluation {
+            safe_to_retry: true,
+            ..
+        }
+    ));
+    let prior = store
+        .session_command_receipt("conversation", "retry-policy-start")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prior.phase, "prepared");
+    assert!(prior.error.is_none());
+    assert!(store.session("conversation").await.unwrap().is_none());
+    let supervisor = RunSupervisor::new(store.clone()).with_session_registry(registry);
+    let retry = supervisor.start_session(command, &system).await.unwrap();
+    assert_eq!(retry.phase, "applied");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(store.managed_runs(0, 100).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn turn_evaluation_fault_is_persisted_without_false_policy_proposal() {
+    use nofy_agent_runtime::runtime_contract::{SessionError, SessionLifecycle};
+    let dir = tempfile::tempdir().unwrap();
+    let (store, registry, system, _, _, _) = configured(dir.path(), "queue", 5);
+    let supervisor = RunSupervisor::new(store.clone()).with_session_registry(registry.clone());
+    supervisor
+        .start_session(start(&system, "start-fault"), &system)
+        .await
+        .unwrap();
+    supervisor
+        .submit_managed(request(&system, "two"), &system)
+        .await
+        .unwrap();
+    let intent = SessionLifecycle::prepare_session_admission(&store, "two")
+        .await
+        .unwrap()
+        .unwrap();
+    let fault = SessionError {
+        code: "policy_evaluation_unconfirmed".into(),
+        message: "fixture evaluator outcome unknown".into(),
+    };
+    SessionLifecycle::persist_session_admission_fault(&store, intent.clone(), fault)
+        .await
+        .unwrap();
+    assert!(
+        SessionLifecycle::persist_session_admission_proposal(
+            &store,
+            intent.clone(),
+            nofy_agent_runtime::session_policy::Proposal::allow(&intent.input)
+        )
+        .await
+        .is_err()
+    );
+    let proof = store
+        .session_policy_admission("conversation", "two")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(proof["phase"], "evaluation_failed");
+    assert_eq!(proof["error"]["code"], "policy_evaluation_unconfirmed");
+    assert!(proof["proposal"].is_null());
+    assert_eq!(
+        store.execution_job("two").await.unwrap().unwrap().status,
+        JobStatus::Cancelled
+    );
+    assert!(store.execution_record("two").await.unwrap().is_none());
+    drop(supervisor);
+    drop(store);
+    let reopened = SqliteStore::open(&dir.path().join("runtime.sqlite")).unwrap();
+    let persisted = reopened
+        .session_policy_admission("conversation", "two")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted, proof);
+}
+
+#[tokio::test]
 async fn missing_or_rehashed_policy_authority_cannot_dispatch_the_root() {
     let dir = tempfile::tempdir().unwrap();
     let (store, registry, system, calls, _, _) = configured(dir.path(), "queue", 5);

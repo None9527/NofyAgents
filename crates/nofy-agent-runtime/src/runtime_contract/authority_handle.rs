@@ -593,6 +593,11 @@ impl $($generics)* SessionLifecycle for $target {
         SessionLifecycle::persist_session_admission_proposal(self.0.as_ref(), original, proposal)
             .await
     }
+    async fn persist_session_admission_fault(
+        &self, original: SessionAdmissionIntent, fault: SessionError,
+    ) -> Result<(), Error> {
+        SessionLifecycle::persist_session_admission_fault(self.0.as_ref(), original, fault).await
+    }
     async fn finalize_session_admission(&self, run_id: &str) -> Result<Option<String>, Error> {
         SessionLifecycle::finalize_session_admission(self.0.as_ref(), run_id).await
     }
@@ -990,6 +995,9 @@ impl $($generics)* SessionQueries for $target {
         id: &str,
     ) -> Result<Option<SessionReceipt>, Error> {
         SessionQueries::session_command_receipt(self.0.as_ref(), session, id).await
+    }
+    async fn session_command_request(&self, session: &str, id: &str) -> Result<Option<Value>, Error> {
+        SessionQueries::session_command_request(self.0.as_ref(), session, id).await
     }
     async fn session_tree(&self, session: &str) -> Result<Value, Error> {
         SessionQueries::session_tree(self.0.as_ref(), session).await

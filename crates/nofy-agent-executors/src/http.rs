@@ -8,8 +8,15 @@ use crate::{
 use nofy_agent_runtime::Error;
 use nofy_tool::runtime::{ToolCallContext, ToolDispatch, ToolError, ToolStream, TypedToolOutput};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::Duration,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "UPPERCASE")]
@@ -93,6 +100,47 @@ impl HttpConnection {
     }
 }
 
+/// Per-invocation delivery observation, shared by the outer deadline and the
+/// actual transport. It tracks the execution boundary, not a business schema.
+/// Sending may have crossed the remote effect boundary even when no bytes or
+/// acknowledgement are visible to the caller.
+#[derive(Default)]
+pub(crate) struct RemoteAttempt(AtomicU8);
+
+impl RemoteAttempt {
+    pub(crate) fn sending(&self) {
+        self.0.store(1, Ordering::Release);
+    }
+    pub(crate) fn terminal(&self) {
+        self.0.store(2, Ordering::Release);
+    }
+
+    pub(crate) fn classify(
+        &self,
+        read_only: bool,
+        result: Result<TypedToolOutput, ToolError>,
+    ) -> Result<TypedToolOutput, ToolError> {
+        let phase = self.0.load(Ordering::Acquire);
+        result.map_err(|error| {
+            let cause = error.details.as_ref().and_then(|d| d.get("code"))
+                .and_then(Value::as_str).unwrap_or_else(|| error.kind.as_str());
+            if phase == 1 && !read_only && cause != "effect_unknown" {
+                return ToolError::custom("effect_unknown", format!(
+                    "Remote delivery/effect is unconfirmed; do not retry automatically: {error}"
+                )).with_details(json!({
+                    "code":"effect_unknown", "effect":"unknown", "phase":"send_or_response",
+                    "cause_code":cause, "cause_details":error.details,
+                }));
+            }
+            if phase == 0 && cause == "cancelled" {
+                return ToolError::custom("cancelled_before_dispatch", format!("{error}"))
+                    .with_details(json!({"code":"cancelled_before_dispatch","effect":"none","phase":"before_send"}));
+            }
+            error
+        })
+    }
+}
+
 pub(crate) struct HttpDispatch {
     connection: Arc<HttpConnection>,
     contract: ToolContract,
@@ -126,6 +174,7 @@ impl HttpDispatch {
         id: nofy_tool::protocol::ToolId,
         args: Value,
         ctx: &ToolCallContext,
+        attempt: &RemoteAttempt,
     ) -> Result<TypedToolOutput, ToolError> {
         crate::validate_input(&self.contract, &args)?;
         let input = self.input.render(&args)?;
@@ -179,17 +228,48 @@ impl HttpDispatch {
             let secret = self.connection.credentials.resolve(reference, ctx).await?;
             request = request.bearer_auth(secret);
         }
-        let mut response = request.send().await.map_err(|error| {
-            if error.is_timeout() {
-                crate::tool_error("timeout", "HTTP tool timed out")
-            } else {
-                crate::tool_error("http_transport", "HTTP request failed")
-            }
-        })?;
+        // Request serialization/header construction can fail without network IO.
+        let request = request
+            .build()
+            .map_err(|_| crate::tool_error("input_mapping", "HTTP request could not be built"))?;
+        attempt.sending();
+        let mut response = self
+            .connection
+            .client
+            .execute(request)
+            .await
+            .map_err(|error| {
+                if error.is_timeout() {
+                    crate::tool_error("timeout", "HTTP tool timed out")
+                } else {
+                    crate::tool_error("http_transport", "HTTP request failed")
+                }
+            })?;
         if !response.status().is_success() {
+            let status = response.status().as_u16();
+            // A status is an observation, not proof of effect disposition for
+            // an arbitrary external tool, particularly after a 5xx response.
+            // Preserve only bounded Retry-After, never arbitrary headers/body.
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| {
+                    v.parse::<u64>()
+                        .ok()
+                        .map(|seconds| seconds.to_string())
+                        .or_else(|| {
+                            httpdate::parse_http_date(v)
+                                .ok()
+                                .map(httpdate::fmt_http_date)
+                        })
+                });
             return Err(crate::tool_error(
                 "http_status",
-                format!("HTTP tool returned status {}", response.status().as_u16()),
+                format!("HTTP tool returned status {status}"),
+            )
+            .with_details(
+                json!({"code":"http_status","http_status":status,"retry_after":retry_after}),
             ));
         }
         let mut bytes = Vec::new();
@@ -210,7 +290,9 @@ impl HttpDispatch {
         }
         let value = serde_json::from_slice(&bytes)
             .map_err(|_| crate::tool_error("invalid_output", "HTTP response is not JSON"))?;
-        crate::output(&self.contract, value).map(|value| TypedToolOutput::from_value(id, value))
+        let output = crate::output(&self.contract, value)?;
+        attempt.terminal();
+        Ok(TypedToolOutput::from_value(id, output))
     }
 }
 
@@ -237,7 +319,8 @@ impl ToolDispatch for HttpDispatch {
             .get::<nofy_tool::runtime::Cancellation>()
             .map(|cancel| cancel.0.clone())
             .unwrap_or_default();
-        let operation = self.execute(id, args, &ctx);
+        let attempt = RemoteAttempt::default();
+        let operation = self.execute(id, args, &ctx, &attempt);
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(crate::tool_error("cancelled", "HTTP tool cancelled")),
@@ -245,6 +328,9 @@ impl ToolDispatch for HttpDispatch {
                 result.unwrap_or_else(|_| Err(crate::tool_error("timeout", "HTTP tool timed out")))
             }
         };
-        nofy_tool::runtime::terminal_only(result)
+        nofy_tool::runtime::terminal_only(attempt.classify(
+            self.approval_effect() == nofy_tool::runtime::dispatch::ApprovalEffect::ReadOnly,
+            result,
+        ))
     }
 }

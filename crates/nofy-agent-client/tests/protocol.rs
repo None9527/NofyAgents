@@ -505,3 +505,86 @@ async fn describe_enforces_kernel_protocol_and_offline_package_init_and_schema_w
     assert!(schema_text.contains("upsert_module"), "{schema_text}");
     assert!(schema_text.contains("put_file"), "{schema_text}");
 }
+
+#[tokio::test]
+async fn write_acknowledgment_must_be_valid_and_keep_original_identity() {
+    for (status, body) in [
+        (200, "<html>bad response</html>"),
+        (200, ""),
+        (200, "{\"unexpected\":true}"),
+        (200, "{\"run_id\":\"wrong-run\"}"),
+        (503, "proxy unavailable"),
+        (500, "{\"error\":{\"code\":\"storage_fault\"}}"),
+    ] {
+        let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let log = calls.clone();
+        let server = serve(axum::Router::new().route(
+            "/api/v1/runs",
+            axum::routing::post(move |axum::Json(input): axum::Json<Value>| {
+                let log = log.clone();
+                async move {
+                    log.lock().unwrap().push(input);
+                    (axum::http::StatusCode::from_u16(status).unwrap(), body)
+                }
+            }),
+        ))
+        .await;
+        let engine =
+            full_engine(KernelClient::new(&server.url, None, Duration::from_secs(2)).unwrap());
+        let mut input = json!({"run_id":"wanted-run","system":"coder","program":"main"});
+        engine.prepare_input("run.start", &mut input).unwrap();
+        let result = engine.execute("run.start", input.clone()).await;
+        assert_eq!(
+            result.status,
+            EnvelopeStatus::Unconfirmed,
+            "{status} {body}: {result:?}"
+        );
+        assert_eq!(result.error_code(), Some("result_unconfirmed"));
+        assert_eq!(
+            result.refs["idempotency_key"].as_deref(),
+            input["idempotency_key"].as_str()
+        );
+        assert_eq!(calls.lock().unwrap().as_slice(), &[input]);
+    }
+
+    let server = serve(axum::Router::new().route(
+        "/api/v1/runs",
+        axum::routing::post(|| async {
+            (axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(json!({"error":{"code":"storage_fault","message":"committed state unavailable"}})))
+        }),
+    )).await;
+    let engine = full_engine(KernelClient::new(&server.url, None, Duration::from_secs(2)).unwrap());
+    let result = engine
+        .execute("run.start", json!({"system":"coder","program":"main"}))
+        .await;
+    assert_eq!(result.status, EnvelopeStatus::Error);
+    assert_eq!(result.error_code(), Some("storage_fault"));
+}
+
+#[tokio::test]
+async fn rejected_admission_with_unknown_policy_effect_keeps_original_identity() {
+    let server = serve(axum::Router::new().route(
+        "/api/v1/sessions/send",
+        axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+            axum::Json(json!({"session_id":"s","command_id":body["idempotency_key"],"phase":"rejected",
+                "error":{"code":"policy_evaluation_unconfirmed","message":"policy effect unknown"}}))
+        }),
+    )).await;
+    let engine = full_engine(KernelClient::new(&server.url, None, Duration::from_secs(2)).unwrap());
+    let result = engine
+        .execute(
+            "session.send",
+            json!({"session_id":"s","text":"hello","idempotency_key":"original"}),
+        )
+        .await;
+    assert_eq!(result.status, EnvelopeStatus::Unconfirmed);
+    assert_eq!(result.error_code(), Some("result_unconfirmed"));
+    assert_eq!(result.refs["idempotency_key"].as_deref(), Some("original"));
+    let error = result.error.unwrap();
+    assert_eq!(
+        error.details["native_code"],
+        "policy_evaluation_unconfirmed"
+    );
+    assert_eq!(error.details["receipt"]["phase"], "rejected");
+}

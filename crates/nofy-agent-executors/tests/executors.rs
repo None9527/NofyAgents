@@ -280,6 +280,81 @@ async fn http_timeout_and_cancellation_are_bounded_without_retry() {
     assert!(server.calls.load(Ordering::SeqCst) <= 2);
 }
 
+#[tokio::test]
+async fn http_effect_receipts_distinguish_presend_and_unconfirmed_delivery() {
+    let server = server().await;
+    let resource = http_resource(&server, Arc::new(Secret(AtomicUsize::new(0))));
+    let mut config = http_config();
+    config["contract"]["effect"] = json!("non_idempotent");
+    let entry = build_http(&resource, config.clone());
+    let invalid = call(&entry, json!({}), Default::default())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        invalid.details.as_ref().unwrap()["code"],
+        "invalid_arguments"
+    );
+    assert_eq!(server.calls.load(Ordering::SeqCst), 0);
+    let mut revoked = config.clone();
+    revoked["credential_ref"] = json!("revoked");
+    let rejected = call(
+        &build_http(&resource, revoked),
+        json!({"action":"ok"}),
+        Default::default(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        rejected.details.as_ref().unwrap()["code"],
+        "credential_unavailable"
+    );
+    assert_eq!(server.calls.load(Ordering::SeqCst), 0);
+    // The server records an invocation before returning its failure.
+    let unconfirmed = call(&entry, json!({"action":"status"}), Default::default())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        unconfirmed.details.as_ref().unwrap()["code"],
+        "effect_unknown"
+    );
+    assert_eq!(
+        unconfirmed.details.as_ref().unwrap()["cause_code"],
+        "http_status"
+    );
+    assert_eq!(
+        unconfirmed.details.as_ref().unwrap()["cause_details"]["http_status"],
+        503
+    );
+    assert_eq!(server.calls.load(Ordering::SeqCst), 1);
+    config["contract"]["max_output_bytes"] = json!(100);
+    let oversized = call(
+        &build_http(&resource, config.clone()),
+        json!({"action":"large"}),
+        Default::default(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        oversized.details.as_ref().unwrap()["code"],
+        "effect_unknown"
+    );
+    assert_eq!(
+        oversized.details.as_ref().unwrap()["cause_code"],
+        "output_limit"
+    );
+    assert_eq!(server.calls.load(Ordering::SeqCst), 2);
+    config["contract"]["effect"] = json!("read_only");
+    let read_error = call(
+        &build_http(&resource, config),
+        json!({"action":"status"}),
+        Default::default(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(read_error.details.as_ref().unwrap()["code"], "http_status");
+    assert_eq!(server.calls.load(Ordering::SeqCst), 3);
+}
+
 struct ToolModel;
 #[async_trait::async_trait]
 impl Model for ToolModel {

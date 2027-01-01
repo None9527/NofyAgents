@@ -259,31 +259,9 @@ impl AgentHost<'_> {
         let response = result?;
         *self.state.last_model_discard_mut() = None;
 
-        let mut ids = std::collections::HashSet::new();
-        if response
-            .tool_calls
-            .iter()
-            .any(|call| call.id.is_empty() || !ids.insert(&call.id))
-        {
-            return Err(Error::Model("empty or duplicate tool call id".into()));
-        }
-        for (call_id, parse_error) in &response.malformed_tool_calls {
-            if !ids.contains(call_id) {
-                return Err(Error::Model(
-                    "malformed tool call error does not match any tool call id".into(),
-                ));
-            }
-            if parse_error.message.len() > 4096
-                || parse_error
-                    .raw_excerpt
-                    .as_ref()
-                    .is_some_and(|raw| raw.len() > 8192)
-            {
-                return Err(Error::Model(
-                    "malformed tool call error exceeds metadata bounds".into(),
-                ));
-            }
-        }
+        // Defense for adapters/recovered legacy receipts. Fresh outcomes are
+        // validated before the governance journal marks them completed.
+        response.validate_local_calls()?;
         // The provider has settled, but the local tool plan is not yet in
         // the transcript or admitted. Let a previously queued, valid steer
         // change that plan rather than execute actions from a stale request.

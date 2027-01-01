@@ -484,3 +484,143 @@ async fn recover_preflights_all_tasks_before_clearing_outcomes_or_launching_any(
     );
     owner.shutdown().await;
 }
+
+#[tokio::test]
+async fn attached_dispatch_panic_preserves_recoverable_task_and_wakes_waiters() {
+    struct PanicDispatch;
+    #[async_trait::async_trait]
+    impl nofy_tool::runtime::ToolDispatch for PanicDispatch {
+        fn is_resumable(&self) -> bool {
+            true
+        }
+        fn recovery_identity(&self) -> Option<String> {
+            Some("panic/v1".into())
+        }
+        async fn call(
+            &self,
+            id: nofy_tool::protocol::ToolId,
+            _: Value,
+            ctx: ToolCallContext,
+        ) -> nofy_tool::runtime::ToolStream<nofy_tool::runtime::TypedToolOutput> {
+            if ctx
+                .get::<nofy_tool::runtime::ResumeInvocation>()
+                .is_some_and(|v| v.0)
+            {
+                return nofy_tool::runtime::terminal_only(Ok(
+                    nofy_tool::runtime::TypedToolOutput::from_value(id, json!({"recovered":true})),
+                ));
+            }
+            panic!("simulated outer dispatch panic");
+        }
+    }
+    let mut children = ToolCatalog::new();
+    children
+        .insert(ToolEntry {
+            definition: nofy_tool::types::ToolDefinition::function(
+                "panic_child",
+                None::<String>,
+                json!({"type":"object"}),
+            ),
+            dispatch: Arc::new(PanicDispatch),
+        })
+        .unwrap();
+    let store: Arc<dyn Checkpointer> = Arc::new(InMemoryCheckpointer::default());
+    let mut context = RunContext::new("panic-parent", "panic-root");
+    context.capabilities.insert(Drivers(children));
+    let (scope, owner) = Scope::open(&context, Some(store.clone()), "parent", None)
+        .await
+        .unwrap();
+    let ctx = crate::tools::call_context("spawn-panic", &context).unwrap();
+    scope
+        .spawn("one", "panic_child", json!({}), &ctx)
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        scope.read(Some("one"), 60000),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result["status"], "checkpoint", "{result}");
+    assert!(matches!(scope.finish().await, Err(Error::Checkpoint(_))));
+    owner.shutdown().await;
+    let (restored, restored_owner) = Scope::open(&context, Some(store), "parent", None)
+        .await
+        .unwrap();
+    restored.recover().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), restored.finish())
+        .await
+        .unwrap()
+        .unwrap();
+    let result = restored.read(Some("one"), 0).await.unwrap();
+    assert_eq!(result["status"], "completed");
+    assert_eq!(result["result"]["recovered"], true);
+    restored_owner.shutdown().await;
+}
+
+#[tokio::test]
+async fn attached_task_retains_typed_model_failure_and_legacy_result_string() {
+    struct RateLimitedModel;
+    #[async_trait::async_trait]
+    impl Model for RateLimitedModel {
+        async fn complete(&self, _: ModelRequest, _: &RunContext) -> Result<ModelResponse, Error> {
+            Err(crate::model::ModelFailure {
+                category: "rate_limit".into(),
+                message: "provider temporarily rejected".into(),
+                status: Some(429),
+                retryable: true,
+                retry_after_ms: Some(2500),
+                code: Some("rate_limited".into()),
+                details: json!({}),
+            }
+            .into())
+        }
+    }
+    let mut components = Components::default();
+    components
+        .models
+        .insert("limited".into(), Arc::new(RateLimitedModel));
+    components
+        .prompts
+        .insert("prompt".into(), Arc::new(StaticPrompt("execute".into())));
+    let child = AgentBuilder::new("limited")
+        .model("limited")
+        .prompt("prompt")
+        .compile(&components)
+        .unwrap();
+    let mut children = ToolCatalog::new();
+    children
+        .insert(child.as_tool("child", "test child"))
+        .unwrap();
+    let store: Arc<dyn Checkpointer> = Arc::new(InMemoryCheckpointer::default());
+    let mut context = RunContext::new("typed-parent", "typed-root");
+    context.capabilities.insert(Drivers(children));
+    let (scope, owner) = Scope::open(&context, Some(store.clone()), "parent", None)
+        .await
+        .unwrap();
+    let ctx = crate::tools::call_context("spawn", &context).unwrap();
+    scope
+        .spawn("one", "child", json!({"prompt":"test"}), &ctx)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), scope.finish())
+        .await
+        .unwrap()
+        .unwrap();
+    let result = scope.read(Some("one"), 0).await.unwrap();
+    assert_eq!(result["status"], "failed", "{result}");
+    assert!(result["result"].as_str().is_some());
+    assert_eq!(result["failure"]["kind"], "model_failure");
+    assert_eq!(result["failure"]["model_failure"]["status"], 429);
+    assert_eq!(result["failure"]["model_failure"]["retry_after_ms"], 2500);
+    assert!(
+        result["failure"]["model_failure"]["details"]["_nofy_child_scope"]["run_id"].is_string()
+    );
+    owner.shutdown().await;
+    let (restored, restored_owner) = Scope::open(&context, Some(store), "parent", None)
+        .await
+        .unwrap();
+    assert_eq!(restored.read(Some("one"), 0).await.unwrap(), result);
+    restored_owner.shutdown().await;
+}

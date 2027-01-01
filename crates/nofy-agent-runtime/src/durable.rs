@@ -13,8 +13,43 @@ use std::{
 };
 
 pub use crate::lease::{Clock, SystemClock};
-pub(crate) fn db_error(error: impl std::fmt::Display) -> Error {
+pub(crate) fn db_error(error: impl std::fmt::Display + 'static) -> Error {
+    // The legacy helper also accepts domain diagnostics and serde errors.
+    // Only actual SQLite driver errors are classified here.
+    if let Some(driver) = (&error as &dyn std::any::Any).downcast_ref::<rusqlite::Error>() {
+        return classify_db_error(driver, crate::StoragePhase::Operation);
+    }
     Error::Checkpoint(format!("sqlite: {error}"))
+}
+
+fn commit_error(error: rusqlite::Error) -> Error {
+    classify_db_error(&error, crate::StoragePhase::Commit)
+}
+
+fn classify_db_error(error: &rusqlite::Error, phase: crate::StoragePhase) -> Error {
+    use crate::StorageFailureKind::{Busy, CommitUnknown, Fault, Unavailable};
+    use rusqlite::ErrorCode::*;
+    let (kind, diagnostic) = match error {
+        rusqlite::Error::SqliteFailure(native, _) => {
+            let kind = match native.code {
+                DatabaseBusy | DatabaseLocked => Busy,
+                SystemIoFailure if phase == crate::StoragePhase::Commit => CommitUnknown,
+                SystemIoFailure | CannotOpen | FileLockingProtocolFailed => Unavailable,
+                _ => Fault,
+            };
+            // Driver-provided error text may contain caller-controlled input.
+            (
+                kind,
+                format!("SQLite code {} ({:?})", native.extended_code, native.code),
+            )
+        }
+        _ => (Fault, "SQLite value or database operation failed".into()),
+    };
+    let mut fault = crate::StorageFailure::new(kind, phase, "sqlite", diagnostic);
+    if let rusqlite::Error::SqliteFailure(native, _) = error {
+        fault = fault.with_native_code(native.extended_code.to_string());
+    }
+    fault.into()
 }
 
 /// Decode the logical checkpoint inside the same storage transaction as a
@@ -1059,7 +1094,7 @@ impl SqliteStore {
                 store.placement.is_some(),
             )?;
             let event_roots = store.observer.resolve_event_roots(&tx)?;
-            tx.commit().map_err(db_error)?;
+            tx.commit().map_err(commit_error)?;
             #[cfg(test)]
             if location.writable {
                 store
@@ -1067,7 +1102,9 @@ impl SqliteStore {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             placed.schema = schema;
-            store.observer.committed(event_roots)?;
+            if let Err(error) = store.observer.committed(event_roots) {
+                eprintln!("SQLite runtime observation hint unavailable: {error}");
+            }
             Ok(result)
         })
         .await
@@ -1599,6 +1636,9 @@ impl Checkpointer for GuardedCheckpointer {
 }
 
 pub(crate) fn is_transient_renew_error(error: &Error) -> bool {
+    if error.transient_storage_failure() {
+        return true;
+    }
     let Error::Checkpoint(message) = error else {
         return false;
     };
@@ -2104,5 +2144,65 @@ mod tests {
                 .is_err(),
             "read_transaction must fail closed when admission marker is deleted"
         );
+    }
+}
+
+#[cfg(test)]
+mod storage_error_tests {
+    use super::*;
+    use crate::{StorageFailureKind as Kind, StoragePhase};
+    #[test]
+    fn sqlite_lock_and_commit_io_are_not_business_conflicts() {
+        let failure = |code| {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                Some("private fixture".into()),
+            )
+        };
+        for (error, kind, phase) in [
+            (
+                db_error(failure(rusqlite::ffi::SQLITE_BUSY)),
+                Kind::Busy,
+                StoragePhase::Operation,
+            ),
+            (
+                commit_error(failure(rusqlite::ffi::SQLITE_IOERR)),
+                Kind::CommitUnknown,
+                StoragePhase::Commit,
+            ),
+            (
+                db_error(failure(rusqlite::ffi::SQLITE_CORRUPT)),
+                Kind::Fault,
+                StoragePhase::Operation,
+            ),
+        ] {
+            let Error::Storage(failure) = error else {
+                panic!("not a storage failure")
+            };
+            assert_eq!(failure.kind, kind);
+            assert_eq!(failure.phase, phase);
+            assert!(!failure.to_string().contains("private fixture"));
+        }
+    }
+    #[tokio::test]
+    async fn actual_sqlite_contention_is_typed_and_retryable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runtime.sqlite");
+        let store = SqliteStore::open(&path).unwrap();
+        // Reduce wait only in this isolated fixture; no production timeout.
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .db
+            .busy_timeout(Duration::from_millis(20))
+            .unwrap();
+        let peer = Connection::open(&path).unwrap();
+        peer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let error = store.transaction(|_| Ok(())).await.unwrap_err();
+        assert!(matches!(&error, Error::Storage(failure) if failure.kind == Kind::Busy));
+        assert!(error.transient_storage_failure());
+        peer.execute_batch("ROLLBACK").unwrap();
+        store.transaction(|_| Ok(())).await.unwrap();
     }
 }

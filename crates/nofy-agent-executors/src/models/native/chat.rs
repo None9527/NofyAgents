@@ -11,11 +11,20 @@ use super::value::*;
 pub(crate) struct ChatStream {
     state: Value,
     meter: Meter,
+    native_control: bool,
 }
 impl ChatStream {
     pub(crate) fn new(state: Value, cap: usize) -> Result<Self> {
         let meter = Meter::new(&state, cap)?;
-        Ok(Self { state, meter })
+        Ok(Self {
+            state,
+            meter,
+            native_control: false,
+        })
+    }
+    pub(crate) fn with_native_control(mut self, enabled: bool) -> Self {
+        self.native_control = enabled;
+        self
     }
     pub(crate) fn into_state(self) -> Value {
         self.state
@@ -23,7 +32,7 @@ impl ChatStream {
     pub(crate) fn push(&mut self, frame: &Value, frame_cap: usize) -> Result<Value> {
         let frame_data = text(field(frame, "data"))?;
         if frame_data == "[DONE]" {
-            if field(&self.state, "seen").as_bool() != Some(true) {
+            if !self.native_control && field(&self.state, "seen").as_bool() != Some(true) {
                 return Err(reject(
                     "empty_response",
                     "Chat Completions stream has no assistant response",

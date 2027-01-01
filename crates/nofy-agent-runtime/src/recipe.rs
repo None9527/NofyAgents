@@ -35,6 +35,43 @@ pub struct StageInput<'a> {
     /// Read-only source snapshot saved before the decision is evaluated.
     pub observation: Option<&'a Value>,
 }
+/// Typed reason for a semantic circuit stop, not a resource denial.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RecipeStallCause {
+    MalformedToolArguments { tool: String, attempts: u32 },
+    RepeatedAction { tool: String, attempts: u32 },
+}
+
+impl RecipeStallCause {
+    pub(crate) fn is_valid_evidence(&self) -> bool {
+        match self {
+            Self::MalformedToolArguments { tool, attempts }
+            | Self::RepeatedAction { tool, attempts } => !tool.is_empty() && *attempts > 0,
+        }
+    }
+}
+
+/// Private per-result admission metadata for the pure repeat stage. A changed
+/// output alone is not evidence of progress from a side-effecting tool.
+pub(crate) struct ObservedReadOnlyResult {
+    pub(crate) live_wait: bool,
+}
+
+/// Extract exactly the typed tool value; arbitrary objects with a value field
+/// are not execution envelopes.
+pub(crate) fn observed_tool_value(content: &Value) -> &Value {
+    content
+        .as_object()
+        .filter(|fields| {
+            fields.len() == 3
+                && fields.get("tool_id").is_some_and(Value::is_string)
+                && fields.get("model_output").is_some_and(Value::is_array)
+        })
+        .and_then(|fields| fields.get("value"))
+        .unwrap_or(content)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StageAction {
@@ -48,6 +85,10 @@ pub enum StageAction {
     },
     Limit {
         reason: String,
+    },
+    Stalled {
+        reason: String,
+        cause: RecipeStallCause,
     },
     RejectTool {
         reason: String,
@@ -185,11 +226,28 @@ pub struct RecipeProgress {
     pub(crate) data: BTreeMap<String, Value>,
     pub(crate) feedback: Vec<String>,
     pub(crate) halted: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) halt_cause: Option<RecipeStallCause>,
     pub(crate) text_buffers: BTreeMap<String, String>,
 }
 impl RecipeProgress {
     pub fn halt_reason(&self) -> Option<&str> {
         self.halted.as_deref()
+    }
+
+    /// Distinguish the old lifecycle stop from the observed semantic cause.
+    pub fn stall_cause(&self) -> Option<&RecipeStallCause> {
+        self.halt_cause.as_ref()
+    }
+
+    pub(crate) fn budget_stop_reason(&self) -> crate::governance::BudgetStopReason {
+        self.halt_cause
+            .as_ref()
+            .map_or(crate::governance::BudgetStopReason::RecipeLimit, |cause| {
+                crate::governance::BudgetStopReason::RecipeStalled {
+                    cause: cause.clone(),
+                }
+            })
     }
 
     pub(crate) fn validate_size(&self) -> Result<(), Error> {
@@ -208,6 +266,7 @@ impl RecipeProgress {
             && self.data.is_empty()
             && self.feedback.is_empty()
             && self.halted.is_none()
+            && self.halt_cause.is_none()
             && self.text_buffers.is_empty()
     }
     pub fn stage_data(&self, name: &str) -> Option<&Value> {

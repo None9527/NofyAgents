@@ -216,8 +216,29 @@ fn model(url: &str, profile: &str) -> Arc<dyn Model> {
     model_with_endpoint(url, profile, None)
 }
 fn model_with_endpoint(url: &str, profile: &str, endpoint: Option<(u64, u64)>) -> Arc<dyn Model> {
+    model_with_control(url, profile, endpoint, false)
+}
+fn model_with_control(
+    url: &str,
+    profile: &str,
+    endpoint: Option<(u64, u64)>,
+    force_native: bool,
+) -> Arc<dyn Model> {
     let (mut artifact, mut config) = declarations(profile);
-    select_native_control(profile, &mut artifact, &mut config);
+    if force_native {
+        let schema = artifact["bundle"]["files"]["parameters.schema.json"].clone();
+        artifact["bundle"]["files"] = json!({"parameters.schema.json":schema});
+        config["source"] = json!({"kind":"native","settings_schema":"parameters.schema.json"});
+        config["native_codec"] = json!(match profile {
+            "chat_completions" => "chat_completions_v2",
+            "responses" => "responses_v2",
+            "messages" => "messages_v3",
+            _ => unreachable!("test profile"),
+        });
+        config["request_message_projection"] = json!(true);
+    } else {
+        select_native_control(profile, &mut artifact, &mut config);
+    }
     let artifact = ArtifactFactory.build(&artifact, &BTreeMap::new()).unwrap();
     let protocol = ProtocolFactory::trusted()
         .build(&config, &BTreeMap::from([("artifact".into(), artifact)]))
@@ -757,10 +778,12 @@ fn frames(profile: &str, body: Value) -> Wire {
                     json!({"type":"response.output_item.done","output_index":index,"item":item}),
                 );
             }
-            push(
-                "response.completed",
-                json!({"type":"response.completed","response":body}),
-            );
+            let terminal = if body["status"] == "incomplete" {
+                "response.incomplete"
+            } else {
+                "response.completed"
+            };
+            push(terminal, json!({"type":terminal,"response":body}));
         }
         "messages" => {
             let mut start = body.clone();
@@ -1572,6 +1595,254 @@ fn wire_tool_call(profile: &str, id: &str, name: &str, args: &str, truncated: bo
             ),
         ]),
         _ => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn native_invalid_terminal_never_yields_an_executable_tool_call() {
+    for profile in ["chat_completions", "responses", "messages"] {
+        for terminal in [
+            Value::Null,
+            json!("unexpected"),
+            json!("cancelled"),
+            json!("refused"),
+        ] {
+            let Wire::Json(mut raw) = wire_tool_call(profile, "safe-call", "ping", "{}", false)
+            else {
+                // Messages JSON follows the same native content representation.
+                let mut raw = json!({"id":"m","role":"assistant","content":[{"type":"tool_use","id":"safe-call","name":"ping","input":{}}],"usage":{"input_tokens":10,"output_tokens":5}});
+                raw["stop_reason"] = if terminal == "refused" {
+                    json!("refusal")
+                } else {
+                    terminal.clone()
+                };
+                let server = server(vec![Wire::Json(raw)]).await;
+                let result = model_with_control(&server.url, profile, None, true)
+                    .complete(request(json!({"stream":false})), &RunContext::default())
+                    .await;
+                assert!(
+                    result.as_ref().is_err() || result.unwrap().tool_calls.is_empty(),
+                    "Messages terminal {terminal}"
+                );
+                continue;
+            };
+            match profile {
+                "chat_completions" => {
+                    raw["choices"][0]["finish_reason"] = if terminal == "refused" {
+                        json!("content_filter")
+                    } else {
+                        terminal.clone()
+                    };
+                }
+                "responses" => {
+                    raw["status"] = if terminal == "refused" {
+                        json!("incomplete")
+                    } else {
+                        terminal.clone()
+                    };
+                    if terminal == "refused" {
+                        raw["incomplete_details"] = json!({"reason":"content_filter"});
+                    }
+                }
+                _ => unreachable!(),
+            }
+            let server = server(vec![Wire::Json(raw)]).await;
+            let result = model_with_control(&server.url, profile, None, true)
+                .complete(request(json!({"stream":false})), &RunContext::default())
+                .await;
+            assert!(
+                result.as_ref().is_err() || result.unwrap().tool_calls.is_empty(),
+                "{profile} terminal {terminal}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_stream_requires_consistent_terminal_state_and_final_usage() {
+    for profile in ["chat_completions", "responses", "messages"] {
+        let Wire::Json(mut raw) = wire_tool_call(profile, "safe-call", "ping", "{}", false) else {
+            let raw = json!({"id":"m","role":"assistant","content":[{"type":"tool_use","id":"safe-call","name":"ping","input":{}}],"stop_reason":"tool_use","usage":{"input_tokens":10,"output_tokens":5}});
+            let Wire::Sse(mut f) = frames(profile, raw.clone()) else {
+                unreachable!()
+            };
+            // A message_start usage snapshot cannot prove final output usage.
+            f.retain(|(name, _)| name != "message_delta");
+            let bad = server(vec![Wire::Sse(f)]).await;
+            assert!(
+                model_with_control(&bad.url, profile, None, true)
+                    .complete(request(json!({"stream":true})), &RunContext::default())
+                    .await
+                    .is_err()
+            );
+            let good = server(vec![frames(profile, raw)]).await;
+            assert_eq!(
+                model_with_control(&good.url, profile, None, true)
+                    .complete(request(json!({"stream":true})), &RunContext::default())
+                    .await
+                    .unwrap()
+                    .tool_calls
+                    .len(),
+                1
+            );
+            continue;
+        };
+        let good = server(vec![frames(profile, raw.clone())]).await;
+        assert_eq!(
+            model_with_control(&good.url, profile, None, true)
+                .complete(request(json!({"stream":true})), &RunContext::default())
+                .await
+                .unwrap()
+                .tool_calls
+                .len(),
+            1
+        );
+        if profile == "chat_completions" {
+            raw["choices"][0]["finish_reason"] = Value::Null;
+        } else {
+            raw["status"] = json!("incomplete");
+            raw["incomplete_details"] = json!({"reason":"max_output_tokens"});
+        }
+        let mut invalid_wire = frames(profile, raw);
+        if profile == "responses" {
+            let Wire::Sse(ref mut frames) = invalid_wire else {
+                unreachable!()
+            };
+            // Deliberate completed event/incomplete body disagreement.
+            let (event, payload) = frames.last_mut().unwrap();
+            *event = "response.completed".into();
+            let mut raw: Value = serde_json::from_str(payload).unwrap();
+            raw["type"] = json!("response.completed");
+            *payload = raw.to_string();
+        }
+        let bad = server(vec![invalid_wire]).await;
+        assert!(
+            model_with_control(&bad.url, profile, None, true)
+                .complete(request(json!({"stream":true})), &RunContext::default())
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_semantic_failure_settles_every_independently_observed_usage() {
+    use nofy_agent_runtime::{
+        AgentBuilder, Components, InMemoryCheckpointer, RunInput, Settings, StaticPrompt,
+        governance::*,
+    };
+    for protocol in ["chat_completions", "responses", "messages"] {
+        let provider = server(vec![
+            Wire::Json(ordinary(protocol, "invalid")),
+            Wire::Json(ordinary(protocol, "still invalid")),
+        ])
+        .await;
+        let store = Arc::new(InMemoryBudgetStore::default());
+        let installed = InstalledBudget::install(
+            store.clone(),
+            BudgetLimits {
+                max_model_calls: Some(4),
+                ..Default::default()
+            },
+            "semantic-usage@1",
+            1,
+        )
+        .unwrap();
+        let policy = Arc::new(
+            GovernanceProfile::new(
+                Arc::new(installed),
+                BudgetLimits::default(),
+                ModelRetryPolicy::default(),
+            )
+            .unwrap(),
+        );
+        let mut parts = Components::default();
+        parts.models.insert(
+            "m".into(),
+            model_with_control(&provider.url, protocol, Some((128, 64)), true),
+        );
+        parts
+            .prompts
+            .insert("p".into(), Arc::new(StaticPrompt("test".into())));
+        let agent = AgentBuilder::new("semantic-usage").model("m").prompt("p")
+            .settings(Settings { model: json!({"stream":false,"max_output_tokens":64,"json_schema":true,"structured_output_retries":1}), ..Default::default() })
+            .compile(&parts).unwrap().with_governance(policy.clone()).with_checkpointer(Arc::new(InMemoryCheckpointer::default()));
+        let error = agent
+            .invoke(
+                RunInput::new("structured"),
+                RunContext::new("thread", "root"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            failure_code(error),
+            "structured_output_invalid",
+            "{protocol}"
+        );
+        let summary = store
+            .inspect(&BudgetScope {
+                root_run_id: "root".into(),
+                identity: policy.identity().into(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                summary.used.model_calls,
+                summary.used.input_tokens,
+                summary.used.output_tokens
+            ),
+            (2, 6, 4),
+            "{protocol}"
+        );
+        assert_eq!(summary.reserved, BudgetCost::default(), "{protocol}");
+        let result = agent
+            .invoke(RunInput::resume(), RunContext::new("thread", "root"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            failure_code(result),
+            "structured_output_invalid",
+            "{protocol}"
+        );
+        assert_eq!(provider.capture.requests.lock().unwrap().len(), 2);
+    }
+}
+#[tokio::test]
+async fn native_explicit_zero_and_missing_usage_have_distinct_diagnostics() {
+    for protocol in ["chat_completions", "responses", "messages"] {
+        let mut reported_zero = ordinary(protocol, "");
+        for (_, value) in reported_zero["usage"].as_object_mut().unwrap() {
+            *value = json!(0);
+        }
+        let mut missing = reported_zero.clone();
+        missing.as_object_mut().unwrap().remove("usage");
+        let provider = server(vec![Wire::Json(reported_zero), Wire::Json(missing)]).await;
+        let m = model_with_control(&provider.url, protocol, None, true);
+        let first = m
+            .complete(request(json!({"stream":false})), &RunContext::default())
+            .await
+            .unwrap_err();
+        let Error::ModelFailure(failure) = first else {
+            panic!("expected model failure")
+        };
+        assert_eq!(
+            failure.details["provider_reported_usage"],
+            json!({"input_tokens":0,"output_tokens":0}),
+            "{protocol}"
+        );
+        let second = m
+            .complete(request(json!({"stream":false})), &RunContext::default())
+            .await
+            .unwrap_err();
+        let Error::ModelFailure(failure) = second else {
+            panic!("expected model failure")
+        };
+        assert!(
+            failure.details.get("provider_reported_usage").is_none(),
+            "{protocol}"
+        );
     }
 }
 

@@ -469,3 +469,112 @@ async fn lost_worker_requires_explicit_primitive_reconciliation_in_tool_program(
     assert_eq!(summary.active_operations, 0);
     assert_eq!(summary.used.tool_calls, 1);
 }
+
+struct DenyAfterDispatch(Arc<AtomicBool>);
+#[async_trait::async_trait]
+impl Policy for DenyAfterDispatch {
+    async fn admit(&self, _: &ToolCall, _: &RunState, _: &RunContext) -> Result<Admission, Error> {
+        Ok(if self.0.load(Ordering::SeqCst) {
+            Admission::Deny("approval withdrawn".into())
+        } else {
+            Admission::Allow
+        })
+    }
+}
+
+#[tokio::test]
+async fn recovery_policy_denial_cannot_retire_original_uncertain_primitive() {
+    let effects = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let mut catalog = ToolCatalog::new();
+    catalog
+        .insert(ToolEntry::typed(BlockedEffect {
+            started: started.clone(),
+            effects: effects.clone(),
+        }))
+        .unwrap();
+    let mut registry = ModuleRegistry::default();
+    let tools = install(&mut registry, "tools", ModuleInstance::ToolPack(catalog));
+    let ledger = Arc::new(InMemoryBudgetStore::default());
+    let profile = Arc::new(
+        GovernanceProfile::new(
+            Arc::new(
+                InstalledBudget::install(
+                    ledger.clone(),
+                    BudgetLimits::default(),
+                    "deny-recovery",
+                    1,
+                )
+                .unwrap(),
+            ),
+            BudgetLimits::default(),
+            ModelRetryPolicy::default(),
+        )
+        .unwrap(),
+    );
+    let budget = install(
+        &mut registry,
+        "budget",
+        ModuleInstance::Governance(profile.clone()),
+    );
+    registry.require_governance(budget);
+    let denied = Arc::new(AtomicBool::new(false));
+    let floor = install(
+        &mut registry,
+        "floor",
+        ModuleInstance::Policy(Arc::new(DenyAfterDispatch(denied.clone()))),
+    );
+    registry.require_policy(floor);
+    let compiled = compile_tools(
+        serde_json::from_value(json!({"name":"primitive","tool_packs":[tools]})).unwrap(),
+        &registry,
+    )
+    .unwrap();
+    let runtime = compiled
+        .runtime
+        .with_checkpointer(Arc::new(InMemoryCheckpointer::default()));
+    let worker_runtime = runtime.clone();
+    let worker = tokio::spawn(async move {
+        worker_runtime
+            .invoke(call(), RunInput::default(), context())
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+    denied.store(true, Ordering::SeqCst);
+    let RunOutcome::Paused { reason, state } = runtime
+        .invoke(call(), RunInput::resume(), context())
+        .await
+        .unwrap()
+    else {
+        panic!("denial of new work must not erase unknown prior write");
+    };
+    assert_eq!(reason["kind"], "uncertain_tool");
+    assert_eq!(reason["cause_code"], "recovery_admission_refused");
+    assert!(state.in_flight.is_some());
+    assert_eq!(effects.load(Ordering::SeqCst), 1);
+    let mut input = RunInput::resume();
+    input.reconciled = Some((call().id, json!({"observed":true}), false));
+    let RunOutcome::Completed { state, .. } =
+        runtime.invoke(call(), input, context()).await.unwrap()
+    else {
+        panic!(
+            "original receipt must be reconcilable even after authority to issue new work is revoked"
+        );
+    };
+    assert!(state.in_flight.is_none());
+    assert_eq!(effects.load(Ordering::SeqCst), 1);
+    let summary = ledger
+        .inspect(&BudgetScope {
+            root_run_id: "run".into(),
+            identity: profile.identity().into(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(summary.used.tool_calls, 1);
+    assert_eq!(summary.active_operations, 0);
+}

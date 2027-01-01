@@ -32,6 +32,19 @@ pub trait ToolDispatch: Send + Sync {
         ApprovalEffect::Unknown
     }
 
+    /// Pure classification of a successful, actually dispatched read-only
+    /// observation as a blocking wait on work that is still live. This is
+    /// advisory feedback for a repeat policy, never authorization, accounting
+    /// or permission to repeat an uncertain effect. The default makes no claim.
+    fn is_live_wait_result(
+        &self,
+        _arguments: &Value,
+        _result: &Value,
+        _context: &ToolCallContext,
+    ) -> bool {
+        false
+    }
+
     /// Physical operation capacity is distinct from logical tool accounting
     /// and durable resumability. A trusted passive observer can wait on work
     /// without occupying the capacity needed by that work. Legacy dispatchers

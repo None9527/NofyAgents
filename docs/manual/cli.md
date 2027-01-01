@@ -282,7 +282,7 @@ nofy --toolset build project create coder \
 | `3` | 未认证或权限不足：`unauthorized`、`forbidden` |
 | `4` | 状态或版本冲突：`conflict`、`runtime_conflict`、`session_closed`、`session_archived`、`session_busy` |
 | `5` | 目标不存在：`not_found` |
-| `6` | 连接失败、内核繁忙或写入结果未确认：`busy`、`unavailable`、`result_unconfirmed`、`http_error` |
+| `6` | 连接失败、内核繁忙、存储故障或写入结果未确认：`busy`、`unavailable`、`storage_fault`、`result_unconfirmed`、`http_error` |
 | `7` | 其他内核错误，或 `--wait` 等到 `failed` / `cancelled` / 预算耗尽 |
 | `8` | `--wait` 停在需要人工/外部介入的状态（审批 `apr_*`、人工提问 `hum_*` 或 4 路对账） |
 | `9` | 本地文件或归档 I/O 错误：`local_io` |

@@ -37,6 +37,7 @@ impl NetworkRuntimeCore {
                 if i.run_id != run || content_digest(&i)? != hash {
                     return Err(invalid("session admission identity changed"));
                 }
+                i.validate_evaluation()?;
                 if let Some(p) = &i.proposal {
                     p.validate(&i.input)?;
                 }
@@ -149,6 +150,7 @@ impl NetworkRuntimeCore {
             policy: b.profile.policy.clone(),
             input,
             proposal: None,
+            evaluation_error: None,
         };
         self.save_admission_intent(tx, &i).await?;
         if b.profile.idle_since_ms.take().is_some() {
@@ -232,6 +234,9 @@ impl NetworkRuntimeCore {
         if old.preparation_digest()? != original.preparation_digest()? {
             return Err(invalid("session intent changed"));
         }
+        if old.evaluation_error.is_some() {
+            return Err(invalid("session admission evaluation already failed"));
+        }
         if old.proposal.is_none() {
             proposal.validate(&old.input)?;
             old.proposal = Some(proposal);
@@ -239,6 +244,47 @@ impl NetworkRuntimeCore {
         }
         tx.commit().await
     }
+    pub async fn persist_session_admission_fault(
+        &self,
+        original: SessionAdmissionIntent,
+        fault: SessionError,
+    ) -> Result<(), Error> {
+        let mut tx = self.begin().await?;
+        let (job, binding) = self
+            .lock_job_session(&mut tx, &original.run_id)
+            .await?
+            .ok_or_else(|| invalid("session admission job missing"))?;
+        let mut old = self
+            .read_admission_intent(&mut tx, &original.run_id)
+            .await?
+            .ok_or_else(|| invalid("session intent disappeared"))?;
+        if old.preparation_digest()? != original.preparation_digest()?
+            || old.job_digest != job.digest
+            || old.proposal.is_some()
+        {
+            return Err(invalid("session intent changed"));
+        }
+        if old.evaluation_error.is_some() {
+            tx.commit().await?;
+            return Ok(());
+        }
+        if job.status != JobStatus::Queued
+            || self.read_run(&mut tx, &old.run_id, false).await?.is_some()
+        {
+            return Err(invalid("policy evaluation fault cannot cancel started job"));
+        }
+        old.evaluation_error = Some(fault);
+        old.validate_evaluation()?;
+        self.save_admission_intent(&mut tx, &old).await?;
+        self.update_job_status(&mut tx, &job, JobStatus::Cancelled)
+            .await?;
+        let now = u64::try_from(self.now(&mut tx).await?)
+            .map_err(|_| invalid("negative database time"))?;
+        self.finish_session_idle(&mut tx, &binding.thread_key, now)
+            .await?;
+        tx.commit().await
+    }
+
     pub async fn finalize_session_admission(&self, run: &str) -> Result<Option<String>, Error> {
         let mut tx = self.begin().await?;
         let (job, b) = self

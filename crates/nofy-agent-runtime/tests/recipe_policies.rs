@@ -118,11 +118,53 @@ async fn repeat_policy_uses_actual_results_and_persists_nudge_and_hard_stop() {
         8
     );
     assert!(state.recipe_progress.limit_reason().is_some());
+    assert_eq!(
+        state.recipe_progress.stall_cause(),
+        Some(&RecipeStallCause::RepeatedAction {
+            tool: "effect".into(),
+            attempts: 8
+        })
+    );
     assert_eq!(state.messages.iter().filter(|message|matches!(message,Message::User {content} if content.contains("has repeated the same action"))).count(),1);
-    assert!(matches!(
-        agent.invoke(RunInput::resume(), context()).await.unwrap(),
-        RunOutcome::BudgetExceeded { .. }
-    ));
+    // Check the same durable stop, not a new model turn.
+    let sink = Arc::new(RecordingEventSink::default());
+    let mut resumed_context = context();
+    resumed_context
+        .capabilities
+        .insert(events::EventSinkBinding(sink.clone()));
+    let RunOutcome::BudgetExceeded { state } = agent
+        .invoke(RunInput::resume(), resumed_context)
+        .await
+        .unwrap()
+    else {
+        panic!("expected durable semantic stop")
+    };
+    assert_eq!(
+        state.recipe_progress.stall_cause(),
+        Some(&RecipeStallCause::RepeatedAction {
+            tool: "effect".into(),
+            attempts: 8
+        })
+    );
+    let stop = sink.0.lock().unwrap().iter().find_map(|e| match e {
+        events::RunEvent::Terminated {
+            status: events::RunStatus::BudgetExceeded,
+            reason: Some(reason),
+        } => Some(
+            serde_json::from_value::<governance::BudgetStopReason>(reason["budget_stop"].clone())
+                .unwrap(),
+        ),
+        _ => None,
+    });
+    assert_eq!(
+        stop,
+        Some(governance::BudgetStopReason::RecipeStalled {
+            cause: RecipeStallCause::RepeatedAction {
+                tool: "effect".into(),
+                attempts: 8
+            },
+        })
+    );
     assert_eq!(effects.load(Ordering::SeqCst), 8);
 }
 struct LengthModel {
@@ -592,6 +634,13 @@ async fn consecutive_malformed_tool_calls_trip_repeat_circuit_breaker() {
             .limit_reason()
             .unwrap()
             .contains("consecutive malformed tool calls")
+    );
+    assert_eq!(
+        state.recipe_progress.stall_cause(),
+        Some(&RecipeStallCause::MalformedToolArguments {
+            tool: "effect".into(),
+            attempts: 3
+        })
     );
 }
 
@@ -1084,4 +1133,198 @@ async fn reject_hook_tool_emits_error_tool_completed_across_all_rejection_source
     assert_eq!(completed[4].0, "rej-policy");
     assert!(completed[4].2);
     assert_eq!(completed[4].1, "denied by admission policy");
+}
+
+/// A passive task observer returns authoritative progress. Its repeated
+/// input is not itself a repeated action without new information.
+struct ProgressDispatch {
+    observed: Arc<AtomicUsize>,
+    moving: bool,
+    waiting: bool,
+}
+#[async_trait::async_trait]
+impl nofy_tool::runtime::ToolDispatch for ProgressDispatch {
+    fn approval_effect(&self) -> nofy_tool::runtime::dispatch::ApprovalEffect {
+        nofy_tool::runtime::dispatch::ApprovalEffect::ReadOnly
+    }
+
+    fn is_live_wait_result(&self, _: &Value, result: &Value, _: &ToolCallContext) -> bool {
+        self.waiting && result["status"] == "running"
+    }
+
+    async fn call(
+        &self,
+        id: nofy_tool::protocol::ToolId,
+        _: Value,
+        _: ToolCallContext,
+    ) -> nofy_tool::runtime::ToolStream<nofy_tool::runtime::TypedToolOutput> {
+        let step = self.observed.fetch_add(1, Ordering::SeqCst);
+        let progress = if self.moving { step } else { 0 };
+        nofy_tool::runtime::terminal_only(Ok(nofy_tool::runtime::TypedToolOutput::from_value(
+            id,
+            json!({"task_id":"child","status":"running","progress":progress}),
+        )))
+    }
+}
+
+struct PollModel(Arc<AtomicUsize>);
+#[async_trait::async_trait]
+impl Model for PollModel {
+    async fn complete(&self, _: ModelRequest, _: &RunContext) -> Result<ModelResponse, Error> {
+        let n = self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(if n < 16 {
+            ModelResponse {
+                tool_calls: vec![ToolCall {
+                    id: format!("poll-{n}"),
+                    name: "observe".into(),
+                    arguments: json!({"task_id":"child"}),
+                }],
+                ..Default::default()
+            }
+        } else {
+            ModelResponse {
+                output: "finished".into(),
+                ..Default::default()
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn repeat_policy_distinguishes_passive_observation_progress_from_stationarity() {
+    for (moving, waiting) in [(true, false), (false, false), (false, true)] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::new(AtomicUsize::new(0));
+        let tool = ToolEntry {
+            definition: nofy_tool::types::ToolDefinition::function(
+                "observe",
+                Some("Passive task observation"),
+                json!({"type":"object"}),
+            ),
+            dispatch: Arc::new(ProgressDispatch {
+                observed: observed.clone(),
+                moving,
+                waiting,
+            }),
+        };
+        let runtime = agent(
+            Arc::new(PollModel(calls.clone())),
+            vec![tool],
+            Arc::new(RepeatStage::new(RepeatConfig::default()).unwrap()),
+            Boundary::AfterTool,
+        )
+        .with_checkpointer(Arc::new(InMemoryCheckpointer::default()));
+        let outcome = runtime
+            .invoke(RunInput::new("observe progress"), context())
+            .await
+            .unwrap();
+        if moving || waiting {
+            let RunOutcome::Completed { state, output } = outcome else {
+                panic!("new observations were interrupted: {outcome:?}")
+            };
+            assert_eq!(output, "finished");
+            assert_eq!(observed.load(Ordering::SeqCst), 16);
+            assert_eq!(calls.load(Ordering::SeqCst), 17);
+            assert_eq!(state.recipe_progress.stall_cause(), None);
+        } else {
+            let RunOutcome::BudgetExceeded { state } = outcome else {
+                panic!("stationary observations must still stop: {outcome:?}")
+            };
+            assert_eq!(observed.load(Ordering::SeqCst), 12);
+            assert_eq!(
+                state.recipe_progress.stall_cause(),
+                Some(&RecipeStallCause::RepeatedAction {
+                    tool: "observe".into(),
+                    attempts: 12
+                })
+            );
+        }
+    }
+}
+
+struct NetworkCollision;
+impl Tool for NetworkCollision {
+    type Args = Value;
+    type Output = Value;
+    fn id(&self) -> nofy_tool::protocol::ToolId {
+        nofy_tool::protocol::ToolId::new("effect").unwrap()
+    }
+    fn description(&self, _: &nofy_tool::runtime::ListToolsContext) -> ToolDescription {
+        let mut d = ToolDescription::new("effect", "typed failure");
+        d.arguments_schema = Some(json!({"type":"object"}));
+        d
+    }
+    async fn run(
+        &self,
+        _: ToolCallContext,
+        _: Value,
+    ) -> Result<Value, nofy_tool::runtime::ToolError> {
+        // Provider/tool diagnostics can contain this phrase even when the
+        // registered input was valid and dispatch failed on the network.
+        Err(nofy_tool::runtime::ToolError::new(
+            nofy_tool::runtime::ToolErrorKind::NetworkError,
+            "invalid tool arguments: upstream network response text",
+        ))
+    }
+}
+
+struct NetworkRecovery(Arc<AtomicUsize>);
+#[async_trait::async_trait]
+impl Model for NetworkRecovery {
+    async fn complete(&self, _: ModelRequest, _: &RunContext) -> Result<ModelResponse, Error> {
+        let n = self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(if n < 4 {
+            ModelResponse {
+                tool_calls: vec![ToolCall {
+                    id: format!("attempt-{n}"),
+                    name: "effect".into(),
+                    arguments: json!({"alternative": n}),
+                }],
+                ..Default::default()
+            }
+        } else {
+            ModelResponse {
+                output: "alternative plan".into(),
+                ..Default::default()
+            }
+        })
+    }
+}
+#[tokio::test]
+async fn typed_network_failure_with_validation_text_is_not_malformed_model_output() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let runtime = agent(
+        Arc::new(NetworkRecovery(calls.clone())),
+        vec![ToolEntry::typed(NetworkCollision)],
+        Arc::new(
+            RepeatStage::new(RepeatConfig {
+                max_consecutive_malformed: Some(3),
+                ..Default::default()
+            })
+            .unwrap(),
+        ),
+        Boundary::AfterTool,
+    )
+    .with_checkpointer(Arc::new(InMemoryCheckpointer::default()));
+    let RunOutcome::Completed { output, state } = runtime
+        .invoke(RunInput::new("go"), context())
+        .await
+        .unwrap()
+    else {
+        panic!("transport diagnostic was mistaken for model syntax")
+    };
+    assert_eq!(output, "alternative plan");
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    assert_eq!(state.recipe_progress.stall_cause(), None);
+    assert_eq!(
+        state
+            .messages
+            .iter()
+            .filter(|msg| matches!(
+                msg, Message::Tool { content, is_error: true, .. }
+                    if content["phase"] == "dispatch" && content["kind"] == "network_error"
+            ))
+            .count(),
+        4
+    );
 }

@@ -103,13 +103,25 @@ impl SessionPolicy for Programmed {
         input.parameters_json =
             serde_json::to_string(&self.config.parameters).map_err(|e| invalid(e.to_string()))?;
         let value = serde_json::to_value(&input).map_err(|e| invalid(e.to_string()))?;
+        let cancellation = cancel.clone();
         let result = self
             .executor
             .evaluate(self.request(value), cancel)
             .await
-            .map_err(|e| invalid(e.to_string()))?;
-        let proposal: Proposal =
-            serde_json::from_value(result).map_err(|e| invalid(e.to_string()))?;
+            .map_err(|_| {
+                if cancellation.is_cancelled() {
+                    Error::Cancelled
+                } else {
+                    // This is the pure JSON evaluator: no policy decision was
+                    // obtained, but it cannot perform business side effects.
+                    Error::PolicyEvaluation {
+                        message: "pure policy executor did not complete".into(),
+                        safe_to_retry: true,
+                    }
+                }
+            })?;
+        let proposal: Proposal = serde_json::from_value(result)
+            .map_err(|_| invalid("policy output does not match proposal schema"))?;
         proposal.validate(&input)?;
         Ok(proposal)
     }

@@ -476,11 +476,33 @@ impl AgentHost<'_> {
         reason: String,
         source: &str,
     ) -> Result<(), Error> {
-        *self.state.in_flight_mut() = None;
+        // This helper describes a refusal *before* a physical tool dispatch.
+        // It may be reached again by a changed policy/schema after recovery.
+        // That refusal cannot establish what happened to the original effect.
+        if let Some(original) = self.state.in_flight.as_ref() {
+            let operation = crate::tools::operation_key(&self.state, &self.context, original)?;
+            return Err(Error::GovernancePaused(json!({
+                "kind": "uncertain_tool",
+                "call_id": original.id,
+                "operation_id": operation,
+                "phase": source,
+                "message": reason,
+                "cause_code": "recovery_admission_refused"
+            })));
+        }
         *self.state.direct_result_intent_mut() = None;
         self.state.hook_progress_mut().prepared_tool = None;
         let result_index = self.state.messages.len();
-        let content = json!({"error":reason});
+        let (kind, code) = match source {
+            "parse" => ("invalid_arguments", "tool_arguments_parse"),
+            "validation" => ("invalid_arguments", "tool_arguments_invalid"),
+            "policy" => ("permission_denied", "permission_denied"),
+            "hook" => ("custom", "tool_hook_denied"),
+            "recipe" => ("custom", "recipe_denied"),
+            "reused_failure" => ("invalid_arguments", "deterministic_input_failure"),
+            _ => ("custom", "tool_preflight_rejected"),
+        };
+        let content = json!({"error":reason,"kind":kind,"code":code,"phase":source});
         self.state.append(Message::Tool {
             call_id: call.id.clone(),
             content: content.clone(),

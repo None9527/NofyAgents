@@ -123,8 +123,9 @@ impl AgentHost<'_> {
                     Ok(()) => None,
                     Err(mut errors) => {
                         let mut fixed = false;
-                        if self.agent.settings.tool_argument_coercion
-                            == crate::ToolArgumentCoercion::Safe
+                        if !resume
+                            && self.agent.settings.tool_argument_coercion
+                                == crate::ToolArgumentCoercion::Safe
                             && let Some(coerced) =
                                 crate::schema::coerce_tool_arguments(schema, &call.arguments)
                         {
@@ -173,6 +174,15 @@ impl AgentHost<'_> {
             return Ok(control);
         }
         let resumable = dispatch.is_resumable();
+        // An exact operator reconciliation is a read/settlement of an
+        // original primitive, not permission to issue another operation.
+        let reconciling = resume
+            && !resumable
+            && self
+                .context
+                .capabilities
+                .get::<crate::reconciliation::ReconciliationInput>()
+                .is_some_and(|receipt| receipt.matches(&self.context, &self.state, &call));
         let floor = self
             .context
             .capabilities
@@ -242,6 +252,7 @@ impl AgentHost<'_> {
             }
             match admission {
                 Admission::Allow => {}
+                Admission::Deny(_) | Admission::Pause(_) if reconciling => {}
                 Admission::Deny(reason) => {
                     self.reject_hook_tool(&call, reason, "policy").await?;
                     return Ok(Step::Continue);
@@ -396,6 +407,15 @@ impl AgentHost<'_> {
                 ChildOutcome::Failed(error) => {
                     Err(Error::Composition(format!("child failed: {error}")))
                 }
+                ChildOutcome::ModelFailure(failure) => Err(Error::ModelFailure(failure)),
+                ChildOutcome::Storage(error) => Err(Error::Storage(error)),
+                ChildOutcome::PolicyEvaluation {
+                    message,
+                    safe_to_retry,
+                } => Err(Error::PolicyEvaluation {
+                    message,
+                    safe_to_retry,
+                }),
                 ChildOutcome::Checkpoint(error) => Err(Error::Checkpoint(error)),
             };
         }
@@ -497,10 +517,20 @@ impl AgentHost<'_> {
                 serde_json::to_value(output).map_err(|e| Error::Tool(e.to_string()))?,
                 false,
             ),
-            Err(error) => (
-                json!({"error":error.to_string(),"details":error.details}),
-                true,
-            ),
+            Err(error) => {
+                let kind = error.kind.as_str();
+                let code = error
+                    .details
+                    .as_ref()
+                    .and_then(|details| details.get("code"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(kind);
+                (
+                    json!({"error":error.to_string(),"details":error.details,
+                    "kind":kind,"code":code,"phase":"dispatch"}),
+                    true,
+                )
+            }
         };
         let message = Message::Tool {
             call_id: call.id.clone(),

@@ -1883,11 +1883,8 @@ impl EvalEngine {
                 .await
             {
                 Ok(LockedCaseEvaluation { result: res, .. }) => {
-                    let base_pass = baseline_results
-                        .as_ref()
-                        .and_then(|map| map.get(&case.id))
-                        .map(|r| r.passed);
-                    let class = CaseClassification::from_pair(base_pass, res.passed);
+                    let baseline = baseline_results.as_ref().and_then(|map| map.get(&case.id));
+                    let class = CaseClassification::from_results(baseline, &res);
                     self.store
                         .save_case_result(&eval_id, "candidate", Some(class), &res)
                         .await?;
@@ -2856,8 +2853,19 @@ fn is_permanent_task_error(err: &EvalError) -> bool {
         | EvalError::NotFound(_)
         | EvalError::Conflict(_)
         | EvalError::VerifierTamper(_)
-        | EvalError::IsolationUnavailable(_)
-        | EvalError::Runtime(_) => true,
+        | EvalError::IsolationUnavailable(_) => true,
+        EvalError::Runtime(err) => {
+            !err.transient_storage_failure()
+                && !matches!(err, nofy_agent_runtime::Error::Storage(failure)
+                if failure.kind == nofy_agent_runtime::StorageFailureKind::CommitUnknown)
+                && !matches!(
+                    err,
+                    nofy_agent_runtime::Error::PolicyEvaluation {
+                        safe_to_retry: true,
+                        ..
+                    }
+                )
+        }
         EvalError::Control(ctrl) => !matches!(
             ctrl,
             ControlError::Busy | ControlError::Storage(_) | ControlError::CommitUncertain(_)
@@ -2903,11 +2911,27 @@ fn derive_inline_eval_id(gate_id: &str) -> String {
 fn baseline_results_cacheable(results: &BTreeMap<String, CaseExecutionResult>) -> bool {
     !results.is_empty()
         && results.values().all(|r| {
-            !matches!(
-                r.failure_class,
-                Some(FailureClass::RunTimeout | FailureClass::IsolationUnavailable)
-            ) && r.status != "timeout"
-                && r.status != "cancelled"
+            // A completed business-negative result can be a useful baseline.
+            // A technical failure, retained run or unobserved usage cannot.
+            // Do not cache a temporarily broken provider as model weakness.
+            let no_model_activity = r.model_start_count == Some(0)
+                && r.model_usage_event_count == Some(0)
+                && r.metrics.total_confirmed_tokens == 0;
+            r.status == "completed"
+                && (r.usage_evidence_complete || no_model_activity)
+                && !r.upstream_fault
+                && matches!(
+                    r.failure_class,
+                    None | Some(
+                        FailureClass::AssertionFailed
+                            | FailureClass::VerifierFailed
+                            | FailureClass::VerifierTamperRejected
+                    )
+                )
+                && r.verifier.as_ref().is_none_or(|verifier| {
+                    !verifier.isolation_unavailable
+                        && (verifier.exit_code.is_some() || !verifier.tampered_paths.is_empty())
+                })
         })
 }
 
@@ -3450,7 +3474,7 @@ pub fn compute_baseline_cache_key(
 ) -> String {
     let mut hasher = Sha256::new();
     for part in [
-        "nofy.eval.baseline_cache/v2",
+        "nofy.eval.baseline_cache/v3",
         &crate::diagnosis::SCORING_VERSION.to_string(),
         baseline_release,
         program,
@@ -3467,6 +3491,58 @@ pub fn compute_baseline_cache_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn baseline_cache_rejects_unconfirmed_or_technical_results() {
+        let case = EvalCaseSpec {
+            id: "case".into(),
+            tags: vec![],
+            input: None,
+            parameters: None,
+            workspace: None,
+            assertions: Default::default(),
+            verifier: None,
+            timeout_ms: None,
+            approval_policy: None,
+        };
+        let score = |status: &str, usage: bool| {
+            score_case_execution(
+                &case,
+                "run".into(),
+                ExtractedTrace {
+                    status: status.into(),
+                    usage_evidence_complete: usage,
+                    model_start_count: Some(1),
+                    model_usage_event_count: Some(1),
+                    ..Default::default()
+                },
+                None,
+                false,
+            )
+        };
+        let cacheable = |result: CaseExecutionResult| {
+            baseline_results_cacheable(&BTreeMap::from([("case".into(), result)]))
+        };
+        assert!(!cacheable(score("failed", false)), "technical failure");
+        assert!(!cacheable(score("paused", false)), "unsettled run");
+        assert!(!cacheable(score("completed", false)), "unqualified usage");
+        assert!(cacheable(score("completed", true)), "confirmed completion");
+        let mut business = score("completed", true);
+        business.passed = false;
+        business.business_passed = Some(false);
+        business.failure_class = Some(FailureClass::AssertionFailed);
+        assert!(
+            cacheable(business),
+            "verified business failure is useful evidence"
+        );
+        let mut no_model = score("completed", false);
+        no_model.model_start_count = Some(0);
+        no_model.model_usage_event_count = Some(0);
+        assert!(
+            cacheable(no_model),
+            "pure tool workflow without model activity"
+        );
+    }
 
     #[test]
     fn rebind_document_workspace_updates_directory_cwd_scope_and_nested_workflows() {

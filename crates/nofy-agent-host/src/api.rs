@@ -43,7 +43,58 @@ fn status_for_error_code(code: ErrorCode) -> (StatusCode, &'static str) {
 
 impl IntoResponse for HostError {
     fn into_response(self) -> Response {
-        use nofy_agent_runtime::control::ControlError;
+        use nofy_agent_runtime::{Error, StorageFailureKind, control::ControlError};
+        let storage = match &self {
+            Self::Runtime(Error::Storage(failure))
+            | Self::Control(ControlError::Runtime(Error::Storage(failure))) => Some(failure),
+            _ => None,
+        };
+        if let Some(failure) = storage {
+            let code = match failure.kind {
+                StorageFailureKind::Busy => ErrorCode::Busy,
+                StorageFailureKind::Unavailable => ErrorCode::Unavailable,
+                StorageFailureKind::Fault => ErrorCode::StorageFault,
+                StorageFailureKind::CommitUnknown => ErrorCode::ResultUnconfirmed,
+                StorageFailureKind::FenceLost => ErrorCode::RuntimeConflict,
+                StorageFailureKind::Conflict => ErrorCode::Conflict,
+            };
+            let (status, code) = status_for_error_code(code);
+            return (
+                status,
+                Json(json!({
+                    "error": {
+                        "code": code,
+                        "message": failure.to_string(),
+                        "details": {
+                            "backend": failure.backend,
+                            "phase": failure.phase,
+                            "kind": failure.kind,
+                        "native_code": failure.native_code,
+                        }
+                    }
+                })),
+            )
+                .into_response();
+        }
+        if let Self::Runtime(Error::PolicyEvaluation {
+            message,
+            safe_to_retry,
+        }) = &self
+        {
+            let code = if *safe_to_retry {
+                ErrorCode::Unavailable
+            } else {
+                ErrorCode::ResultUnconfirmed
+            };
+            let (status, code) = status_for_error_code(code);
+            return (status, Json(json!({
+                "error": {
+                    "code": code,
+                    "message": message,
+                    "details": {"reason": "policy_evaluation_failed", "safe_to_retry": safe_to_retry}
+                }
+            }))).into_response();
+        }
         let (status, code) = match &self {
             Self::Structured { code, .. } => status_for_error_code(*code),
             Self::Unauthorized => status_for_error_code(ErrorCode::Unauthorized),
@@ -306,6 +357,15 @@ mod tests {
             composition("something else"),
             checkpoint("session busy: pending effects"),
             checkpoint("anything else"),
+            HostError::Runtime(
+                nofy_agent_runtime::StorageFailure::new(
+                    nofy_agent_runtime::StorageFailureKind::Fault,
+                    nofy_agent_runtime::StoragePhase::Operation,
+                    "sqlite",
+                    "corrupt durable data",
+                )
+                .into(),
+            ),
         ]
     }
 
@@ -370,6 +430,45 @@ mod tests {
         assert_eq!(body["error"]["code"], "conflict");
         assert_eq!(body["error"]["details"]["expected_revision"], "1");
         assert_eq!(body["error"]["details"]["current_revision"], "3");
+    }
+
+    #[tokio::test]
+    async fn storage_faults_are_classified_by_stage_and_certainty() {
+        use nofy_agent_runtime::{StorageFailure, StorageFailureKind as Kind, StoragePhase};
+        for (kind, phase, status, code) in [
+            (Kind::Busy, StoragePhase::Operation, 503, "busy"),
+            (
+                Kind::Unavailable,
+                StoragePhase::Operation,
+                503,
+                "unavailable",
+            ),
+            (Kind::Fault, StoragePhase::Operation, 500, "storage_fault"),
+            (
+                Kind::CommitUnknown,
+                StoragePhase::Commit,
+                503,
+                "result_unconfirmed",
+            ),
+            (
+                Kind::FenceLost,
+                StoragePhase::Operation,
+                409,
+                "runtime_conflict",
+            ),
+            (Kind::Conflict, StoragePhase::Operation, 409, "conflict"),
+        ] {
+            let fault = StorageFailure::new(kind, phase, "network", "safe diagnostic");
+            let (actual, body) = answer(HostError::Runtime(fault.clone().into())).await;
+            assert_eq!(actual, status);
+            assert_eq!(body["error"]["code"], code);
+            assert_eq!(body["error"]["details"]["kind"], json!(kind));
+            assert_eq!(body["error"]["details"]["phase"], json!(phase));
+            let (wrapped, body) =
+                answer(HostError::Control(ControlError::Runtime(fault.into()))).await;
+            assert_eq!(wrapped, status);
+            assert_eq!(body["error"]["code"], code);
+        }
     }
 
     #[tokio::test]

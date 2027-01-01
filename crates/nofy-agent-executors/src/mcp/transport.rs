@@ -54,11 +54,12 @@ impl Connection {
         message: &Value,
         session: Option<&str>,
         context: &ToolCallContext,
+        attempt: Option<&crate::http::RemoteAttempt>,
     ) -> Result<reqwest::Response, ToolError> {
         self.http
             .as_ref()
             .ok_or_else(|| protocol("HTTP response requested on stdio transport"))?
-            .post(message, session, context)
+            .post(message, session, context, attempt)
             .await
     }
     pub(super) async fn notify(

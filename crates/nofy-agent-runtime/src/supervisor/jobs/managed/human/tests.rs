@@ -178,7 +178,15 @@ async fn accepted_human_decision_and_lost_final_action_ack_replay_without_repeat
         )
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("injected final receipt fault"));
+    assert!(
+        matches!(&err, crate::Error::Storage(failure)
+        if failure.kind == crate::StorageFailureKind::Fault
+            && failure.phase == crate::StoragePhase::Operation
+            && failure.backend == "sqlite"
+            && failure.native_code.as_deref() == Some("1811")),
+        "{err}"
+    );
+    assert!(!err.to_string().contains("injected final receipt fault"));
     assert_eq!(
         serde_json::to_value(store.execution_record("root").await.unwrap().unwrap()).unwrap(),
         serde_json::to_value(original).unwrap()

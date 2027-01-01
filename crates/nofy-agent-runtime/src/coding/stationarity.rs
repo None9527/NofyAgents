@@ -57,7 +57,7 @@ impl IdenticalToolCallRun {
             signature
         });
         if self.last_signature_hash == Some(hash) {
-            self.run_len += 1;
+            self.run_len = self.run_len.saturating_add(1);
         } else {
             self.run_len = 1;
             self.last_signature_hash = Some(hash);

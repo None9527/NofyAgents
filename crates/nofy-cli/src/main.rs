@@ -300,7 +300,7 @@ async fn run(
     }
 
     // 6. Standard protocol operations (all 43 SDK operations, including CLI-only credential ops).
-    engine.require_operation(op)?;
+    let spec = engine.require_operation(op)?;
     let wait_flag = m.try_get_one::<bool>("wait").ok().flatten() == Some(&true);
     if wait_flag && !matches!(op, "run.start" | "session.send" | "session.branch") {
         return Err(Error::new(
@@ -309,7 +309,10 @@ async fn run(
         ));
     }
 
-    let prepared = input::prepare(op, m)?;
+    let mut prepared = input::prepare(op, m)?;
+    // Issue the effective identity before the cancellable dispatch.
+    // Execute still validates inputs and emits the usual structured failure.
+    let _ = engine.prepare_input(op, &mut prepared.value);
     for note in &prepared.notes {
         eprintln!("{note}");
     }
@@ -354,10 +357,10 @@ async fn run(
         out = execute => out?,
         _ = tokio::signal::ctrl_c() => {
             let mut err = Error::new(
-                "result_unconfirmed",
-                "CLI wait interrupted; inspect the original business refs before retrying",
+                if spec.read_only { "cancelled" } else { "result_unconfirmed" },
+                if spec.read_only { "CLI read interrupted" } else { "CLI wait interrupted; inspect the original business refs before retrying" },
             );
-            err.unconfirmed = true;
+            err.unconfirmed = !spec.read_only;
             err.refs = refs_from_input(&prepared.value);
             let env = envelope_failed(op, err);
             output::emit(&env, &settings.format)?;
@@ -399,7 +402,13 @@ async fn run(
             })?;
         let waited = tokio::select! {
             res = output::wait(&engine, run_id, settings.timeout) => res?,
-            _ = tokio::signal::ctrl_c() => return Ok(130),
+            _ = tokio::signal::ctrl_c() => {
+                // Submission completed; only observation was interrupted.
+                let observation = json!({"status":"cancelled","run_id":run_id,"run_continues":true});
+                set_field(&mut result.data, "wait_result", observation);
+                output::emit(&result, &settings.format)?;
+                return Ok(130);
+            },
         };
         set_field(
             &mut result.data,
@@ -428,7 +437,7 @@ mod tests {
         assert_eq!(doc["counts"]["sdk_operations"], 43);
         assert_eq!(doc["counts"]["mcp_tools"], 41);
         assert_eq!(doc["counts"]["sse_streams"], 2);
-        assert_eq!(doc["counts"]["error_codes"], 21);
+        assert_eq!(doc["counts"]["error_codes"], 22);
 
         let metrics = doc["mcp_metrics"].as_object().expect("mcp_metrics");
         for profile in ["run", "build", "eval", "ops", "full"] {

@@ -85,10 +85,15 @@ impl RuntimeBackend {
             }
             #[cfg(feature = "network-runtime-storage")]
             Self::Network(owner) => {
-                if !owner.healthy() {
+                if !owner.can_recover() {
                     return Err(HostError::Unavailable(
-                        "native runtime scheduler ownership lost".into(),
+                        "native runtime scheduler ownership cannot be established".into(),
                     ));
+                }
+                if !owner.healthy() {
+                    // Renewal is temporarily unconfirmed; wait for the
+                    // original lease to recover rather than admit new work.
+                    return Ok(None);
                 }
                 Ok(Some(RuntimeExecutionGuard {
                     _inner: Guard::Network {
@@ -97,6 +102,19 @@ impl RuntimeBackend {
                 }))
             }
         }
+    }
+    /// Only new work admissions are gated here. Read-only inspection and
+    /// explicit recovery controls keep consulting the authoritative store.
+    pub(crate) fn require_admission(&self) -> Result<()> {
+        #[cfg(feature = "network-runtime-storage")]
+        if let Self::Network(owner) = self
+            && !owner.healthy()
+        {
+            return Err(HostError::Unavailable(
+                "native runtime scheduler unavailable; new admission paused".into(),
+            ));
+        }
+        Ok(())
     }
     pub(crate) async fn inspect_retained_modules<T: Send + 'static>(
         &self,

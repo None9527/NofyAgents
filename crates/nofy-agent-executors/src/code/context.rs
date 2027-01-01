@@ -837,6 +837,20 @@ impl ProgrammedContext {
                 }
                 model.validate_settings(&request.settings)?;
                 self.validate_prepared_request(&request)?;
+                // An unsolicited local call from an otherwise completed
+                // summary cannot execute here. Only the official native
+                // policy may retain the original on that semantic defect,
+                // and never when the request allowed provider-hosted effects.
+                let retain_unexpected_calls = self.config.native_policy.is_some()
+                    && request.settings.get("hosted_tools").is_none_or(|value| {
+                        value.is_null()
+                            || value == false
+                            || value.as_array().is_some_and(|tools| tools.is_empty())
+                    })
+                    && request
+                        .settings
+                        .get("store")
+                        .is_none_or(|value| value.is_null() || value == false);
                 let operation = format!(
                     "context-model:{}",
                     system::content_digest(&(&self.identity, scope))?
@@ -868,7 +882,7 @@ impl ProgrammedContext {
                         ));
                     }
                 };
-                if !response.tool_calls.is_empty() {
+                if !response.tool_calls.is_empty() && !retain_unexpected_calls {
                     return Err(Error::Composition(
                         "context sampling returned tool calls".into(),
                     ));

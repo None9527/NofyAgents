@@ -216,7 +216,10 @@ where
     } else {
         match committed {
             Ok(Some(output)) => Some(Ok(output)),
-            Ok(None) if !lookup || !held.is_empty() => None,
+            // A fresh governed reservation proves that this operation has not
+            // already been claimed. A resumed unmetered primitive without a
+            // receipt has no such authority, even if it offers a lookup port.
+            Ok(None) if !resume || resumable || !held.is_empty() => None,
             _ => {
                 return Err(Error::GovernancePaused(serde_json::json!({
                     "kind": "uncertain_tool",
@@ -307,21 +310,70 @@ where
         .as_ref()
         .err()
         .and_then(|error| error.details.as_ref()?.get("code")?.as_str());
-    if error_code == Some("effect_unknown") && !resumable && !held.is_empty() {
+    // Missing a terminal receipt is distinct from a definitive tool error.
+    // Never retire an uncertain primitive just because no budget ledger was
+    // configured or because its stream closed without a cancellation signal.
+    let cancelled_without_no_effect = result.as_ref().err().is_some_and(|error| {
+        (error_code == Some("cancelled")
+            || error.kind == nofy_tool::runtime::ToolErrorKind::Cancelled)
+            && error
+                .details
+                .as_ref()
+                .and_then(|d| d.get("effect"))
+                .and_then(Value::as_str)
+                != Some("none")
+    });
+    let uncertain_result = error_code == Some("effect_unknown")
+        || (!read_only
+            && (error_code == Some("stream_no_terminal") || cancelled_without_no_effect));
+    if uncertain_result && !resumable {
         if run.cancel.is_cancelled() {
             return Err(runtime::cancellation(&run));
         }
+        let tool_failure = result.as_ref().err().map(|error| {
+            // Only bounded diagnostic identifiers and a numeric HTTP status
+            // cross the pause boundary. No provider body, arbitrary details,
+            // or raw diagnostic text is copied into user/Agent state here.
+            fn identifier(value: Option<&Value>) -> Option<&str> {
+                value.and_then(Value::as_str).filter(|value| {
+                    !value.is_empty()
+                        && value.len() <= 96
+                        && value
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                })
+            }
+            let details = error.details.as_ref();
+            let nested = details.and_then(|d| d.get("cause_details"));
+            let status = details
+                .and_then(|d| d.get("status"))
+                .or_else(|| nested.and_then(|d| d.get("status")))
+                .and_then(Value::as_u64)
+                .filter(|status| (100..=599).contains(status));
+            serde_json::json!({
+                "kind": error.kind.as_str(),
+                "code": identifier(details.and_then(|d| d.get("code"))),
+                "phase": identifier(details.and_then(|d| d.get("phase"))),
+                "cause_code": identifier(details.and_then(|d| d.get("cause_code"))),
+                "category": identifier(details.and_then(|d| d.get("category")))
+                    .or_else(|| identifier(nested.and_then(|d| d.get("category")))),
+                "status":status
+            })
+        });
+        let projected_code = tool_failure
+            .as_ref()
+            .and_then(|failure| failure.get("code"))
+            .and_then(Value::as_str)
+            .or_else(|| result.as_ref().err().map(|error| error.kind.as_str()));
         return Err(Error::GovernancePaused(serde_json::json!({
-            "kind": "uncertain_tool", "call_id": call.id, "operation_id": operation_id
+            "kind": "uncertain_tool", "call_id": call.id, "operation_id": operation_id,
+            "cause_code": projected_code, "tool_failure":tool_failure
         })));
     }
     if run.cancel.is_cancelled() && !resumable && !read_only {
         // A transport abandoning its wait cannot acknowledge a remote write.
         let unconfirmed = match &result {
-            Err(_) => matches!(
-                error_code,
-                Some("cancelled" | "effect_unknown" | "stream_no_terminal")
-            ),
+            Err(_) => false,
             Ok(output) => {
                 output
                     .value
@@ -505,6 +557,169 @@ mod recovery_tests {
             );
             assert_eq!(summary.active_operations, u32::from(!settled));
             assert_eq!(dispatch.1.load(Ordering::SeqCst), 1);
+        }
+    }
+    #[tokio::test]
+    async fn unknown_effect_or_missing_terminal_is_never_a_definitive_unmetered_failure() {
+        #[derive(Clone, Copy)]
+        enum Exit {
+            MissingTerminal,
+            Unknown,
+            PreDispatch,
+            CancelledUnknown,
+            CancelledBeforeDispatch,
+            ReadOnlyMissingTerminal,
+        }
+        struct Fault(Exit, AtomicUsize);
+        #[async_trait::async_trait]
+        impl ToolDispatch for Fault {
+            fn approval_effect(&self) -> nofy_tool::runtime::dispatch::ApprovalEffect {
+                use nofy_tool::runtime::dispatch::ApprovalEffect;
+                if matches!(self.0, Exit::ReadOnlyMissingTerminal) {
+                    ApprovalEffect::ReadOnly
+                } else {
+                    ApprovalEffect::Unknown
+                }
+            }
+            async fn call(
+                &self,
+                id: nofy_tool::protocol::ToolId,
+                _: Value,
+                _: ToolCallContext,
+            ) -> nofy_tool::runtime::ToolStream<TypedToolOutput> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                match self.0 {
+                    Exit::MissingTerminal | Exit::ReadOnlyMissingTerminal => {
+                        Box::pin(futures::stream::empty())
+                    }
+                    Exit::Unknown => nofy_tool::runtime::terminal_only(Err(ToolError::custom(
+                        "effect_unknown",
+                        "receipt lost",
+                    )
+                    .with_details(serde_json::json!({
+                        "code":"effect_unknown", "effect":"unknown", "phase":"send_or_response",
+                        "cause_code":"transport_timeout", "cause_details":{
+                            "status":503,"category":"transport","raw_body":"do_not_copy_raw_body"
+                        }
+                    })))),
+                    Exit::PreDispatch => nofy_tool::runtime::terminal_only(Err(ToolError::custom(
+                        "process_not_started",
+                        "not started",
+                    ))),
+                    Exit::CancelledUnknown => nofy_tool::runtime::terminal_only(Err(
+                        ToolError::cancelled(id, "remote cancellation"),
+                    )),
+                    Exit::CancelledBeforeDispatch => nofy_tool::runtime::terminal_only(Err(
+                        ToolError::custom("cancelled_before_dispatch", "request never sent")
+                            .with_details(serde_json::json!({
+                            "code":"cancelled_before_dispatch","effect":"none"})),
+                    )),
+                }
+            }
+        }
+        for metered in [false, true] {
+            for exit in [
+                Exit::MissingTerminal,
+                Exit::Unknown,
+                Exit::PreDispatch,
+                Exit::CancelledUnknown,
+                Exit::CancelledBeforeDispatch,
+                Exit::ReadOnlyMissingTerminal,
+            ] {
+                let mut run = RunContext::new("thread", "run");
+                let store = Arc::new(InMemoryBudgetStore::default());
+                let profile = Arc::new(
+                    GovernanceProfile::new(
+                        Arc::new(
+                            InstalledBudget::install(
+                                store.clone(),
+                                BudgetLimits::default(),
+                                "missing-terminal@1",
+                                1,
+                            )
+                            .unwrap(),
+                        ),
+                        BudgetLimits::default(),
+                        ModelRetryPolicy::default(),
+                    )
+                    .unwrap(),
+                );
+                let _guard = if metered {
+                    Some(
+                        runtime::prepare(std::slice::from_ref(&profile), &mut run, false)
+                            .await
+                            .unwrap(),
+                    )
+                } else {
+                    None
+                };
+                let call = ToolCall {
+                    id: "call".into(),
+                    name: "effect".into(),
+                    arguments: serde_json::json!({}),
+                };
+                let dispatch = Fault(exit, AtomicUsize::new(0));
+                let result = dispatch_tool(
+                    &dispatch,
+                    &call,
+                    crate::tools::call_context("call", &run).unwrap(),
+                    "operation",
+                    "revision",
+                    false,
+                    |_| async { Ok(()) },
+                )
+                .await;
+                let definitive = matches!(
+                    exit,
+                    Exit::PreDispatch
+                        | Exit::CancelledBeforeDispatch
+                        | Exit::ReadOnlyMissingTerminal
+                );
+                if definitive {
+                    assert!(matches!(result, Ok(Err(_))));
+                } else {
+                    assert!(
+                        matches!(result, Err(Error::GovernancePaused(ref reason)) if reason["kind"]=="uncertain_tool"),
+                        "{result:?}"
+                    );
+                    if matches!(exit, Exit::Unknown) {
+                        let Err(Error::GovernancePaused(reason)) = &result else {
+                            unreachable!()
+                        };
+                        assert_eq!(reason["tool_failure"]["cause_code"], "transport_timeout");
+                        assert_eq!(reason["tool_failure"]["status"], 503);
+                        assert_eq!(reason["tool_failure"]["phase"], "send_or_response");
+                        assert_eq!(reason["tool_failure"]["category"], "transport");
+                        assert!(!reason.to_string().contains("do_not_copy_raw_body"));
+                    }
+                    // Original operation must not start a second physical tool,
+                    // regardless of budget availability.
+                    let resumed = dispatch_tool(
+                        &dispatch,
+                        &call,
+                        crate::tools::call_context("call", &run).unwrap(),
+                        "operation",
+                        "revision",
+                        true,
+                        |_| async { Ok(()) },
+                    )
+                    .await;
+                    assert!(matches!(resumed, Err(Error::GovernancePaused(_))));
+                }
+                if metered {
+                    let scope = run.capabilities.get::<BudgetControl>().unwrap().entries[0]
+                        .spec
+                        .scope
+                        .clone();
+                    let summary = store.inspect(&scope).await.unwrap().unwrap();
+                    assert_eq!(summary.reserved.tool_calls, u64::from(!definitive));
+                    assert_eq!(
+                        summary.used.tool_calls,
+                        u64::from(definitive && !matches!(exit, Exit::PreDispatch))
+                    );
+                }
+                assert_eq!(dispatch.1.load(Ordering::SeqCst), 1);
+            }
         }
     }
     #[async_trait::async_trait]

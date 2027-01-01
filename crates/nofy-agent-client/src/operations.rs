@@ -57,33 +57,39 @@ impl Engine {
         engine
     }
 
+    /// Validate and issue the original business key before entering a cancellable
+    /// dispatch future. Callers can retain input for reconciliation even when
+    /// the future is dropped. Calling this again preserves the issued key.
+    pub fn prepare_input(
+        &self,
+        operation_name: &str,
+        input: &mut Value,
+    ) -> Result<&'static OperationSpec> {
+        let spec = self.require_operation(operation_name)?;
+        validate(spec.operation, input)?;
+        if spec.idempotent
+            && !spec.read_only
+            && accepts_idempotency_key(spec)
+            && input
+                .get("idempotency_key")
+                .and_then(Value::as_str)
+                .is_none()
+        {
+            set_field(
+                input,
+                "idempotency_key",
+                json!(uuid::Uuid::now_v7().to_string()),
+            );
+        }
+        Ok(spec)
+    }
+
     /// Execute a `nofy.kernel` operation through the active capability mask,
     /// local JSON Schema validation, automatic UUIDv7 idempotency key issuance,
     /// and 1:1 protocol route dispatch.
     pub async fn execute(&self, operation_name: &str, input: Value) -> Envelope {
         let mut effective_input = input;
-        let prepared = match self.require_operation(operation_name).and_then(|spec| {
-            validate(spec.operation, &effective_input)?;
-            Ok(spec)
-        }) {
-            Ok(spec) => {
-                if spec.idempotent && !spec.read_only && accepts_idempotency_key(spec) {
-                    let missing_key = effective_input
-                        .get("idempotency_key")
-                        .and_then(Value::as_str)
-                        .is_none();
-                    if missing_key {
-                        set_field(
-                            &mut effective_input,
-                            "idempotency_key",
-                            json!(uuid::Uuid::now_v7().to_string()),
-                        );
-                    }
-                }
-                Ok(spec)
-            }
-            Err(error) => Err(error),
-        };
+        let prepared = self.prepare_input(operation_name, &mut effective_input);
 
         let initial_refs = refs_from_input(&effective_input);
         let result = match prepared {
@@ -134,7 +140,8 @@ impl Engine {
                     &Value::Object(body),
                 )
                 .await?;
-            let data = response.value()?;
+            let data = response.value_for_write("credential.put")?;
+            validate_write_receipt("credential.put", &input, &data, response.status)?;
             let mut envelope = if response.status == 202 {
                 envelope_accepted("credential.put", data)
             } else {
@@ -235,16 +242,49 @@ impl Engine {
             .client
             .request(spec.http_method, &path_refs, &query, body)
             .await?;
-        let mut data = response.value()?;
+        let mut data = if spec.read_only
+            || (spec.operation == "session.mutate"
+                && input.get("dry_run").and_then(Value::as_bool) == Some(true))
+        {
+            response.value()?
+        } else {
+            let data = response.value_for_write(spec.operation)?;
+            validate_write_receipt(spec.operation, input, &data, response.status)?;
+            data
+        };
 
         if spec.operation == "describe" {
             self.finalize_describe(&mut data, input)?;
         }
 
-        if data.get("phase").and_then(Value::as_str) == Some("rejected") {
-            let mut error = Error::new("policy_rejected", "session command was rejected");
-            error.details = json!({"origin": "kernel", "receipt": data});
-            extract_response_refs(&error.details, &mut error.refs);
+        if !spec.read_only && data.get("phase").and_then(Value::as_str) == Some("rejected") {
+            let native_code = data
+                .pointer("/error/code")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            // Admission was durably rejected, but the policy evaluator may
+            // have caused an unconfirmed effect. Do not authorize a fresh ID.
+            let unknown = matches!(
+                native_code.as_deref(),
+                Some("policy_evaluation_unconfirmed" | "result_unconfirmed")
+            );
+            let code = if unknown {
+                "result_unconfirmed"
+            } else {
+                native_code
+                    .as_deref()
+                    .filter(|code| nofy_protocol::lookup_error_code(code).is_some())
+                    .unwrap_or("policy_rejected")
+            };
+            let message = data
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("session command was rejected");
+            let mut error = Error::new(code, message);
+            error.unconfirmed = unknown;
+            extract_response_refs(&data, &mut error.refs);
+            error.details =
+                json!({"origin": "kernel", "receipt": data, "native_code": native_code});
             return Err(error);
         }
 
@@ -338,6 +378,87 @@ impl Engine {
         );
         Ok(())
     }
+}
+
+/// Reject an unverified success receipt at the operation boundary; this is
+/// distinct from JSON decoding. Heterogeneous resource/terminal payloads
+/// retain their native result schema. A missing or inconsistent write receipt
+/// must not be turned into a confirmed success or retry.
+fn validate_write_receipt(operation: &str, input: &Value, data: &Value, status: u16) -> Result<()> {
+    let has = |pointer: &str| {
+        data.pointer(pointer)
+            .and_then(identity)
+            .is_some_and(|v| !v.is_empty())
+    };
+    let object = data.as_object().is_some_and(|v| !v.is_empty());
+    let shape = match operation {
+        "session.mutate" if input.get("dry_run").and_then(Value::as_bool) == Some(true) => {
+            has("/session_id") && data.get("applicable").and_then(Value::as_bool).is_some()
+        }
+        "session.send" | "session.branch" | "session.mutate" => {
+            has("/session_id") && (has("/command_id") || has("/idempotency_key"))
+        }
+        "run.start" => has("/run_id") || has("/run/request/run_id") || has("/work_id"),
+        "run.input" => has("/envelope/input_id") && has("/status"),
+        "run.control" => {
+            has("/run_id")
+                && (has("/command_id") || has("/receipt/command_id") || has("/approval_id"))
+        }
+        "project.create" | "project.patch" | "project.delete" => has("/project_id"),
+        "release.deploy" => has("/release") || has("/active/release"),
+        "eval.run" => has("/eval_id"),
+        "gate.promote" | "gate.abort" => has("/gate_id"),
+        "credential.put" | "credential.delete" => {
+            has("/reference") || (has("/revision") && data.get("entries").is_some())
+        }
+        "resource.apply" | "terminal.op" => true,
+        _ => object,
+    };
+    let pairs: &[(&str, &str)] = match operation {
+        "session.send" | "session.branch" | "session.mutate" => &[
+            ("session_id", "/session_id"),
+            ("idempotency_key", "/command_id"),
+            ("idempotency_key", "/idempotency_key"),
+        ],
+        "run.start"
+            if !matches!(
+                input.get("scope").and_then(Value::as_str),
+                Some("background" | "attached")
+            ) =>
+        {
+            &[("run_id", "/run_id")]
+        }
+        "run.input" => &[("idempotency_key", "/envelope/input_id")],
+        "run.control" => &[
+            ("idempotency_key", "/command_id"),
+            ("approval_id", "/approval_id"),
+        ],
+        "project.create" | "project.patch" | "project.delete" => &[("project_id", "/project_id")],
+        "credential.put" | "credential.delete" => &[("reference", "/reference")],
+        "gate.abort" => &[("gate_id", "/gate_id")],
+        _ => &[],
+    };
+    let mut identity_ok = true;
+    for (field, pointer) in pairs {
+        if let (Some(expected), Some(actual)) = (
+            input.get(*field).and_then(identity),
+            data.pointer(pointer).and_then(identity),
+        ) {
+            identity_ok &= expected == actual;
+        }
+    }
+    if shape && identity_ok {
+        return Ok(());
+    }
+    Err(crate::transport::unconfirmed_response(
+        operation,
+        status,
+        if identity_ok {
+            "invalid_receipt_shape"
+        } else {
+            "receipt_identity_mismatch"
+        },
+    ))
 }
 
 fn accepts_idempotency_key(spec: &OperationSpec) -> bool {

@@ -129,6 +129,60 @@ pub struct ModelResponse {
     pub info: CompletionInfo,
 }
 
+impl ModelResponse {
+    /// Validate model-independent execution identity before a durable model
+    /// result is accepted. Vendor-specific terminal semantics belong to its
+    /// installed adapter; arbitrary SDK stop reasons are not restricted here.
+    pub(crate) fn validate_local_calls(&self) -> Result<(), ModelFailure> {
+        let fail = |code: &str, message: &str| ModelFailure {
+            category: "adapter".into(),
+            message: message.into(),
+            status: None,
+            retryable: false,
+            retry_after_ms: None,
+            code: Some(code.into()),
+            details: Value::Null,
+        };
+        let mut ids = std::collections::HashSet::new();
+        if self
+            .tool_calls
+            .iter()
+            .any(|call| call.id.is_empty() || !ids.insert(&call.id))
+        {
+            return Err(fail(
+                "invalid_tool_call_identity",
+                "empty or duplicate tool call id",
+            ));
+        }
+        for (call_id, error) in &self.malformed_tool_calls {
+            if !ids.contains(call_id) {
+                return Err(fail(
+                    "invalid_tool_call_parse_metadata",
+                    "malformed tool call error does not match any tool call id",
+                ));
+            }
+            if error.message.len() > 4096
+                || error
+                    .raw_excerpt
+                    .as_ref()
+                    .is_some_and(|raw| raw.len() > 8192)
+            {
+                return Err(fail(
+                    "invalid_tool_call_parse_metadata",
+                    "malformed tool call error exceeds metadata bounds",
+                ));
+            }
+        }
+        if self.info.refusal.is_some() && !self.tool_calls.is_empty() {
+            return Err(fail(
+                "refusal_tool_conflict",
+                "refused response cannot authorize local tool dispatch",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Pure route capability, not authorization or physical observation. A
 /// fatal source/contract problem is an Error rather than Unavailable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,6 +310,7 @@ pub(crate) fn has_hosted_tools(request: &ModelRequest) -> bool {
 }
 
 pub const MODEL_EVALUATOR_FAILURE_CATEGORY: &str = "model_evaluator";
+pub const CONFIRMED_FAILED_USAGE_KEY: &str = "_nofy_runtime_confirmed_failed_usage";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelFailure {
@@ -276,6 +331,12 @@ impl ModelFailure {
         if let Some(details) = self.details.as_object_mut() {
             details.remove("_model_runtime_failure_usage");
             details.remove("_model_runtime_partial_usage");
+            details.remove(CONFIRMED_FAILED_USAGE_KEY);
+        }
+    }
+    pub(crate) fn strip_confirmed_failed_usage(&mut self) {
+        if let Some(details) = self.details.as_object_mut() {
+            details.remove(CONFIRMED_FAILED_USAGE_KEY);
         }
     }
 }

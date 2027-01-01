@@ -567,7 +567,11 @@ async fn authorized_command_survives_lost_child_model_generation_commit_and_data
         supervisor
             .execute_program(&compiled, RunInput::retry_model(command), context())
             .await,
-        Err(Error::Checkpoint(_))
+        Err(Error::Storage(ref fault))
+            if fault.kind == StorageFailureKind::Fault
+                && fault.phase == StoragePhase::Operation
+                && fault.backend == "sqlite"
+                && fault.native_code.as_deref() == Some("1811")
     ));
     assert_eq!(requests.lock().unwrap().len(), 2);
     sql.execute_batch("DROP TRIGGER lose_generation").unwrap();
@@ -667,7 +671,11 @@ async fn child_retry_process_worker() {
                 supervisor
                     .execute_program(&compiled, RunInput::retry_model(command), context())
                     .await,
-                Err(Error::Checkpoint(_))
+                Err(Error::Storage(ref fault))
+            if fault.kind == StorageFailureKind::Fault
+                && fault.phase == StoragePhase::Operation
+                && fault.backend == "sqlite"
+                && fault.native_code.as_deref() == Some("1811")
             ));
             sql.execute_batch("DROP TRIGGER lose_generation").unwrap();
         }
@@ -1217,11 +1225,15 @@ mod workflows {
                     serde_json::from_slice(&std::fs::read(directory.join("command.json")).unwrap())
                         .unwrap();
                 assert!(matches!(
-                    supervisor
-                        .execute_program(&compiled, RunInput::retry_model(command), context())
-                        .await,
-                    Err(Error::Checkpoint(_))
-                ));
+                        supervisor
+                            .execute_program(&compiled, RunInput::retry_model(command), context())
+                            .await,
+                        Err(Error::Storage(ref fault))
+                if fault.kind == StorageFailureKind::Fault
+                    && fault.phase == StoragePhase::Operation
+                    && fault.backend == "sqlite"
+                    && fault.native_code.as_deref() == Some("1811")
+                    ));
                 sql.execute_batch("DROP TRIGGER lose_generation").unwrap();
             }
             "resume" | "cached" => {
@@ -1681,7 +1693,11 @@ mod workflows {
                 supervisor
                     .execute_program(&compiled, RunInput::retry_model(command), context())
                     .await,
-                Err(Error::Checkpoint(_))
+                Err(Error::Storage(ref fault))
+            if fault.kind == StorageFailureKind::Fault
+                && fault.phase == StoragePhase::Operation
+                && fault.backend == "sqlite"
+                && fault.native_code.as_deref() == Some("1811")
             ));
             assert_eq!(models.load(Ordering::SeqCst), 0);
             let journal = HookJournal::new(Arc::new(store.clone()));
@@ -1865,11 +1881,15 @@ mod workflows {
                     serde_json::from_slice(&std::fs::read(directory.join("command.json")).unwrap())
                         .unwrap();
                 assert!(matches!(
-                    supervisor
-                        .execute_program(&compiled, RunInput::retry_model(command), context())
-                        .await,
-                    Err(Error::Checkpoint(_))
-                ));
+                        supervisor
+                            .execute_program(&compiled, RunInput::retry_model(command), context())
+                            .await,
+                        Err(Error::Storage(ref fault))
+                if fault.kind == StorageFailureKind::Fault
+                    && fault.phase == StoragePhase::Operation
+                    && fault.backend == "sqlite"
+                    && fault.native_code.as_deref() == Some("1811")
+                    ));
                 sql.execute_batch("DROP TRIGGER lose_hook").unwrap();
             }
             "resume" | "cached" => {

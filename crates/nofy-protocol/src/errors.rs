@@ -42,6 +42,7 @@ pub enum ErrorCode {
     SessionBusy,
     Busy,
     Unavailable,
+    StorageFault,
     ResultUnconfirmed,
     LocalInput,
     LocalIo,
@@ -196,6 +197,15 @@ const SPEC_UNAVAILABLE: ErrorCodeSpec = ErrorCodeSpec {
     retryable: true,
     meaning: "The kernel or its store cannot serve the request now; a retry with the same ids is safe.",
 };
+const SPEC_STORAGE_FAULT: ErrorCodeSpec = ErrorCodeSpec {
+    code: "storage_fault",
+    error: ErrorCode::StorageFault,
+    origin: ErrorOrigin::Kernel,
+    http_status: &[500],
+    exit_code: 6,
+    retryable: false,
+    meaning: "The kernel detected a storage fault that requires diagnosis; do not treat it as a revision conflict or blindly retry.",
+};
 const SPEC_RESULT_UNCONFIRMED: ErrorCodeSpec = ErrorCodeSpec {
     code: "result_unconfirmed",
     error: ErrorCode::ResultUnconfirmed,
@@ -276,6 +286,7 @@ pub const ERROR_CODES: &[ErrorCodeSpec] = &[
     SPEC_SESSION_BUSY,
     SPEC_BUSY,
     SPEC_UNAVAILABLE,
+    SPEC_STORAGE_FAULT,
     SPEC_RESULT_UNCONFIRMED,
     SPEC_LOCAL_INPUT,
     SPEC_LOCAL_IO,
@@ -313,6 +324,7 @@ impl ErrorCode {
             Self::SessionBusy => &SPEC_SESSION_BUSY,
             Self::Busy => &SPEC_BUSY,
             Self::Unavailable => &SPEC_UNAVAILABLE,
+            Self::StorageFault => &SPEC_STORAGE_FAULT,
             Self::ResultUnconfirmed => &SPEC_RESULT_UNCONFIRMED,
             Self::LocalInput => &SPEC_LOCAL_INPUT,
             Self::LocalIo => &SPEC_LOCAL_IO,
@@ -343,6 +355,7 @@ impl ErrorCode {
             | Self::SessionArchived
             | Self::SessionBusy => Some(409),
             Self::Busy | Self::Unavailable | Self::ResultUnconfirmed => Some(503),
+            Self::StorageFault => Some(500),
             Self::LocalInput
             | Self::LocalIo
             | Self::UnsupportedProtocol
@@ -399,6 +412,10 @@ mod tests {
             }
             assert!(!entry.meaning.is_empty());
         }
-        assert_eq!(ERROR_CODES.len(), 21);
+        assert_eq!(ERROR_CODES.len(), 22);
+        let storage = ErrorCode::StorageFault;
+        assert_eq!(storage.primary_http_status(), Some(500));
+        assert_eq!(storage.exit_code(), 6);
+        assert!(!storage.retryable());
     }
 }

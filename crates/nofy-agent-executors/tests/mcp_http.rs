@@ -513,3 +513,50 @@ async fn canceled_discovery_is_pure_and_output_limit_keeps_one_sent_call() {
     );
     assert_eq!(server.state.calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn mcp_effect_receipts_distinguish_catalog_and_unconfirmed_tools_call() {
+    let server = service::server().await;
+    let snap = snapshot(&server, config()).await.unwrap();
+    let invalid = invoke(&snap, json!({}), ToolCallContext::default())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        invalid.details.as_ref().unwrap()["code"],
+        "invalid_arguments"
+    );
+    assert_eq!(server.state.calls.load(Ordering::SeqCst), 0);
+    server.state.mode("disconnect");
+    let interrupted = invoke(&snap, json!({"value":1}), ToolCallContext::default())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        interrupted.details.as_ref().unwrap()["code"],
+        "effect_unknown"
+    );
+    assert_eq!(
+        interrupted.details.as_ref().unwrap()["cause_code"],
+        "mcp_transport"
+    );
+    assert_eq!(server.state.calls.load(Ordering::SeqCst), 1);
+    server.state.mode("output");
+    let invalid_output = invoke(&snap, json!({"value":2}), ToolCallContext::default())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        invalid_output.details.as_ref().unwrap()["code"],
+        "effect_unknown"
+    );
+    assert_eq!(
+        invalid_output.details.as_ref().unwrap()["cause_code"],
+        "mcp_protocol"
+    );
+    assert_eq!(server.state.calls.load(Ordering::SeqCst), 2);
+    server.state.mode("business_error");
+    let business = invoke(&snap, json!({"value":3}), ToolCallContext::default())
+        .await
+        .unwrap_err();
+    assert_eq!(business.details.as_ref().unwrap()["code"], "mcp_tool_error");
+    assert_eq!(business.details.as_ref().unwrap()["isError"], true);
+    assert_eq!(server.state.calls.load(Ordering::SeqCst), 3);
+}

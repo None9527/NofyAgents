@@ -239,6 +239,7 @@ impl ToolDispatch for Dispatch {
             .get::<nofy_tool::runtime::Cancellation>()
             .map(|c| c.0.clone())
             .unwrap_or_default();
+        let attempt = crate::http::RemoteAttempt::default();
         let operation = async {
             if cancel.is_cancelled() {
                 return Err(crate::tool_error("cancelled", "MCP tool cancelled"));
@@ -256,31 +257,45 @@ impl ToolDispatch for Dispatch {
             }
             let value = self
                 .session
-                .request(
-                    "tools/call",
+                .call_tool(
                     json!({"name": self.remote_name, "arguments": args}),
                     &context,
                     self.config.max_output_bytes,
+                    &attempt,
                 )
                 .await?;
             validate_result(&value, self.output_schema.as_ref())?;
             if value.get("isError").and_then(Value::as_bool) == Some(true) {
                 let detail = serde_json::to_string(&value)
                     .map_err(|_| protocol("MCP error result is not JSON"))?;
+                // A matched valid terminal business error is provider evidence,
+                // not a lost acknowledgement. Preserve its opaque contents.
+                attempt.terminal();
+                let mut details = value;
+                if let Some(object) = details.as_object_mut()
+                    && let Some(native_code) = object.insert("code".into(), json!("mcp_tool_error"))
+                {
+                    object.insert("remote_code".into(), native_code);
+                }
                 return Err(crate::tool_error(
                     "mcp_tool_error",
                     format!("MCP tool failed: {detail}"),
                 )
-                .with_details(value));
+                .with_details(details));
             }
             let output = TypedToolOutput::from_value(id, value);
-            materialize_mcp_originals(output, &context, self.config.max_output_bytes as u64).await
+            let output =
+                materialize_mcp_originals(output, &context, self.config.max_output_bytes as u64)
+                    .await?;
+            attempt.terminal();
+            Ok(output)
         };
         let result = tokio::select! { biased;
             _ = cancel.cancelled() => Err(crate::tool_error("cancelled", "MCP tool cancelled")),
             result = tokio::time::timeout(Duration::from_millis(self.config.timeout_ms), operation) => result.unwrap_or_else(|_| Err(crate::tool_error("timeout", "MCP tool timed out"))),
         };
-        nofy_tool::runtime::terminal_only(result)
+        // MCP catalog hints are not installed read-only authority.
+        nofy_tool::runtime::terminal_only(attempt.classify(false, result))
     }
 }
 /// MCP's content array is an explicit protocol boundary. Replace only its

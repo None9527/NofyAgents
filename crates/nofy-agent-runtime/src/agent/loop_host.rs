@@ -19,7 +19,7 @@ impl RunHost for AgentHost<'_> {
         if self.state.recipe_progress.halted.is_some() {
             crate::governance::BudgetStopRecorder::record(
                 &self.context,
-                crate::governance::BudgetStopReason::RecipeLimit,
+                self.state.recipe_progress.budget_stop_reason(),
             );
             return Err(Error::BudgetExceeded);
         }

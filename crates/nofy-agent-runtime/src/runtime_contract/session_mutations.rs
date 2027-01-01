@@ -86,8 +86,26 @@ pub struct SessionAdmissionIntent {
     pub policy: Option<policy::Frozen>,
     pub input: policy::Input,
     pub proposal: Option<policy::Proposal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluation_error: Option<SessionError>,
 }
 impl SessionAdmissionIntent {
+    pub fn validate_evaluation(&self) -> Result<(), Error> {
+        if let Some(error) = &self.evaluation_error
+            && (self.proposal.is_some()
+                || !matches!(
+                    error.code.as_str(),
+                    "policy_invalid" | "policy_evaluation_unconfirmed"
+                )
+                || error.message.is_empty()
+                || error.message.len() > 16384)
+        {
+            return Err(Error::Checkpoint(
+                "invalid session evaluation evidence".into(),
+            ));
+        }
+        Ok(())
+    }
     pub fn preparation_digest(&self) -> Result<String, Error> {
         crate::system::content_digest(&(
             &self.session_id,
@@ -114,6 +132,18 @@ pub trait SessionLifecycle: LeaseAuthority {
         original: SessionAdmissionIntent,
         proposal: policy::Proposal,
     ) -> Result<(), Error>;
+    /// Persist a failed evaluation and prevent dispatch atomically; never
+    /// fabricate a policy decision. Older external stores may opt out.
+    async fn persist_session_admission_fault(
+        &self,
+        _original: SessionAdmissionIntent,
+        _fault: SessionError,
+    ) -> Result<(), Error> {
+        Err(Error::PolicyEvaluation {
+            message: "storage cannot persist policy evaluation evidence".into(),
+            safe_to_retry: false,
+        })
+    }
     async fn finalize_session_admission(&self, run_id: &str) -> Result<Option<String>, Error>;
     async fn backfill_titles(&self, after: String) -> Result<Option<String>, Error>;
     async fn claim_title(&self) -> Result<(Option<(String, String)>, bool), Error>;

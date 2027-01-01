@@ -282,6 +282,23 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
 
 #[cfg(feature = "sqlite")]
 impl SqliteStore {
+    pub async fn session_command_request(
+        &self,
+        session: &str,
+        id: &str,
+    ) -> Result<Option<serde_json::Value>, Error> {
+        bounded_name(session)?;
+        bounded_name(id)?;
+        let session = session.to_owned();
+        let id = id.to_owned();
+        self.read_transaction(move |tx| {
+            Ok(operation(tx, &id)?
+                .filter(|o| o.receipt.session_id == session)
+                .map(|o| o.request))
+        })
+        .await
+    }
+
     pub async fn session_command_receipt(
         &self,
         session: &str,

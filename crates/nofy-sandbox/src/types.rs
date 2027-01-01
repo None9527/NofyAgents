@@ -956,12 +956,31 @@ pub struct SessionSummary {
     pub error: Option<String>,
 }
 
+/// Receipt for exact accepted input identity; only Committed proves write_all
+/// and flush returned success. None/pending is never implied by a high-water mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputDeliveryState {
+    Prepared,
+    Committed,
+    Uncertain,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInputReceipt {
+    pub digest: String,
+    pub state: InputDeliveryState,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WriteAck {
     pub session_id: String,
     pub input_seq: u64,
     pub deduplicated: bool,
     pub revision: u64,
+    /// Missing on a legacy daemon, whose admission watermark is not proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_digest: Option<String>,
 }
 
 /// Redacts sensitive environment variable values from process diagnostic output.

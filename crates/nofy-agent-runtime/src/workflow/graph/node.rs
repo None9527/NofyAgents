@@ -223,7 +223,7 @@ async fn run_tool_node(
                     content,
                     is_error: true,
                     ..
-                }) => Ok(GraphOutcome::Failed(content.to_string())),
+                }) => Ok(GraphOutcome::ToolFailed(content.clone())),
                 Some(Message::Tool {
                     content,
                     is_error: false,

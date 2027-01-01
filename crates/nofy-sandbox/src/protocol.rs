@@ -3,7 +3,7 @@ use crate::{
     fs_util,
     types::{
         CgroupConfig, ExecOutput, NamespaceLimits, Result, SandboxError, SandboxSpec,
-        SessionSnapshot, SessionSummary, SingleProcessProfile, WriteAck,
+        SessionInputReceipt, SessionSnapshot, SessionSummary, SingleProcessProfile, WriteAck,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -112,6 +112,11 @@ pub enum DaemonRequest {
         bytes: Vec<u8>,
         eof: bool,
     },
+    /// Read-only exact receipt query. Never submits or replays input.
+    SessionInputReceipts {
+        session_id: String,
+        input_seqs: Vec<u64>,
+    },
     SessionResize {
         session_id: String,
         rows: u16,
@@ -197,6 +202,12 @@ pub enum DaemonResponse {
         sessions: Vec<SessionSummary>,
     },
     WriteAck(WriteAck),
+    SessionInputReceipts {
+        // A JSON object would stringify numeric keys. Internally tagged
+        // serde enums do not reliably recover numeric map keys, so keep the
+        // exact receipt sequence an explicit JSON integer.
+        receipts: Vec<(u64, SessionInputReceipt)>,
+    },
     Error {
         error_kind: DaemonErrorKind,
         message: String,
@@ -477,6 +488,51 @@ pub fn locate_daemon_binary() -> Result<PathBuf> {
     Err(SandboxError::Unavailable(format!(
         "cannot locate sibling `{exe_name}` binary; build `nofy-sandbox` or set NOFY_PROC_DAEMON"
     )))
+}
+
+#[cfg(test)]
+#[test]
+fn exact_input_receipts_round_trip_preserves_numeric_sequences() {
+    use crate::types::InputDeliveryState;
+    let receipts = vec![
+        (
+            2,
+            SessionInputReceipt {
+                digest: "committed-digest".into(),
+                state: InputDeliveryState::Committed,
+            },
+        ),
+        (
+            42,
+            SessionInputReceipt {
+                digest: "prepared-digest".into(),
+                state: InputDeliveryState::Prepared,
+            },
+        ),
+    ];
+    let response = DaemonResponse::SessionInputReceipts {
+        receipts: receipts.clone(),
+    };
+    let wire = serde_json::to_vec(&response).unwrap();
+    let decoded: DaemonResponse = serde_json::from_slice(&wire).unwrap();
+    let DaemonResponse::SessionInputReceipts {
+        receipts: recovered,
+    } = decoded
+    else {
+        panic!("wrong receipt response")
+    };
+    assert_eq!(recovered, receipts);
+    let legacy: DaemonResponse = serde_json::from_value(serde_json::json!({
+        "kind":"write_ack","session_id":"old","input_seq":2,"deduplicated":true,"revision":1
+    }))
+    .unwrap();
+    let DaemonResponse::WriteAck(legacy) = legacy else {
+        panic!("wrong legacy receipt")
+    };
+    assert!(
+        legacy.confirmed_digest.is_none(),
+        "legacy ACK is not committed proof"
+    );
 }
 
 #[cfg(all(test, unix))]

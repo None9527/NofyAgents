@@ -12,7 +12,8 @@ use crate::{
     },
     types::{
         Bootstrap, CgroupConfig, ExecOutput, Invocation, NamespaceLimits, Result, SandboxError,
-        SandboxSpec, SessionSnapshot, SessionSummary, SingleProcessProfile, WriteAck,
+        SandboxSpec, SessionInputReceipt, SessionSnapshot, SessionSummary, SingleProcessProfile,
+        WriteAck,
     },
 };
 use nofy_fs::path::{FileIdentity, FileKind};
@@ -31,6 +32,41 @@ use std::{
 };
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
+
+fn decode_input_receipts(
+    receipts: Vec<(u64, SessionInputReceipt)>,
+) -> Result<BTreeMap<u64, SessionInputReceipt>> {
+    let count = receipts.len();
+    let map: BTreeMap<_, _> = receipts.into_iter().collect();
+    if map.len() != count || map.contains_key(&0) {
+        return Err(SandboxError::Unavailable(
+            "invalid duplicate or zero input receipt sequence".into(),
+        ));
+    }
+    Ok(map)
+}
+
+#[cfg(test)]
+#[test]
+fn duplicate_exact_receipt_wire_entries_are_rejected() {
+    use crate::types::InputDeliveryState;
+    let pending = SessionInputReceipt {
+        digest: "one".into(),
+        state: InputDeliveryState::Prepared,
+    };
+    let committed = SessionInputReceipt {
+        digest: "other".into(),
+        state: InputDeliveryState::Committed,
+    };
+    assert!(decode_input_receipts(vec![(7, pending.clone()), (7, committed)]).is_err());
+    assert!(decode_input_receipts(vec![(0, pending.clone())]).is_err());
+    assert_eq!(
+        decode_input_receipts(vec![(7, pending.clone())])
+            .unwrap()
+            .get(&7),
+        Some(&pending)
+    );
+}
 
 const MAX_HELPER_BYTES: u64 = 512 * 1024 * 1024;
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
@@ -370,6 +406,29 @@ struct ClientInner {
 /// Client for communicating with the resident `nofy-proc-daemon`.
 #[derive(Clone)]
 pub struct DaemonClient(Arc<ClientInner>);
+
+/// A start can be rejected before delivery or lose the acknowledgement
+/// after the daemon has created a live session. Never equate the two.
+#[derive(Debug)]
+pub struct SessionStartFailure {
+    pub error: SandboxError,
+    pub acknowledgement_unknown: bool,
+}
+impl SessionStartFailure {
+    fn rejected(error: SandboxError) -> Self {
+        Self {
+            error,
+            acknowledgement_unknown: false,
+        }
+    }
+    #[cfg(unix)]
+    fn unknown(error: SandboxError) -> Self {
+        Self {
+            error,
+            acknowledgement_unknown: true,
+        }
+    }
+}
 
 impl DaemonClient {
     /// Opens a lazy `DaemonClient` anchored to a Host `state_dir`.
@@ -719,7 +778,15 @@ impl DaemonClient {
     pub fn session_list_if_running_sync(&self) -> Result<Option<Vec<SessionSummary>>> {
         let mut stream = match self.try_connect_existing_sync() {
             Ok(s) => s,
-            Err(_) => return Ok(None),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(err) => return Err(fs_util::unavailable(err)),
         };
         write_frame_sync(&mut stream, &DaemonRequest::SessionList).map_err(fs_util::unavailable)?;
         match read_frame_sync(&mut stream).map_err(fs_util::unavailable)? {
@@ -746,7 +813,15 @@ impl DaemonClient {
     pub fn cleanup_ephemeral_if_running_sync(&self) -> Result<bool> {
         let mut stream = match self.try_connect_existing_sync() {
             Ok(s) => s,
-            Err(_) => return Ok(false),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Ok(false);
+            }
+            Err(err) => return Err(fs_util::unavailable(err)),
         };
         write_frame_sync(&mut stream, &DaemonRequest::CleanupEphemeral)
             .map_err(fs_util::unavailable)?;
@@ -1065,6 +1140,44 @@ impl DaemonClient {
         columns: u16,
         survive_host_restart: bool,
     ) -> Result<SessionSnapshot> {
+        self.session_start_observed(
+            session_id,
+            program,
+            arguments,
+            environment,
+            cwd,
+            sandbox,
+            limits,
+            timeout,
+            output_limit,
+            terminal,
+            rows,
+            columns,
+            survive_host_restart,
+        )
+        .await
+        .map_err(|failure| failure.error)
+    }
+
+    /// Starts a session while observing whether its acknowledgement was lost.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn session_start_observed(
+        &self,
+        session_id: String,
+        program: PathBuf,
+        arguments: Vec<String>,
+        environment: BTreeMap<String, String>,
+        cwd: PathBuf,
+        sandbox: Option<SandboxSpec>,
+        limits: NamespaceLimits,
+        timeout: Duration,
+        output_limit: usize,
+        terminal: bool,
+        rows: u16,
+        columns: u16,
+        survive_host_restart: bool,
+    ) -> std::result::Result<SessionSnapshot, SessionStartFailure> {
+        let expected_session = session_id.clone();
         let req = DaemonRequest::SessionStart {
             session_id,
             program,
@@ -1080,11 +1193,41 @@ impl DaemonClient {
             columns,
             survive_host_restart,
         };
-        match self.rpc(&req).await? {
-            DaemonResponse::Session(snapshot) => Ok(snapshot),
-            other => Err(SandboxError::Unavailable(format!(
-                "unexpected session_start response: {other:?}"
-            ))),
+        #[cfg(unix)]
+        {
+            let mut stream = self
+                .connect_or_spawn()
+                .await
+                .map_err(SessionStartFailure::rejected)?;
+            // Even a write/flush error may mean the daemon received the frame.
+            write_frame(&mut stream, &req)
+                .await
+                .map_err(|err| SessionStartFailure::unknown(fs_util::unavailable(err)))?;
+            let response: DaemonResponse = read_frame(&mut stream)
+                .await
+                .map_err(|err| SessionStartFailure::unknown(fs_util::unavailable(err)))?;
+            match response {
+                DaemonResponse::Session(snapshot) if snapshot.session_id == expected_session => {
+                    Ok(snapshot)
+                }
+                DaemonResponse::Error {
+                    error_kind,
+                    message,
+                } => Err(SessionStartFailure::rejected(DaemonResponse::into_error(
+                    error_kind, message,
+                ))),
+                _ => Err(SessionStartFailure::unknown(SandboxError::Unavailable(
+                    "unexpected session_start acknowledgement; exact session must be queried"
+                        .into(),
+                ))),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (req, expected_session);
+            Err(SessionStartFailure::rejected(SandboxError::Unavailable(
+                "isolation_unavailable: nofy-proc-daemon requires Unix Domain Sockets".into(),
+            )))
         }
     }
 
@@ -1120,6 +1263,8 @@ impl DaemonClient {
         bytes: Vec<u8>,
         eof: bool,
     ) -> Result<WriteAck> {
+        let digest =
+            fs_util::hash(&serde_json::to_vec(&(&bytes, eof)).map_err(fs_util::unavailable)?);
         let req = DaemonRequest::SessionWrite {
             session_id: session_id.into(),
             input_seq,
@@ -1127,7 +1272,16 @@ impl DaemonClient {
             eof,
         };
         match self.rpc(&req).await? {
-            DaemonResponse::WriteAck(ack) => Ok(ack),
+            DaemonResponse::WriteAck(ack)
+                if ack.session_id == session_id
+                    && ack.input_seq == input_seq
+                    && ack.confirmed_digest.as_deref() == Some(digest.as_str()) =>
+            {
+                Ok(ack)
+            }
+            DaemonResponse::WriteAck(_) => Err(SandboxError::Unavailable(
+                "input acknowledgement lacked exact committed delivery proof; do not resend".into(),
+            )),
             other => Err(SandboxError::Unavailable(format!(
                 "unexpected session_write response: {other:?}"
             ))),
@@ -1172,6 +1326,91 @@ impl DaemonClient {
         }
     }
 
+    pub async fn session_input_receipts(
+        &self,
+        session_id: &str,
+        input_seqs: Vec<u64>,
+    ) -> Result<BTreeMap<u64, SessionInputReceipt>> {
+        let req = DaemonRequest::SessionInputReceipts {
+            session_id: session_id.into(),
+            input_seqs,
+        };
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            self.verify_socket_path().map_err(fs_util::unavailable)?;
+            let mut stream = tokio::net::UnixStream::connect(self.socket_path())
+                .await
+                .map_err(fs_util::unavailable)?;
+            protocol::verify_peer_uid(stream.as_raw_fd()).map_err(fs_util::unavailable)?;
+            // A read-only reconciliation query must not start a replacement daemon.
+            write_frame(&mut stream, &req)
+                .await
+                .map_err(fs_util::unavailable)?;
+            match read_frame(&mut stream)
+                .await
+                .map_err(fs_util::unavailable)?
+            {
+                DaemonResponse::SessionInputReceipts { receipts } => {
+                    decode_input_receipts(receipts)
+                }
+                DaemonResponse::Error {
+                    error_kind,
+                    message,
+                } => Err(DaemonResponse::into_error(error_kind, message)),
+                _ => Err(SandboxError::Unavailable(
+                    "exact input receipt query unavailable".into(),
+                )),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = req;
+            Err(SandboxError::Unavailable(
+                "exact input receipt query unavailable on this platform".into(),
+            ))
+        }
+    }
+
+    /// Startup recovery asks only for unresolved sequences of this session.
+    /// Legacy daemon cannot provide the new proof; the caller keeps uncertainty.
+    #[cfg(unix)]
+    pub fn session_input_receipts_if_running_sync(
+        &self,
+        session_id: &str,
+        input_seqs: Vec<u64>,
+    ) -> Result<BTreeMap<u64, SessionInputReceipt>> {
+        let mut stream = self
+            .try_connect_existing_sync()
+            .map_err(fs_util::unavailable)?;
+        let req = DaemonRequest::SessionInputReceipts {
+            session_id: session_id.into(),
+            input_seqs,
+        };
+        write_frame_sync(&mut stream, &req).map_err(fs_util::unavailable)?;
+        match read_frame_sync(&mut stream).map_err(fs_util::unavailable)? {
+            DaemonResponse::SessionInputReceipts { receipts } => decode_input_receipts(receipts),
+            DaemonResponse::Error {
+                error_kind,
+                message,
+            } => Err(DaemonResponse::into_error(error_kind, message)),
+            _ => Err(SandboxError::Unavailable(
+                "exact input receipt query unavailable".into(),
+            )),
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub fn session_input_receipts_if_running_sync(
+        &self,
+        _session_id: &str,
+        _input_seqs: Vec<u64>,
+    ) -> Result<BTreeMap<u64, SessionInputReceipt>> {
+        Err(SandboxError::Unavailable(
+            "exact input receipt query unavailable on this platform".into(),
+        ))
+    }
+
     pub async fn session_list(&self) -> Result<Vec<SessionSummary>> {
         match self.rpc(&DaemonRequest::SessionList).await? {
             DaemonResponse::Sessions { sessions } => Ok(sessions),
@@ -1185,8 +1424,17 @@ impl DaemonClient {
     /// the daemon while leaving `survive_host_restart: true` PTYs running untouched.
     pub async fn cleanup_ephemeral(&self) -> Result<()> {
         #[cfg(unix)]
-        if self.try_connect_existing_sync().is_err() {
-            return Ok(());
+        match self.try_connect_existing_sync() {
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(err) => return Err(fs_util::unavailable(err)),
         }
         match self.rpc(&DaemonRequest::CleanupEphemeral).await? {
             DaemonResponse::Ok => Ok(()),

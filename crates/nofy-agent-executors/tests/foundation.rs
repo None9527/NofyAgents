@@ -903,3 +903,180 @@ async fn historical_scope_planner_selects_whole_prior_turns_under_pressure_witho
         "manual request must not force compaction again below pressure"
     );
 }
+
+#[tokio::test]
+async fn native_optional_compact_unsolicited_local_call_retains_history_without_execution() {
+    use nofy_agent_runtime::{
+        AgentBuilder, Components, RunInput, RunOutcome, StaticPrompt, ToolCall, ToolCatalog,
+        ToolEntry, durable::SqliteStore, events::RunEvent, model::ModelDispatch,
+        model::physical::PhysicalObservation, model_journal::ModelJournalBinding,
+    };
+    use nofy_tool::runtime::{Tool, ToolCallContext, ToolError};
+    use nofy_tool::types::ToolDescription;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct NeverExecute(Arc<AtomicUsize>);
+    impl Tool for NeverExecute {
+        type Args = Value;
+        type Output = Value;
+        fn id(&self) -> nofy_tool::protocol::ToolId {
+            nofy_tool::protocol::ToolId::new("never_execute").unwrap()
+        }
+        fn description(&self, _: &nofy_tool::runtime::ListToolsContext) -> ToolDescription {
+            let mut d = ToolDescription::new("never_execute", "must not be used by compaction");
+            d.arguments_schema = Some(json!({"type":"object"}));
+            d
+        }
+        async fn run(&self, _: ToolCallContext, _: Value) -> Result<Value, ToolError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(json!("unexpected execution"))
+        }
+    }
+
+    #[derive(Default)]
+    struct ModelProbe {
+        main: AtomicUsize,
+        compactions: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl Model for ModelProbe {
+        fn tracks_dispatch(&self) -> bool {
+            true
+        }
+        fn supports_deferred_accounting(&self) -> bool {
+            true
+        }
+        fn supports_confirmed_length_discard(&self) -> bool {
+            true
+        }
+        async fn complete(
+            &self,
+            request: ModelRequest,
+            ctx: &RunContext,
+        ) -> Result<ModelResponse, Error> {
+            let dispatch = ctx.capabilities.get::<ModelDispatch>().unwrap();
+            let sent = dispatch
+                .before_physical_send("a".repeat(64), "b".repeat(64))
+                .await?;
+            sent.observe(PhysicalObservation::Usage {
+                input_tokens: 7,
+                output_tokens: 3,
+            })
+            .await?;
+            if request.tools.is_empty() {
+                self.compactions.fetch_add(1, Ordering::SeqCst);
+                return Ok(ModelResponse {
+                    output: "malformed summary should not be retained".into(),
+                    tool_calls: vec![ToolCall {
+                        id: "unsolicited-summary-call".into(),
+                        name: "never_execute".into(),
+                        arguments: json!({}),
+                    }],
+                    input_tokens: 7,
+                    output_tokens: 3,
+                    ..Default::default()
+                });
+            }
+            let n = self.main.fetch_add(1, Ordering::SeqCst);
+            if n > 0 {
+                assert!(
+                    request.messages.iter().any(|m| matches!(
+                        m, Message::Assistant { content, tool_calls } if tool_calls.is_empty()
+                            && content.contains("retained-original-proof")
+                    )),
+                    "original history must reach main after optional malformed compact"
+                );
+            }
+            Ok(ModelResponse {
+                output: if n == 0 {
+                    "retained-original-proof ".repeat(150)
+                } else {
+                    "done".into()
+                },
+                input_tokens: 7,
+                output_tokens: 3,
+                ..Default::default()
+            })
+        }
+    }
+
+    let model = Arc::new(ModelProbe::default());
+    let effects = Arc::new(AtomicUsize::new(0));
+    let mut components = Components::default();
+    components.models.insert("model".into(), model.clone());
+    components
+        .prompts
+        .insert("prompt".into(), Arc::new(StaticPrompt("system".into())));
+    let mut catalog = ToolCatalog::new();
+    catalog
+        .insert(ToolEntry::typed(NeverExecute(effects.clone())))
+        .unwrap();
+    components.tool_packs.insert("tools".into(), catalog);
+    let ModuleInstance::ContextPolicy(policy) = ContextPolicyFactory::new(Arc::new(Trusted)).build(
+        &json!({"native_policy":"indexed_compaction_v2","model":true,"active_projection":true,
+            "indexed_projection":true,"historical_scopes":true,
+            "parameters":{"mode":"tail_keep","context_window":262144,"threshold_percent":75,
+                 "keep_turns":1,"manual_prefix":"/compact","summary_prompt":"Preserve facts","model_settings":{}}}),
+        &BTreeMap::from([("model".into(),ModuleInstance::Model(model.clone()))])
+    ).unwrap() else { panic!("native policy") };
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(SqliteStore::open(&dir.path().join("optional.sqlite")).unwrap());
+    let runtime = AgentBuilder::new("compact-local-defect")
+        .model("model")
+        .prompt("prompt")
+        .tools("tools")
+        .compile(&components)
+        .unwrap()
+        .with_context_policy("compact-native", policy)
+        .unwrap()
+        .with_binding("journal", Arc::new(ModelJournalBinding))
+        .with_checkpointer(store);
+    assert!(matches!(
+        runtime
+            .invoke(
+                RunInput::new("collect evidence"),
+                RunContext::new("thread", "r1")
+            )
+            .await
+            .unwrap(),
+        RunOutcome::Completed { .. }
+    ));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(128);
+    let RunOutcome::Completed { output, state } = runtime
+        .stream(
+            RunInput::new("/compact follow through"),
+            RunContext::new("thread", "r2"),
+            tx,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("optional semantic failure should preserve the original")
+    };
+    assert_eq!(output, "done");
+    assert_eq!(model.main.load(Ordering::SeqCst), 2);
+    assert_eq!(model.compactions.load(Ordering::SeqCst), 1);
+    assert_eq!(effects.load(Ordering::SeqCst), 0);
+    assert!(state.historical_context_scopes.is_empty());
+    assert!(!state.messages.iter().any(
+        |msg| matches!(msg, Message::Tool { call_id,.. } if call_id == "unsolicited-summary-call")
+    ));
+    let mut usage = vec![];
+    while let Some(event) = rx.recv().await {
+        if let RunEvent::ModelUsage {
+            input_tokens,
+            output_tokens,
+            info,
+        } = event
+            && info.provider["purpose"] == "context_compaction"
+        {
+            assert_eq!(
+                info.provider["diagnostic"]["reason"],
+                "unsolicited_tool_calls"
+            );
+            assert_eq!(info.provider["diagnostic"]["retained_original"], true);
+            usage.push((input_tokens, output_tokens));
+        }
+    }
+    assert_eq!(usage, vec![(7, 3)]);
+}

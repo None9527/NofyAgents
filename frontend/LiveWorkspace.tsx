@@ -29,6 +29,7 @@ import {
   NofydError,
   createEmptyRunProjection,
   mergeWorkPages,
+  newOperationKey,
   reduceRunEvent,
   type ApprovalScope,
   type ConnectionConfig,
@@ -36,7 +37,8 @@ import {
   type LiveRunProjection,
   type ModelRetryItem,
   type PendingApprovalItem,
-  type RunInputKind,
+  type RunInputRequest,
+  type SessionSendInput,
   type RunRecoveryView,
   type SessionState,
   type SessionTurn,
@@ -52,6 +54,10 @@ interface LocalUtterance {
   at: number
   status?: 'sending' | 'pending' | 'claimed' | 'delivered' | 'rejected' | 'unconfirmed'
 }
+
+type PendingSubmit =
+  | { kind: 'input'; runId: string; sessionId: string; payload: RunInputRequest }
+  | { kind: 'turn'; payload: SessionSendInput }
 
 interface LiveWorkspaceProps {
   config: ConnectionConfig
@@ -154,6 +160,7 @@ export function LiveWorkspace({
   const activeSessionIdRef = useRef(activeSessionId)
   const activeRunIdRef = useRef(activeRunId)
   const includeArchivedRef = useRef(includeArchivedCache)
+  const pendingSubmitsRef = useRef<Record<string, PendingSubmit>>({})
 
   sessionsRef.current = sessions
   activeSessionIdRef.current = activeSessionId
@@ -206,12 +213,14 @@ export function LiveWorkspace({
         .filter(s => s.busy || s.active_run_id)
         .slice(0, 6)
       const pendingSet = new Set<string>()
+      const knownSet = new Set<string>()
       await Promise.all(
         candidates.map(async s => {
           const runId = s.active_run_id || s.root_run_id
           if (!runId) return
           try {
             const rec = await client.inspectRunRecovery(runId)
+            if (rec.complete !== false) knownSet.add(s.session_id)
             if (rec.approvals.length > 0 || rec.human_gates.length > 0 || rec.model_retry) {
               pendingSet.add(s.session_id)
             }
@@ -220,7 +229,13 @@ export function LiveWorkspace({
           }
         }),
       )
-      setPendingDecisionSessions(pendingSet)
+      setPendingDecisionSessions(old => {
+        const confirmed = new Set(pendingSet)
+        // The background query is deliberately bounded; retain last-known
+        // attention for candidates whose recovery could not be observed.
+        for (const id of old) if (list.sessions.some(s => s.session_id === id && (s.busy || s.active_run_id)) && !knownSet.has(id)) confirmed.add(id)
+        return confirmed
+      })
     },
     [client],
   )
@@ -246,18 +261,24 @@ export function LiveWorkspace({
 
         if (latestRun) {
           setActiveRunId(prev => (prev === latestRun ? prev : latestRun))
+          setActiveRecovery(old => old?.run_id === latestRun ? old : null)
           const [rec, runWorkPage] = await Promise.all([
-            client.inspectRunRecovery(latestRun).catch(() => null),
+            client.inspectRunRecovery(latestRun).catch(() => undefined),
             client.listRunWork(latestRun, { limit: 64 }).catch(() => null),
           ])
           if (activeSessionIdRef.current !== sessionId) return
           setWorkNodes(mergeWorkPages(runWorkPage, sessionWorkPage))
+          if (rec === undefined) {
+            setActiveRecovery(old => old?.run_id === latestRun ? { ...old, complete: false } : null)
+            setNotice({ text: '当前恢复状态暂时无法确认，保留上次已知待处理事项。' })
+            return
+          }
           setActiveRecovery(rec)
           setPendingDecisionSessions(old => {
             const next = new Set(old)
             if (rec && (rec.approvals.length > 0 || rec.human_gates.length > 0 || rec.model_retry)) {
               next.add(sessionId)
-            } else {
+            } else if (rec?.complete !== false) {
               next.delete(sessionId)
             }
             return next
@@ -292,8 +313,13 @@ export function LiveWorkspace({
         wsStream = client.streamWorkspaceChanges({
           onStatus: status => {
             if (cancelled) return
-            if (status === 'open') setConnStatus('connected')
-            else if (status === 'reconnecting') setConnStatus('reconnecting')
+            if (status === 'open') {
+              setConnStatus('connected')
+              setConnError('')
+              void refreshSessions().catch(() => {})
+              if (activeSessionIdRef.current) void refreshActiveDetails(activeSessionIdRef.current, activeRunIdRef.current || undefined)
+            } else if (status === 'reconnecting') setConnStatus('reconnecting')
+            else if (status === 'closed') setConnStatus('error')
           },
           onChange: change => {
             if (cancelled) return
@@ -310,6 +336,7 @@ export function LiveWorkspace({
           onError: err => {
             if (cancelled) return
             setConnError(err.message)
+            if (err.status === 401 || err.status === 403) setConnStatus('error')
           },
         })
       } catch (err) {
@@ -357,17 +384,22 @@ export function LiveWorkspace({
       .inspectRunResult(activeRunId)
       .then(result => {
         if (cancelled) return
-        if (result.outcome?.kind === 'completed' && result.outcome.output) {
-          setProjection(prev => {
-            if (!prev || prev.runId !== activeRunId || prev.eventsCount > 0 || prev.text) return prev
-            return {
-              ...prev,
-              phase: 'completed',
-              text: result.outcome!.kind === 'completed' ? result.outcome!.output : '',
-              committedText: result.outcome!.kind === 'completed' ? result.outcome!.output : '',
-            }
-          })
-        }
+        setProjection(prev => {
+          if (!prev || prev.runId !== activeRunId || prev.eventsCount > 0 || prev.text) return prev
+          const status = result.status || (result.outcome?.kind === 'completed' ? result.outcome.status : result.outcome?.kind)
+          if (!status || !['completed','paused','cancelled','budget_exceeded','failed','refused','truncated'].includes(status)) return prev
+          const output = result.outcome?.kind === 'completed' ? result.outcome.output : ''
+          return {
+            ...prev,
+            phase: status === 'refused' || status === 'truncated' ? 'failed' : status as LiveRunProjection['phase'],
+            terminalStatus: status as LiveRunProjection['terminalStatus'],
+            terminalReason: result.model_failure || result.error ||
+              (result.outcome?.kind === 'paused' ? result.outcome.reason :
+                result.outcome?.kind === 'completed' ? result.outcome.refusal || result.outcome.stop_reason : null),
+            text: output,
+            committedText: output,
+          }
+        })
       })
       .catch(() => {})
 
@@ -433,7 +465,7 @@ export function LiveWorkspace({
               const next = new Set(old)
               if (rec.approvals.length > 0 || rec.human_gates.length > 0 || rec.model_retry) {
                 next.add(activeSessionId)
-              } else {
+              } else if (rec.complete !== false) {
                 next.delete(activeSessionId)
               }
               return next
@@ -575,62 +607,104 @@ export function LiveWorkspace({
     }
     setSending(true)
     setNotice(null)
-    const idempotencyKey = `web-${crypto.randomUUID()}`
+    const existing = pendingSubmitsRef.current[draftKey]
+    const idempotencyKey = existing?.payload.idempotency_key || newOperationKey()
+    const intent: PendingSubmit = existing ?? (
+      activeSessionId && isRunning && activeRunId
+        ? { kind: 'input', runId: activeRunId, sessionId: activeSessionId,
+            payload: { kind: inflightMode, text, idempotency_key: idempotencyKey } }
+        : { kind: 'turn', payload: {
+            // Caller chooses a stable session identity so a lost first
+            // acknowledgment can be inspected without searching by text.
+            session_id: activeSessionId || 'sess-' + idempotencyKey,
+            text,
+            system: activeSessionId ? undefined : config.system,
+            program: activeSessionId ? undefined : config.program,
+            approval_mode: activeSessionId ? undefined : config.approvalMode,
+            expected_revision: activeSession?.session_revision,
+            idempotency_key: idempotencyKey,
+          } }
+    )
+    pendingSubmitsRef.current[draftKey] = intent
 
     try {
-      // In-flight steer / follow_up when active run is running.
-      if (activeSessionId && isRunning && activeRunId) {
-        const kind: RunInputKind = inflightMode
-        const delivery = await client.sendRunInput(activeRunId, {
-          kind,
-          text,
-          idempotency_key: idempotencyKey,
-        })
-        setDrafts(old => ({ ...old, [draftKey]: '' }))
+      // A user can request another attempt by submitting again. Always inspect
+      // the original receipt first, and only use the exact same payload/key
+      // when the read says no receipt exists. Never adopt a later active run.
+      if (existing && existing.payload.text !== text) {
+        setNotice({ text: '上次发送尚未确认。请先恢复原草稿并核实这次提交，再发送新的内容。' })
+        return
+      }
+      if (intent.kind === 'input') {
+        const delivery = existing
+          ? await client.inspectInputReceipt(intent.runId, idempotencyKey).catch(error => {
+              if (error instanceof NofydError && error.status === 404) {
+                return client.sendRunInput(intent.runId, intent.payload)
+              }
+              throw error
+            })
+          : await client.sendRunInput(intent.runId, intent.payload)
+        if (delivery.envelope.input_id !== idempotencyKey) {
+          throw new NofydError('输入回执身份不匹配', 0, 'result_unconfirmed')
+        }
+        if (delivery.status === 'rejected') {
+          delete pendingSubmitsRef.current[draftKey]
+          setNotice({ text: delivery.reason || '输入未被接纳，原草稿保留。' })
+          return
+        }
+        delete pendingSubmitsRef.current[draftKey]
+        setDrafts(old => old[draftKey]?.trim() === text ? { ...old, [draftKey]: '' } : old)
         setUtterancesBySession(old => ({
           ...old,
-          [activeSessionId]: [
-            ...(old[activeSessionId] || []),
+          [intent.sessionId]: [
+            ...(old[intent.sessionId] || []).filter(item => item.id !== idempotencyKey),
             {
               id: delivery.envelope.input_id || idempotencyKey,
-              runId: activeRunId,
-              kind: inflightMode,
+              runId: intent.runId,
+              kind: intent.payload.kind === 'steer' ? 'steer' : 'follow_up',
               text,
               at: Date.now(),
               status: delivery.status,
             },
           ],
         }))
-        setNotice({
-          text: inflightMode === 'steer' ? '已补充到当前推进，等待生效' : '已排入下一步处理',
-        })
+        setNotice({ text: delivery.status === 'delivered' ? '输入已送达' : '输入已接纳，等待生效' })
         return
       }
 
-      // New session OR new turn on idle session.
-      const receipt = await client.sendSession({
-        session_id: activeSessionId || undefined,
-        text,
-        system: activeSessionId ? undefined : config.system,
-        program: activeSessionId ? undefined : config.program,
-        approval_mode: activeSessionId ? undefined : config.approvalMode,
-        expected_revision: activeSession?.session_revision,
-        idempotency_key: idempotencyKey,
-      })
-
+      const receipt = existing
+        ? await client.inspectSessionCommand(intent.payload.session_id!, idempotencyKey).catch(error => {
+            if (error instanceof NofydError && error.status === 404) {
+              return client.sendSession(intent.payload)
+            }
+            throw error
+          })
+        : await client.sendSession(intent.payload)
+      if (receipt.command_id !== idempotencyKey || receipt.session_id !== intent.payload.session_id) {
+        throw new NofydError('会话回执身份不匹配', 0, 'result_unconfirmed')
+      }
+      if (receipt.phase === 'rejected') {
+        delete pendingSubmitsRef.current[draftKey]
+        setNotice({ text: typeof receipt.error === 'string' ? receipt.error : receipt.error?.message || '会话请求被拒绝，原草稿保留。' })
+        return
+      }
+      if (!['prepared', 'accepted', 'applied', 'completed'].includes(receipt.phase)) {
+        throw new NofydError('会话回执状态尚未确认', 0, 'result_unconfirmed')
+      }
       const targetSessionId = receipt.session_id
-      setDrafts(old => ({ ...old, [draftKey]: '' }))
+      delete pendingSubmitsRef.current[draftKey]
+      setDrafts(old => old[draftKey]?.trim() === text ? { ...old, [draftKey]: '' } : old)
       setUtterancesBySession(old => ({
         ...old,
         [targetSessionId]: [
-          ...(old[targetSessionId] || []),
+          ...(old[targetSessionId] || []).filter(item => item.id !== idempotencyKey),
           {
             id: idempotencyKey,
             runId: receipt.run_id || undefined,
             kind: 'turn',
             text,
             at: Date.now(),
-            status: 'delivered',
+            status: receipt.phase === 'prepared' ? 'pending' : 'delivered',
           },
         ],
       }))
@@ -642,27 +716,38 @@ export function LiveWorkspace({
             : [receipt.session!, ...old]
         })
       }
-      setActiveSessionId(targetSessionId)
-      if (receipt.run_id) {
-        setActiveRunId(receipt.run_id)
+      if (receipt.phase !== 'prepared') {
+        setActiveSessionId(targetSessionId)
+        if (receipt.run_id) setActiveRunId(receipt.run_id)
+      } else {
+        // Still prepared, not delivered: retain the original identity for
+        // subsequent observation even if no run/session is visible yet.
+        pendingSubmitsRef.current[draftKey] = intent
+        setDrafts(old => ({ ...old, [draftKey]: text }))
+        setNotice({ text: '会话请求已准备，等待回执确认。' })
       }
       nearBottomRef.current = true
       void refreshSessions().catch(() => {})
     } catch (error) {
       if (error instanceof NofydError) {
-        if (error.code === 'conflict') {
-          setNotice({ text: '会话已被后台更新，已为你刷新状态；原草稿保留在输入框中，确认后可再次发送。' })
+        if (error.code === 'result_unconfirmed' || error.code === 'busy' || error.code === 'unavailable' ||
+            (existing && error.status !== 404 && !error.details?.receipt)) {
+          setNotice({ text: '服务端尚未确认这次提交，请保留草稿。再次发送将先检查原回执，不会新建重复请求。' })
           void refreshSessions().catch(() => {})
-        } else if (error.code === 'result_unconfirmed') {
-          setNotice({ text: '服务端尚未确认这次提交是否落盘，请勿立即重复发送，先核实最新状态。' })
-          void refreshSessions().catch(() => {})
-        } else if (error.status === 401 || error.status === 403 || error.code === 'network_or_cors') {
-          setNotice({ text: error.message, action: 'settings' })
         } else {
-          setNotice({ text: error.message })
+          delete pendingSubmitsRef.current[draftKey]
+          if (error.code === 'conflict') {
+            setNotice({ text: '会话已被后台更新，已为你刷新状态；原草稿保留在输入框中，确认后可再次发送。' })
+            void refreshSessions().catch(() => {})
+          } else if (error.status === 401 || error.status === 403 || error.code === 'network_or_cors') {
+            setNotice({ text: error.message, action: 'settings' })
+          } else {
+            setNotice({ text: error.message })
+          }
         }
       } else {
-        setNotice({ text: error instanceof Error ? error.message : '发送失败，草稿已保留' })
+        // Unknown observation failure must not silently create a new write.
+        setNotice({ text: '发送结果尚未确认，原草稿与请求身份已保留。' })
       }
     } finally {
       setSending(false)

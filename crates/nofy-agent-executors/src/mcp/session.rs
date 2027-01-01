@@ -92,6 +92,7 @@ impl Session {
                 None,
                 context,
                 limit,
+                None,
             )
             .await?;
         let server = if result.get("protocolVersion").and_then(Value::as_str) != Some(PROTOCOL)
@@ -258,7 +259,28 @@ impl Session {
             state.session.clone()
         };
         let (value, _) = self
-            .exchange(method, params, session, context, limit)
+            .exchange(method, params, session, context, limit, None)
+            .await?;
+        Ok(value)
+    }
+
+    /// Only actual tools/call delivery is monitored; initialize/catalog and
+    /// request construction may fail without crossing the business boundary.
+    pub(super) async fn call_tool(
+        &self,
+        params: Value,
+        context: &ToolCallContext,
+        limit: usize,
+        attempt: &crate::http::RemoteAttempt,
+    ) -> Result<Value, ToolError> {
+        self.ensure_initialized(context, limit).await?;
+        let session = {
+            let mut state = self.state.lock().await;
+            state.close_context = Some(context.clone());
+            state.session.clone()
+        };
+        let (value, _) = self
+            .exchange("tools/call", params, session, context, limit, Some(attempt))
             .await?;
         Ok(value)
     }
@@ -270,6 +292,7 @@ impl Session {
         session_override: Option<String>,
         context: &ToolCallContext,
         limit: usize,
+        attempt: Option<&crate::http::RemoteAttempt>,
     ) -> Result<(Value, Option<String>), ToolError> {
         if let Some(channel) = self.connection.channel() {
             let _stdio = self.stdio_io.lock().await;
@@ -297,6 +320,9 @@ impl Session {
                 pending: method != "initialize",
             };
             let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+            if let Some(attempt) = attempt {
+                attempt.sending();
+            }
             channel.send(&message).await?;
             let mut received = 0usize;
             loop {
@@ -336,7 +362,7 @@ impl Session {
         let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         let mut response = match self
             .connection
-            .post(&message, active_session.as_deref(), context)
+            .post(&message, active_session.as_deref(), context, attempt)
             .await
         {
             Ok(response) => response,
@@ -545,7 +571,9 @@ impl Session {
                     "mcp_rpc_error",
                     format!("MCP server reported protocol error {}", error["code"]),
                 )
-                .with_details(error.clone()))))
+                .with_details(
+                    json!({"code":"mcp_rpc_error", "remote_error":error}),
+                ))))
             }
             _ => Err(protocol(
                 "MCP response requires one object result or valid error",

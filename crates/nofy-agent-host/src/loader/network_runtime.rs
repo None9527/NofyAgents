@@ -147,6 +147,7 @@ pub(crate) struct NetworkOwner {
     scheduler: NativeScheduler,
     local: LocalBinding,
     alive: AtomicBool,
+    degraded: AtomicBool,
     heartbeat_stop: CancellationToken,
 }
 impl NetworkOwner {
@@ -173,6 +174,7 @@ impl NetworkOwner {
         };
         // Acquire the database generation before any Host performs durable
         // execution. A copied catalog cannot obtain a second active scheduler.
+        let issued_after = tokio::time::Instant::now();
         let (core, scheduler) = base.activate_scheduler(TTL).await?;
         let authority = core.authority_identity().to_owned();
         let initialized = tokio::task::spawn_blocking(move || -> Result<LocalBinding> {
@@ -193,20 +195,62 @@ impl NetworkOwner {
             scheduler,
             local,
             alive: AtomicBool::new(true),
+            degraded: AtomicBool::new(false),
             heartbeat_stop: CancellationToken::new(),
         });
         let weak = Arc::downgrade(&owner);
         let stop = owner.heartbeat_stop.clone();
         tokio::spawn(async move {
+            let mut confirmed_after = issued_after;
+            let mut delay = Duration::from_secs(8);
             loop {
-                tokio::select! {_ = stop.cancelled()=>break,_ = tokio::time::sleep(Duration::from_secs(8))=>{}}
-                let Some(owner) = weak.upgrade() else {
-                    break;
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = tokio::time::sleep(delay) => {}
+                }
+                let Some(owner) = weak.upgrade() else { break };
+                let attempt_started = tokio::time::Instant::now();
+                // Use the start of the last *confirmed* renewal as a
+                // conservative lower bound on the lease's expiry. No
+                // unconfirmed acknowledgement may extend that window.
+                let safe_deadline = confirmed_after + TTL;
+                let renewed = if attempt_started >= safe_deadline {
+                    None
+                } else {
+                    tokio::select! {
+                        _ = stop.cancelled() => break,
+                        result = tokio::time::timeout_at(safe_deadline, owner.scheduler.renew()) => result.ok()
+                    }
                 };
-                if owner.scheduler.renew().await.is_err() {
-                    owner.alive.store(false, Ordering::Release);
-                    owner.heartbeat_stop.cancel();
-                    break;
+                match renewed {
+                    Some(Ok(())) => {
+                        confirmed_after = attempt_started;
+                        owner.degraded.store(false, Ordering::Release);
+                        delay = Duration::from_secs(8);
+                    }
+                    Some(Err(error)) if heartbeat_can_recover(&error) => {
+                        // Temporarily pause new admission while attempting
+                        // to renew the *same* proof. Existing storage
+                        // writes still require independent DB fence checks.
+                        if !owner.degraded.swap(true, Ordering::AcqRel) {
+                            eprintln!(
+                                "native scheduler renewal unconfirmed; admission paused: {error}"
+                            );
+                        }
+                        delay = Duration::from_secs(1);
+                    }
+                    failure => {
+                        if let Some(Err(error)) = failure {
+                            eprintln!("native scheduler renewal cannot continue: {error}");
+                        } else {
+                            eprintln!(
+                                "native scheduler renewal proof expired or cannot be confirmed"
+                            );
+                        }
+                        owner.alive.store(false, Ordering::Release);
+                        owner.heartbeat_stop.cancel();
+                        break;
+                    }
                 }
             }
         });
@@ -214,6 +258,9 @@ impl NetworkOwner {
         Ok(owner)
     }
     pub(crate) fn healthy(&self) -> bool {
+        self.alive.load(Ordering::Acquire) && !self.degraded.load(Ordering::Acquire)
+    }
+    pub(crate) fn can_recover(&self) -> bool {
         self.alive.load(Ordering::Acquire)
     }
     pub(crate) async fn close(&self) -> Result<()> {
@@ -223,6 +270,12 @@ impl NetworkOwner {
         Ok(())
     }
 }
+fn heartbeat_can_recover(error: &nofy_agent_runtime::Error) -> bool {
+    use nofy_agent_runtime::{Error, StorageFailureKind};
+    error.transient_storage_failure()
+        || matches!(error, Error::Storage(failure) if failure.kind == StorageFailureKind::CommitUnknown)
+}
+
 impl Drop for NetworkOwner {
     fn drop(&mut self) {
         self.heartbeat_stop.cancel();
@@ -392,5 +445,26 @@ impl NetworkOwner {
             .await
             .map_err(storage::unavailable)??;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_error_tests {
+    use super::*;
+    use nofy_agent_runtime::{StorageFailure, StorageFailureKind as Kind, StoragePhase};
+    #[test]
+    fn only_same_proof_transient_or_missing_ack_is_eligible_for_renewal() {
+        for (kind, expected) in [
+            (Kind::Busy, true),
+            (Kind::Unavailable, true),
+            (Kind::CommitUnknown, true),
+            (Kind::Fault, false),
+            (Kind::FenceLost, false),
+            (Kind::Conflict, false),
+        ] {
+            let fault =
+                StorageFailure::new(kind, StoragePhase::Operation, "network", "fixture").into();
+            assert_eq!(heartbeat_can_recover(&fault), expected);
+        }
     }
 }

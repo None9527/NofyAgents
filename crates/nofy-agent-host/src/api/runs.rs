@@ -230,15 +230,28 @@ pub(crate) async fn start_run_in_process(
             "scope=attached is only supported in-process inside a parent run tree".into(),
         )),
         RunScope::Standalone => {
-            let (system_name, release, program, compiled) =
-                releases::resolve_run_target(host, input.system, input.release, input.program)
-                    .await?;
             let run_id = match input.run_id {
                 Some(id) => id,
                 None => match &input.idempotency_key {
                     Some(key) => deterministic_id("run", "nofy.run.start.id/v1", key)?,
                     None => format!("run-{}", uuid::Uuid::now_v7()),
                 },
+            };
+            // Resolve omitted selectors against the original durable request,
+            // not whichever release is active during an acknowledged replay.
+            let prior = host.runtime_queries().managed_run(&run_id).await?;
+            let (system_name, release, program, compiled) = if let Some(old) = &prior {
+                (
+                    input.system.unwrap_or_else(|| old.request.system.clone()),
+                    input.release.unwrap_or_else(|| old.request.release.clone()),
+                    input.program.unwrap_or_else(|| old.request.program.clone()),
+                    None,
+                )
+            } else {
+                let (system, release, program, compiled) =
+                    releases::resolve_run_target(host, input.system, input.release, input.program)
+                        .await?;
+                (system, release, program, Some(compiled))
             };
             let thread_id = input
                 .thread_id
@@ -256,7 +269,7 @@ pub(crate) async fn start_run_in_process(
                 input: message,
                 parameters,
             };
-            if let Some(old) = host.runtime_queries().managed_run(&request.run_id).await? {
+            if let Some(old) = prior {
                 if content_digest(&old.request)? != content_digest(&request)? {
                     return Err(HostError::Control(ControlError::CommandConflict));
                 }
@@ -274,6 +287,8 @@ pub(crate) async fn start_run_in_process(
                     "run": old,
                 }));
             }
+            let compiled = compiled
+                .ok_or_else(|| HostError::Unavailable("missing prepared run target".into()))?;
             let _admitted = host
                 .admit(extension::AdmissionTarget::Program(
                     compiled.program(&program)?,
@@ -794,6 +809,7 @@ async fn inspect_run_inner<A: RuntimeAuthority>(
             };
 
             let root_record = store.execution_record(&root_id).await?;
+            let mut recovery_issues = Vec::new();
             let model_retry = if root_record.as_ref().is_some_and(|r| r.snapshot.is_agent()) {
                 match supervisor.root_model_retry_ticket(&root_id).await {
                     Ok(Some(ticket)) => {
@@ -803,7 +819,11 @@ async fn inspect_run_inner<A: RuntimeAuthority>(
                             "ticket": ticket,
                         }))
                     }
-                    Ok(None) | Err(nofy_agent_runtime::Error::Checkpoint(_)) => None,
+                    Ok(None) => None,
+                    Err(nofy_agent_runtime::Error::Checkpoint(message)) => {
+                        recovery_issues.push(json!({"target_run_id":root_id,"part":"model_retry","code":"runtime_conflict","message":message}));
+                        None
+                    }
                     Err(err) => return Err(err.into()),
                 }
             } else {
@@ -819,7 +839,9 @@ async fn inspect_run_inner<A: RuntimeAuthority>(
                     .await
                 {
                     Ok(targets) => model_reconciliation.extend(targets),
-                    Err(nofy_agent_runtime::Error::Checkpoint(_)) => {}
+                    Err(nofy_agent_runtime::Error::Checkpoint(message)) => {
+                        recovery_issues.push(json!({"target_run_id":root_id,"part":"model_reconciliation","code":"runtime_conflict","message":message}));
+                    }
                     Err(err) => return Err(err.into()),
                 }
             }
@@ -830,7 +852,9 @@ async fn inspect_run_inner<A: RuntimeAuthority>(
                         .await
                     {
                         Ok(targets) => model_reconciliation.extend(targets),
-                        Err(nofy_agent_runtime::Error::Checkpoint(_)) => {}
+                        Err(nofy_agent_runtime::Error::Checkpoint(message)) => {
+                            recovery_issues.push(json!({"target_run_id":child.run_id,"part":"model_reconciliation","code":"runtime_conflict","message":message}));
+                        }
                         Err(err) => return Err(err.into()),
                     }
                 }
@@ -845,6 +869,10 @@ async fn inspect_run_inner<A: RuntimeAuthority>(
                 "approvals": approvals,
                 "human_gates": human_gates,
                 "model_retry": model_retry,
+                // Keep valid approval/tool/other target evidence. An absent
+                // or stale checkpoint is not proof of zero recovery debt.
+                "complete": recovery_issues.is_empty(),
+                "issues": recovery_issues,
                 "reconciliation": {
                     "root_tool": root_tool,
                     "children": child_recovery,
@@ -1991,9 +2019,9 @@ fn build_run_stream(
                         continue;
                     }
                     for event in events {
-                        after = event.cursor;
                         match serde_json::to_string(&event) {
                             Ok(data) => {
+                                after = event.cursor;
                                 yield Ok::<_, Infallible>(
                                     Event::default()
                                         .id(after.to_string())
@@ -2001,16 +2029,31 @@ fn build_run_stream(
                                         .data(data),
                                 );
                             }
-                            Err(_) => return,
+                            Err(_) => {
+                                yield Ok(Event::default().event("error").data(json!({
+                                    "error":{"code":"unavailable","message":"committed event could not be serialized","details":{"origin":"observer_stream","reason":"history_encoding","last_cursor":after.to_string()}}
+                                }).to_string()));
+                                return;
+                            }
                         }
                     }
                 }
                 Err(error) => {
-                    yield Ok(
-                        Event::default()
-                            .event("error")
-                            .data(json!({ "message": error.to_string() }).to_string()),
-                    );
+                    // Reuse the canonical Host error projection (typed storage,
+                    // conflicts etc.) without confusing observation with run execution.
+                    let response = HostError::from(error).into_response();
+                    let mut diagnostic = match axum::body::to_bytes(response.into_body(), 64 * 1024).await {
+                        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).ok(),
+                        Err(_) => None,
+                    }.unwrap_or_else(|| json!({"error":{"code":"unavailable","message":"committed event history could not be read"}}));
+                    if let Some(err) = diagnostic.get_mut("error").and_then(Value::as_object_mut) {
+                        let detail = err.entry("details").or_insert_with(|| json!({}));
+                        if let Some(detail) = detail.as_object_mut() {
+                            detail.insert("origin".into(), json!("observer_stream"));
+                            detail.insert("last_cursor".into(), json!(after.to_string()));
+                        }
+                    }
+                    yield Ok(Event::default().event("error").data(diagnostic.to_string()));
                     return;
                 }
             }

@@ -260,6 +260,100 @@ async fn settled_failure_requires_exact_explicit_idempotent_command_and_keeps_co
 }
 
 #[tokio::test]
+async fn invalid_sdk_tool_identity_is_a_settled_failure_and_retryable_by_exact_command() {
+    struct InvalidThenValid {
+        calls: Arc<AtomicUsize>,
+        duplicate: bool,
+    }
+    #[async_trait::async_trait]
+    impl Model for InvalidThenValid {
+        async fn request_bound(
+            &self,
+            _: &ModelRequest,
+            _: &RunContext,
+        ) -> Result<model::ModelRequestBound, Error> {
+            Ok(model::ModelRequestBound {
+                max_calls: 1,
+                max_input_tokens: Some(10),
+                max_output_tokens: Some(5),
+            })
+        }
+        async fn complete(&self, _: ModelRequest, _: &RunContext) -> Result<ModelResponse, Error> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                let id = if self.duplicate { "same" } else { "" };
+                let call = ToolCall {
+                    id: id.into(),
+                    name: "never-dispatched".into(),
+                    arguments: json!({}),
+                };
+                Ok(ModelResponse {
+                    tool_calls: if self.duplicate {
+                        vec![call.clone(), call]
+                    } else {
+                        vec![call]
+                    },
+                    input_tokens: 3,
+                    output_tokens: 2,
+                    ..Default::default()
+                })
+            } else {
+                Ok(ModelResponse {
+                    output: "recovered".into(),
+                    input_tokens: 3,
+                    output_tokens: 2,
+                    ..Default::default()
+                })
+            }
+        }
+    }
+    for (duplicate, metered) in [(false, false), (false, true), (true, false), (true, true)] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let ledger = Arc::new(InMemoryBudgetStore::default());
+        let policy = profile(ledger.clone(), 3);
+        let mut agent = build(Arc::new(InvalidThenValid {
+            calls: calls.clone(),
+            duplicate,
+        }))
+        .with_checkpointer(Arc::new(InMemoryCheckpointer::default()));
+        if metered {
+            agent = agent.with_governance(policy.clone());
+        } else {
+            agent = agent.with_binding(
+                "journal",
+                Arc::new(nofy_agent_runtime::model_journal::ModelJournalBinding),
+            );
+        }
+        for input in [RunInput::new("query"), RunInput::resume()] {
+            let result = agent.invoke(input, context()).await;
+            assert!(
+                matches!(result, Err(Error::ModelFailure(ref failure)) if failure.code.as_deref()==Some("invalid_tool_call_identity")),
+                "{result:?}"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        if metered {
+            let used = summary(ledger.as_ref(), &policy).await;
+            assert_eq!(
+                (
+                    used.used.model_calls,
+                    used.used.input_tokens,
+                    used.used.output_tokens
+                ),
+                (1, 3, 2)
+            );
+            assert_eq!(used.reserved, BudgetCost::default());
+        }
+        let retry = command(&agent, "retry-invalid-completion").await;
+        let recovered = agent
+            .invoke(RunInput::retry_model(retry), context())
+            .await
+            .unwrap();
+        assert!(matches!(recovered, RunOutcome::Completed { .. }));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[tokio::test]
 async fn explicit_retry_cannot_reset_exhausted_budget() {
     let ledger = Arc::new(InMemoryBudgetStore::default());
     let calls = Arc::new(AtomicUsize::new(0));

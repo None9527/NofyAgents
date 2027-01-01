@@ -14,8 +14,8 @@
 use super::*;
 use crate::loader::process_tree::map_sandbox_err;
 pub use nofy_sandbox::{
-    FilesystemMode, NamespaceLimits as Limits, RingBuffer as Bytes, SessionSnapshot,
-    SessionSummary, network,
+    FilesystemMode, InputDeliveryState, NamespaceLimits as Limits, RingBuffer as Bytes,
+    SessionInputReceipt, SessionSnapshot, SessionSummary, network,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -107,6 +107,52 @@ impl Record {
         )
     }
 
+    fn unresolved_input_sequences(&self) -> Vec<u64> {
+        self.inputs
+            .iter()
+            .filter(|(_, receipt)| receipt.state != "committed")
+            .filter_map(|(command_id, _)| self.command_seqs.get(command_id).copied())
+            .collect()
+    }
+
+    /// Exact sequence and digest evidence is required. An accepted watermark
+    /// never proves delivery, including after reconnect to a legacy daemon.
+    fn reconcile_input_receipts(
+        &mut self,
+        receipts: &BTreeMap<u64, SessionInputReceipt>,
+        missing_is_uncertain: bool,
+    ) -> bool {
+        let terminal = self.is_terminal();
+        let mut changed = false;
+        for (command_id, receipt) in &mut self.inputs {
+            if receipt.state == "committed" {
+                continue;
+            }
+            let exact = self
+                .command_seqs
+                .get(command_id)
+                .and_then(|seq| receipts.get(seq))
+                .filter(|observed| observed.digest == receipt.digest);
+            let next = match exact.map(|observed| observed.state) {
+                Some(InputDeliveryState::Committed) => "committed",
+                Some(InputDeliveryState::Prepared) if !terminal && receipt.state == "prepared" => {
+                    "prepared"
+                }
+                Some(_) => "uncertain",
+                None if missing_is_uncertain || terminal => "uncertain",
+                None => continue,
+            };
+            if receipt.state != next {
+                receipt.state = next.into();
+                changed = true;
+            }
+        }
+        if changed {
+            self.revision = self.revision.saturating_add(1);
+        }
+        changed
+    }
+
     pub fn view(&self, stdout: u64, stderr: u64, limit: usize) -> Value {
         let out = self.stdout.slice(stdout, limit);
         let err = self.stderr.slice(stderr, limit);
@@ -153,6 +199,11 @@ impl Record {
     }
 
     fn apply_snapshot(&mut self, snap: &SessionSnapshot) -> bool {
+        // Concurrent long polls can receive an older nonterminal snapshot
+        // after a terminal receipt. A terminal process cannot resume.
+        if self.is_terminal() && !snap.eof {
+            return false;
+        }
         let before_rev = self.revision;
         let before_state = self.state.clone();
         let before_out = self.stdout.end_cursor();
@@ -189,6 +240,7 @@ struct Live {
     hold: Mutex<Option<Box<dyn std::any::Any + Send>>>,
     slot_permit: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
     persist_lock: tokio::sync::Mutex<()>,
+    input_order: tokio::sync::Mutex<()>,
     persisted_revision: AtomicU64,
     persist_scheduled: AtomicBool,
     removed: AtomicBool,
@@ -310,24 +362,30 @@ impl Manager {
         // `survive_host_restart: true` PTYs stay alive across Host restarts,
         // and immediately reap any residual `survive_host_restart: false`
         // sessions left behind by an ungraceful Host crash.
-        let live_in_daemon: BTreeMap<String, SessionSummary> = match &daemon {
-            Some(client) => {
-                let sessions = client
-                    .session_list_if_running_sync()
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
-                if sessions.iter().any(|s| !s.survive_host_restart) {
-                    let _ = client.cleanup_ephemeral_if_running_sync();
+        let (daemon_was_running, live_in_daemon): (bool, BTreeMap<String, SessionSummary>) =
+            match &daemon {
+                Some(client) => {
+                    let sessions = client
+                        .session_list_if_running_sync()
+                        .map_err(map_sandbox_err)?;
+                    let running = sessions.is_some();
+                    let sessions = sessions.unwrap_or_default();
+                    if sessions.iter().any(|s| !s.survive_host_restart) {
+                        client
+                            .cleanup_ephemeral_if_running_sync()
+                            .map_err(map_sandbox_err)?;
+                    }
+                    (
+                        running,
+                        sessions
+                            .into_iter()
+                            .filter(|s| s.survive_host_restart)
+                            .map(|s| (s.session_id.clone(), s))
+                            .collect(),
+                    )
                 }
-                sessions
-                    .into_iter()
-                    .filter(|s| s.survive_host_restart)
-                    .map(|s| (s.session_id.clone(), s))
-                    .collect()
-            }
-            None => BTreeMap::new(),
-        };
+                None => (false, BTreeMap::new()),
+            };
 
         let slots = Arc::new(tokio::sync::Semaphore::new(MAX_OWNERS as usize));
         let mut entries = BTreeMap::new();
@@ -346,7 +404,13 @@ impl Manager {
             }
 
             let mut slot_permit = None;
-            if !record.is_terminal() {
+            // An earlier Host version could have called a lost start ACK
+            // "failed" although the matching daemon session was still live.
+            if !record.is_terminal()
+                || live_in_daemon
+                    .get(&record.session_id)
+                    .is_some_and(|entry| !entry.eof)
+            {
                 if record.survive_host_restart
                     && let Some(summary) = live_in_daemon.get(&record.session_id)
                 {
@@ -356,16 +420,23 @@ impl Manager {
                     record.exit_code = summary.exit_code;
                     record.error = summary.error.clone();
                     record.next_input_seq = record.next_input_seq.max(summary.last_input_seq);
-                    for (cmd_id, receipt) in &mut record.inputs {
-                        if receipt.state == "prepared" {
-                            let committed = record
-                                .command_seqs
-                                .get(cmd_id)
-                                .is_some_and(|seq| *seq <= summary.last_input_seq);
-                            receipt.state =
-                                if committed { "committed" } else { "uncertain" }.into();
-                        }
-                    }
+                    let unresolved = record.unresolved_input_sequences();
+                    let exact_receipts = if unresolved.is_empty() {
+                        BTreeMap::new()
+                    } else {
+                        daemon
+                            .as_ref()
+                            .and_then(|client| {
+                                client
+                                    .session_input_receipts_if_running_sync(
+                                        &record.session_id,
+                                        unresolved,
+                                    )
+                                    .ok()
+                            })
+                            .unwrap_or_default()
+                    };
+                    record.reconcile_input_receipts(&exact_receipts, true);
                     record.revision = record.revision.max(summary.revision) + 1;
                     if record.is_terminal() {
                         record.finished_at_ms = Some(now);
@@ -373,8 +444,25 @@ impl Manager {
                             let _ = std::fs::remove_dir_all(scratch);
                         }
                     } else {
-                        slot_permit = slots.clone().try_acquire_owned().ok();
+                        record.finished_at_ms = None;
+                        slot_permit = Some(slots.clone().try_acquire_owned().map_err(unavailable)?);
                     }
+                    storage::atomic(
+                        &path,
+                        &serde_json::to_vec(&record).map_err(unavailable)?,
+                        0o600,
+                        true,
+                    )?;
+                } else if daemon_was_running
+                    && matches!(record.state.as_str(), "starting" | "start_unconfirmed")
+                {
+                    // An absent inventory entry can race a start request already
+                    // accepted by the same daemon; keep its identity and lease.
+                    record.state = "start_unconfirmed".into();
+                    record.error = Some("Session start acknowledgement is unconfirmed; poll the original session ID, do not start a second process".into());
+                    record.revision = record.revision.saturating_add(1);
+                    record.reconcile_input_receipts(&BTreeMap::new(), true);
+                    slot_permit = Some(slots.clone().try_acquire_owned().map_err(unavailable)?);
                     storage::atomic(
                         &path,
                         &serde_json::to_vec(&record).map_err(unavailable)?,
@@ -426,6 +514,7 @@ impl Manager {
                     hold: Mutex::new(None),
                     slot_permit: Mutex::new(slot_permit),
                     persist_lock: tokio::sync::Mutex::new(()),
+                    input_order: tokio::sync::Mutex::new(()),
                     persisted_revision: AtomicU64::new(persisted_revision),
                     persist_scheduled: AtomicBool::new(false),
                     removed: AtomicBool::new(false),
@@ -710,6 +799,7 @@ impl Manager {
                     hold: Mutex::new(Some(Box::new(hold))),
                     slot_permit: Mutex::new(Some(permit)),
                     persist_lock: tokio::sync::Mutex::new(()),
+                    input_order: tokio::sync::Mutex::new(()),
                     persisted_revision: AtomicU64::new(0),
                     persist_scheduled: AtomicBool::new(false),
                     removed: AtomicBool::new(false),
@@ -743,7 +833,7 @@ impl Manager {
         };
 
         let snapshot = match daemon
-            .session_start(
+            .session_start_observed(
                 session_id.clone(),
                 launch.program,
                 launch.arguments,
@@ -759,10 +849,35 @@ impl Manager {
                 launch.survive_host_restart,
             )
             .await
-            .map_err(map_sandbox_err)
         {
             Ok(snap) => snap,
-            Err(err) => {
+            Err(failure) if failure.acknowledgement_unknown => {
+                {
+                    let mut rec = live.record.lock().map_err(unavailable)?;
+                    if matches!(rec.state.as_str(), "starting" | "start_unconfirmed") {
+                        rec.state = "start_unconfirmed".into();
+                        rec.error = Some(format!(
+                            "Session start acknowledgement is unconfirmed; poll this session ID, do not start a second process ({})",
+                            failure.error
+                        ));
+                        rec.revision = rec.revision.saturating_add(1);
+                    }
+                }
+                self.persist_async(&live).await?;
+                // Ask the authoritative daemon; NotFound immediately after
+                // sending may race its acceptance. Keep unknown if no proof.
+                let _ = self.sync_live(&live, 0).await;
+                // A query may have observed a terminal state just before a
+                // storage failure. Never report a new view until it is durable.
+                self.persist_async(&live).await?;
+                let rec = live.record.lock().map_err(unavailable)?;
+                if rec.is_terminal() {
+                    live.release_active_resources();
+                }
+                return Ok(rec.view(0, 0, 65536));
+            }
+            Err(failure) => {
+                let err = map_sandbox_err(failure.error);
                 self.mark_failed(&live, &err.to_string()).await;
                 return Err(err);
             }
@@ -782,6 +897,11 @@ impl Manager {
 
     async fn mark_failed(&self, live: &Arc<Live>, message: &str) {
         if let Ok(mut rec) = live.record.lock() {
+            // Do not erase an authoritative running/terminal observation from
+            // a concurrent poll, even when start later reports rejection.
+            if !matches!(rec.state.as_str(), "starting" | "start_unconfirmed") {
+                return;
+            }
             rec.state = "failed".into();
             rec.finished_at_ms = Some(now_ms());
             rec.error = Some(message.to_string());
@@ -792,6 +912,32 @@ impl Manager {
         }
         live.release_active_resources();
         let _ = self.persist_async(live).await;
+    }
+
+    async fn refresh_input_receipts(
+        &self,
+        live: &Arc<Live>,
+        missing_is_uncertain: bool,
+    ) -> Result<bool> {
+        let (session_id, unresolved) = {
+            let record = live.record.lock().map_err(unavailable)?;
+            (
+                record.session_id.clone(),
+                record.unresolved_input_sequences(),
+            )
+        };
+        if unresolved.is_empty() {
+            return Ok(false);
+        }
+        let receipts = match self.daemon() {
+            Ok(daemon) => daemon
+                .session_input_receipts(&session_id, unresolved)
+                .await
+                .unwrap_or_default(),
+            Err(_) => BTreeMap::new(),
+        };
+        let mut record = live.record.lock().map_err(unavailable)?;
+        Ok(record.reconcile_input_receipts(&receipts, missing_is_uncertain))
     }
 
     async fn sync_live(&self, live: &Arc<Live>, wait_ms: u64) -> Result<()> {
@@ -826,8 +972,11 @@ impl Manager {
                     (changed, rec.is_terminal())
                 };
                 if now_terminal {
+                    self.refresh_input_receipts(live, true).await?;
+                    // Preserve authoritative daemon terminal evidence until
+                    // Host persistence succeeds.
+                    self.persist_async(live).await?;
                     live.release_active_resources();
-                    let _ = self.persist_async(live).await;
                     let _ = daemon.session_remove(&session_id).await;
                     self.prune_terminal_async().await;
                 } else if changed {
@@ -838,8 +987,14 @@ impl Manager {
             Err(nofy_sandbox::SandboxError::NotFound(_)) => {
                 {
                     let mut rec = live.record.lock().map_err(unavailable)?;
+                    if matches!(rec.state.as_str(), "starting" | "start_unconfirmed") {
+                        // The earlier start request may still be handled by
+                        // the daemon. Absence now is not a terminal receipt.
+                        return Ok(());
+                    }
                     if !rec.is_terminal() {
                         rec.state = "abandoned".into();
+                        rec.reconcile_input_receipts(&BTreeMap::new(), true);
                         rec.finished_at_ms = Some(now_ms());
                         rec.error = Some(
                             "process daemon no longer owns session; pending input delivery is uncertain"
@@ -851,8 +1006,8 @@ impl Manager {
                         }
                     }
                 }
+                self.persist_async(live).await?;
                 live.release_active_resources();
-                let _ = self.persist_async(live).await;
                 Ok(())
             }
             Err(err) => Err(map_sandbox_err(err)),
@@ -912,34 +1067,48 @@ impl Manager {
         self.sync_live(&live, 0).await?;
 
         let digest = storage::hash(&serde_json::to_vec(&(&bytes, eof)).map_err(unavailable)?);
+        // A duplicate query may observe a pending write without blocking the
+        // session writer. Only an exact distinct input takes the ordering gate.
+        let existing = {
+            let record = live.record.lock().map_err(unavailable)?;
+            record.inputs.contains_key(command_id)
+        };
+        if existing {
+            return self.inspect_input(&live, id, command_id, &digest).await;
+        }
+        let _order = live.input_order.lock().await;
+        let existing = {
+            let record = live.record.lock().map_err(unavailable)?;
+            record.inputs.contains_key(command_id)
+        };
+        if existing {
+            return self.inspect_input(&live, id, command_id, &digest).await;
+        }
         let input_seq = {
             let mut record = live.record.lock().map_err(unavailable)?;
-            if let Some(existing) = record.inputs.get(command_id) {
-                if existing.digest != digest {
-                    return Err(conflict());
-                }
-                return Ok(json!({
-                    "session_id": id,
-                    "command_id": command_id,
-                    "receipt": existing,
-                    "revision": record.revision,
-                }));
-            }
             if record.is_terminal() {
                 return Err(unavailable("process has ended; input was not sent"));
+            }
+            if matches!(record.state.as_str(), "starting" | "start_unconfirmed") {
+                return Err(unavailable(
+                    "session start is not confirmed; poll original session before writing",
+                ));
             }
             if record.inputs.len() >= 4096 {
                 return Err(unavailable(
                     "input receipt capacity reached; start a new session",
                 ));
             }
-            record.next_input_seq = record.next_input_seq.saturating_add(1);
+            record.next_input_seq = record
+                .next_input_seq
+                .checked_add(1)
+                .ok_or_else(|| unavailable("input sequence exhausted"))?;
             let seq = record.next_input_seq;
             record.command_seqs.insert(command_id.into(), seq);
             record.inputs.insert(
                 command_id.into(),
                 Receipt {
-                    digest,
+                    digest: digest.clone(),
                     state: "prepared".into(),
                     bytes: bytes.len(),
                 },
@@ -950,35 +1119,76 @@ impl Manager {
 
         // Durable before delivery; ambiguous outcomes never cause a second write.
         self.persist_async(&live).await?;
-
-        let daemon = self.daemon()?;
-        let write_result = daemon
-            .session_write(id, input_seq, bytes, eof)
-            .await
-            .map_err(map_sandbox_err);
-
-        {
+        let write_result = match self.daemon() {
+            Ok(daemon) => daemon
+                .session_write(id, input_seq, bytes, eof)
+                .await
+                .map_err(map_sandbox_err),
+            Err(err) => Err(err),
+        };
+        if write_result.is_ok() {
             let mut record = live.record.lock().map_err(unavailable)?;
             if let Some(receipt) = record.inputs.get_mut(command_id) {
-                receipt.state = if write_result.is_ok() {
-                    "committed"
-                } else {
-                    "uncertain"
-                }
-                .into();
+                receipt.state = "committed".into();
             }
             record.revision += 1;
+        } else {
+            // An ACK may be lost after the daemon's actual writer committed.
+            self.refresh_input_receipts(&live, true).await?;
+            let mut record = live.record.lock().map_err(unavailable)?;
+            if let Some(receipt) = record.inputs.get_mut(command_id)
+                && receipt.state != "committed"
+            {
+                receipt.state = "uncertain".into();
+                record.revision += 1;
+            }
         }
-        let persistence = self.persist_async(&live).await;
-        write_result?;
-        persistence?;
+        self.persist_async(&live).await?;
+        let record = live.record.lock().map_err(unavailable)?;
+        let receipt = record
+            .inputs
+            .get(command_id)
+            .ok_or_else(|| unavailable("missing input delivery receipt"))?;
+        // This is a durable observation, not a synthetic success or a repeat.
+        // Keep uncertain deliveries queryable by the original command ID.
+        let mut view = json!({
+            "session_id": id, "command_id": command_id, "receipt": receipt,
+            "revision": record.revision,
+        });
+        if receipt.state != "committed" {
+            view["delivery_error"] = json!({
+                "code":"input_delivery_unconfirmed",
+                "message":"Input delivery is unconfirmed; inspect the original command ID, do not resend",
+            });
+        }
+        Ok(view)
+    }
 
+    async fn inspect_input(
+        &self,
+        live: &Arc<Live>,
+        id: &str,
+        command_id: &str,
+        digest: &str,
+    ) -> Result<Value> {
+        let needs_query = {
+            let record = live.record.lock().map_err(unavailable)?;
+            let receipt = record
+                .inputs
+                .get(command_id)
+                .ok_or_else(|| unavailable("missing input receipt"))?;
+            if receipt.digest != digest {
+                return Err(conflict());
+            }
+            receipt.state != "committed"
+        };
+        if needs_query && self.refresh_input_receipts(live, false).await? {
+            self.persist_async(live).await?;
+        }
         let record = live.record.lock().map_err(unavailable)?;
         Ok(json!({
-            "session_id": id,
-            "command_id": command_id,
-            "receipt": record.inputs.get(command_id),
-            "revision": record.revision,
+            "session_id":id, "command_id":command_id,
+            "receipt":record.inputs.get(command_id), "revision":record.revision,
         }))
     }
 
@@ -1025,7 +1235,14 @@ impl Manager {
                 }
                 Err(nofy_sandbox::SandboxError::NotFound(_)) => {
                     let mut rec = live.record.lock().map_err(unavailable)?;
-                    rec.state = "closed".into();
+                    if matches!(rec.state.as_str(), "starting" | "start_unconfirmed") {
+                        return Err(unavailable(
+                            "session start acknowledgement remains unconfirmed; cannot certify its closure",
+                        ));
+                    }
+                    rec.state = "abandoned".into();
+                    rec.error = Some("The daemon no longer owns this session; prior input delivery is unconfirmed".into());
+                    rec.reconcile_input_receipts(&BTreeMap::new(), true);
                     rec.finished_at_ms = Some(now_ms());
                     rec.revision += 1;
                     if let Some(scratch) = rec.kept_scratch.take() {
@@ -1034,8 +1251,9 @@ impl Manager {
                 }
                 Err(err) => return Err(map_sandbox_err(err)),
             }
-            live.release_active_resources();
+            self.refresh_input_receipts(&live, true).await?;
             self.persist_async(&live).await?;
+            live.release_active_resources();
             let _ = daemon.session_remove(id).await;
             self.prune_terminal_async().await;
         }
@@ -1094,32 +1312,47 @@ impl Manager {
         // Close non-surviving sessions inside `nofy-proc-daemon` while leaving
         // `survive_host_restart: true` PTYs completely untouched!
         if let Some(daemon) = &self.0.daemon {
-            let _ = daemon.cleanup_ephemeral().await;
+            daemon.cleanup_ephemeral().await.map_err(map_sandbox_err)?;
         }
         let entries: Vec<Arc<Live>> = {
             let guard = self.0.entries.lock().map_err(unavailable)?;
             guard.values().cloned().collect()
         };
+        let mut unconfirmed_start = false;
         for live in entries {
             let is_ephemeral_active = {
                 let mut rec = live.record.lock().map_err(unavailable)?;
                 if !rec.is_terminal() && !rec.survive_host_restart {
-                    rec.state = "closed".into();
-                    rec.finished_at_ms = Some(now_ms());
-                    rec.revision += 1;
-                    true
+                    if matches!(rec.state.as_str(), "starting" | "start_unconfirmed") {
+                        // A pending launch could register after the cleanup
+                        // query. Leave the durable identity and do not certify.
+                        unconfirmed_start = true;
+                        false
+                    } else {
+                        rec.state = "closed".into();
+                        rec.reconcile_input_receipts(&BTreeMap::new(), true);
+                        rec.finished_at_ms = Some(now_ms());
+                        rec.revision += 1;
+                        true
+                    }
                 } else {
                     false
                 }
             };
             if is_ephemeral_active {
+                self.persist_async(&live).await?;
                 live.release_active_resources();
-                let _ = self.persist_async(&live).await;
             }
         }
         tokio::time::timeout(DRAIN_TIMEOUT, self.0.tasks.wait())
             .await
-            .map_err(|_| unavailable("process sessions have not drained within timeout"))
+            .map_err(|_| unavailable("process sessions have not drained within timeout"))?;
+        if unconfirmed_start {
+            return Err(unavailable(
+                "process session start acknowledgement remains unconfirmed; records retained",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1164,6 +1397,159 @@ mod tests {
             .count()
     }
 
+    #[test]
+    fn recovery_does_not_confuse_watermark_with_exact_delivery() {
+        let mut record = synthetic_record("s", "r", "running", None);
+        record.next_input_seq = 99;
+        for seq in 1..=4 {
+            let key = format!("cmd{seq}");
+            record.command_seqs.insert(key.clone(), seq);
+            record.inputs.insert(
+                key,
+                Receipt {
+                    digest: format!("digest-{seq}"),
+                    state: "prepared".into(),
+                    bytes: 1,
+                },
+            );
+        }
+        let observed = BTreeMap::from([
+            (
+                1,
+                SessionInputReceipt {
+                    digest: "digest-1".into(),
+                    state: InputDeliveryState::Committed,
+                },
+            ),
+            (
+                2,
+                SessionInputReceipt {
+                    digest: "wrong-digest".into(),
+                    state: InputDeliveryState::Committed,
+                },
+            ),
+            (
+                3,
+                SessionInputReceipt {
+                    digest: "digest-3".into(),
+                    state: InputDeliveryState::Prepared,
+                },
+            ),
+        ]);
+        assert!(record.reconcile_input_receipts(&observed, true));
+        assert_eq!(record.inputs["cmd1"].state, "committed");
+        assert_eq!(record.inputs["cmd2"].state, "uncertain");
+        assert_eq!(record.inputs["cmd3"].state, "prepared");
+        assert_eq!(record.inputs["cmd4"].state, "uncertain");
+        record.state = "closed".into();
+        assert!(record.reconcile_input_receipts(&observed, true));
+        assert_eq!(record.inputs["cmd3"].state, "uncertain");
+        assert_eq!(record.inputs["cmd1"].state, "committed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn lost_start_ack_keeps_identity_and_reconciles_without_a_second_start() {
+        use nofy_sandbox::protocol::{
+            DaemonErrorKind, DaemonRequest, DaemonResponse, read_frame, write_frame,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = nofy_sandbox::DaemonClient::open_for_state_dir(dir.path()).unwrap();
+        daemon
+            .install_helper(&nofy_sandbox::locate_daemon_binary().unwrap())
+            .unwrap();
+        let manager = Manager::open_inner(
+            &dir.path().join("sessions"),
+            Some(daemon.clone()),
+            128,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let socket = tokio::net::UnixListener::bind(daemon.socket_path()).unwrap();
+        std::fs::set_permissions(daemon.socket_path(), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = socket.accept().await.unwrap();
+            let start: DaemonRequest = read_frame(&mut stream).await.unwrap();
+            let DaemonRequest::SessionStart { session_id, .. } = start else {
+                panic!("expected a session start")
+            };
+            // Simulate an accepted start RPC lost before ACK. A concurrent
+            // query may observe NotFound before registration becomes visible.
+            drop(stream);
+            let (mut stream, _) = socket.accept().await.unwrap();
+            let query: DaemonRequest = read_frame(&mut stream).await.unwrap();
+            assert!(
+                matches!(query, DaemonRequest::SessionAttach { session_id: id, .. } if id == session_id)
+            );
+            write_frame(
+                &mut stream,
+                &DaemonResponse::Error {
+                    error_kind: DaemonErrorKind::NotFound,
+                    message: "not registered yet".into(),
+                },
+            )
+            .await
+            .unwrap();
+            drop(stream);
+            let (mut stream, _) = socket.accept().await.unwrap();
+            let query: DaemonRequest = read_frame(&mut stream).await.unwrap();
+            assert!(
+                matches!(query, DaemonRequest::SessionAttach { session_id: id, .. } if id == session_id)
+            );
+            write_frame(
+                &mut stream,
+                &DaemonResponse::Session(SessionSnapshot {
+                    session_id,
+                    revision: 2,
+                    state: "running".into(),
+                    terminal: false,
+                    survive_host_restart: true,
+                    exit_code: None,
+                    error: None,
+                    eof: false,
+                    last_input_seq: 0,
+                    stdout: Bytes::default().slice(0, 1),
+                    stderr: Bytes::default().slice(0, 1),
+                }),
+            )
+            .await
+            .unwrap();
+        });
+        let launch = || Launch {
+            program: PathBuf::from("/bin/true"),
+            arguments: vec![],
+            environment: BTreeMap::new(),
+            cwd: "/".into(),
+            sandbox: None,
+            timeout: Duration::from_secs(30),
+            output_limit: 4096,
+            terminal: false,
+            rows: 24,
+            columns: 80,
+            survive_host_restart: true,
+            kept_scratch: None,
+        };
+        let first = manager
+            .start("owner", "resource", "same", launch(), Limits::default(), ())
+            .await
+            .unwrap();
+        assert_eq!(first["state"], "start_unconfirmed");
+        assert_eq!(first["eof"], false);
+        assert_eq!(manager.0.slots.available_permits(), MAX_OWNERS as usize - 1);
+        let second = manager
+            .start("owner", "resource", "same", launch(), Limits::default(), ())
+            .await
+            .unwrap();
+        assert_eq!(first["session_id"], second["session_id"]);
+        assert_eq!(second["state"], "running");
+        assert_eq!(second["eof"], false);
+        assert_eq!(manager.0.slots.available_permits(), MAX_OWNERS as usize - 1);
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn bounded_retention_evicts_expired_and_excess_terminal_records() {
         let dir = tempfile::tempdir().unwrap();
@@ -1186,6 +1572,7 @@ mod tests {
                 hold: Mutex::new(None),
                 slot_permit: Mutex::new(None),
                 persist_lock: tokio::sync::Mutex::new(()),
+                input_order: tokio::sync::Mutex::new(()),
                 persisted_revision: AtomicU64::new(0),
                 persist_scheduled: AtomicBool::new(false),
                 removed: AtomicBool::new(false),

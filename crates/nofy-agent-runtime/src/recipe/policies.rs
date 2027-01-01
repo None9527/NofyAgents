@@ -74,7 +74,7 @@ impl AgentStage for RepeatStage {
     fn supports(&self, boundary: Boundary) -> bool {
         boundary == Boundary::AfterTool
     }
-    fn evaluate(&self, input: &StageInput<'_>, _: &RunContext) -> Result<StageEffect, Error> {
+    fn evaluate(&self, input: &StageInput<'_>, context: &RunContext) -> Result<StageEffect, Error> {
         let call = input.call.ok_or_else(|| {
             Error::Composition("repeat policy needs an actual tool result".into())
         })?;
@@ -92,13 +92,42 @@ impl AgentStage for RepeatStage {
         } else {
             (call.name.as_str(), &call.arguments)
         };
-        let signature = format!(
+        let mut signature = format!(
             "{:x}",
             Sha256::digest(
                 serde_json::to_vec(&(name, canonical(args)))
                     .map_err(|e| Error::Composition(e.to_string()))?
             )
         );
+        let observed = context.capabilities.get::<ObservedReadOnlyResult>();
+        let live_wait = !result.is_error
+            && !self.config.problematic_tools.contains(name)
+            && !self.config.true_noop_tools.contains(name)
+            && observed
+                .as_ref()
+                .is_some_and(|observation| observation.live_wait);
+        if !result.is_error && !self.config.problematic_tools.contains(name) && observed.is_some() {
+            // Successful read-only observations may produce new evidence
+            // even with identical arguments. Hash the actual value, not
+            // its transport wrapper or duplicated model-visible projection.
+            let value = observed_tool_value(&result.content);
+            struct DigestWriter(Sha256);
+            impl std::io::Write for DigestWriter {
+                fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                    self.0.update(bytes);
+                    Ok(bytes.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let mut writer = DigestWriter(Sha256::new());
+            serde_json::to_writer(&mut writer, value)
+                .map_err(|e| Error::Composition(e.to_string()))?;
+            use std::fmt::Write as _;
+            write!(&mut signature, ":{:x}", writer.0.finalize())
+                .map_err(|e| Error::Composition(e.to_string()))?;
+        }
         let mut run: IdenticalToolCallRun = if input.data.is_null() {
             Default::default()
         } else {
@@ -112,14 +141,22 @@ impl AgentStage for RepeatStage {
                 .and_then(Value::as_str)
                 .is_some_and(|command| command.trim() == "true");
         let malformed = result.is_error
-            && result
-                .content
-                .get("error")
-                .and_then(Value::as_str)
-                .is_some_and(|text| {
-                    text.starts_with("malformed tool arguments")
-                        || text.starts_with("invalid tool arguments")
-                });
+            && match result.content.get("phase").and_then(Value::as_str) {
+                Some("parse" | "validation") => {
+                    result.content.get("kind").and_then(Value::as_str) == Some("invalid_arguments")
+                }
+                Some(_) => false,
+                None if result.content.get("kind").is_some() => false,
+                // Read historical v1 messages with no typed phase/kind.
+                None => result
+                    .content
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| {
+                        text.starts_with("malformed tool arguments")
+                            || text.starts_with("invalid tool arguments")
+                    }),
+            };
         let malformed_count = run.observe_malformed(malformed);
         run.observe(
             &signature,
@@ -131,24 +168,39 @@ impl AgentStage for RepeatStage {
             && limit > 0
             && malformed_count >= limit
         {
-            StageAction::Limit {
+            StageAction::Stalled {
                 reason: format!(
                     "consecutive malformed tool calls: {name} ({malformed_count} attempts)"
                 ),
+                cause: RecipeStallCause::MalformedToolArguments {
+                    tool: name.into(),
+                    attempts: malformed_count,
+                },
             }
-        } else if run.run_len >= run.hard_stop_threshold() {
-            StageAction::Limit {
+        } else if run.run_len >= run.hard_stop_threshold() && !live_wait {
+            StageAction::Stalled {
                 reason: format!(
-                    "repeated identical tool call: {name} ({} executions)",
+                    "repeated identical tool call without new observations: {name} ({} executions)",
                     run.run_len
                 ),
+                cause: RecipeStallCause::RepeatedAction {
+                    tool: name.into(),
+                    attempts: run.run_len,
+                },
             }
         } else if run.take_nudge() {
             StageAction::Feedback {
-                content: format!(
-                    "Tool {name} has repeated the same action {} times. Use the result to change your approach instead of repeating it.",
-                    run.run_len
-                ),
+                content: if live_wait {
+                    format!(
+                        "Tool {name} is waiting on live work; it has observed the same state {} times. Continue independent work if available, or wait efficiently for settlement.",
+                        run.run_len
+                    )
+                } else {
+                    format!(
+                        "Tool {name} has repeated the same action {} times. Use the result to change your approach instead of repeating it.",
+                        run.run_len
+                    )
+                },
             }
         } else {
             StageAction::Next

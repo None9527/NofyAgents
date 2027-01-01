@@ -16,8 +16,9 @@ use crate::{
         write_frame,
     },
     types::{
-        Bootstrap, CgroupConfig, ExecOutput, NamespaceLimits, Result, RingBuffer, SandboxError,
-        SandboxSpec, SessionSetup, SessionSnapshot, SessionSummary, SingleProcessProfile, WriteAck,
+        Bootstrap, CgroupConfig, ExecOutput, InputDeliveryState, NamespaceLimits, Result,
+        RingBuffer, SandboxError, SandboxSpec, SessionInputReceipt, SessionSetup, SessionSnapshot,
+        SessionSummary, SingleProcessProfile, WriteAck,
     },
 };
 use std::{
@@ -490,13 +491,61 @@ struct SessionData {
     stdout: RingBuffer,
     stderr: RingBuffer,
     last_input_seq: u64,
-    input_digests: BTreeMap<u64, String>,
+    input_receipts: BTreeMap<u64, SessionInputReceipt>,
     finished_at_ms: Option<u64>,
 }
 
 impl SessionData {
     fn is_terminal(&self) -> bool {
         !matches!(self.state.as_str(), "starting" | "running")
+    }
+
+    fn input_ack(&self, input_seq: u64, digest: &str) -> Result<Option<WriteAck>> {
+        let Some(receipt) = self.input_receipts.get(&input_seq) else {
+            return Ok(None);
+        };
+        if receipt.digest != digest {
+            return Err(SandboxError::Conflict(
+                "input_seq reused with different payload".into(),
+            ));
+        }
+        if receipt.state != InputDeliveryState::Committed {
+            return Err(SandboxError::Unavailable(format!(
+                "input delivery is {:?}; inspect the exact receipt, do not resend",
+                receipt.state
+            )));
+        }
+        Ok(Some(WriteAck {
+            session_id: self.session_id.clone(),
+            input_seq,
+            deduplicated: true,
+            revision: self.revision,
+            confirmed_digest: Some(receipt.digest.clone()),
+        }))
+    }
+
+    fn finish_input(&mut self, input_seq: u64, committed: bool) -> Result<()> {
+        let receipt = self.input_receipts.get_mut(&input_seq).ok_or_else(|| {
+            SandboxError::Unavailable("missing admitted input receipt; delivery unconfirmed".into())
+        })?;
+        // A confirmed write must not be downgraded by an acknowledgement loss.
+        if receipt.state != InputDeliveryState::Committed {
+            receipt.state = if committed {
+                InputDeliveryState::Committed
+            } else {
+                InputDeliveryState::Uncertain
+            };
+            self.revision += 1;
+        }
+        Ok(())
+    }
+
+    fn mark_pending_inputs_uncertain(&mut self) {
+        for receipt in self.input_receipts.values_mut() {
+            if receipt.state == InputDeliveryState::Prepared {
+                receipt.state = InputDeliveryState::Uncertain;
+            }
+        }
     }
 
     fn snapshot(&self, stdout_after: u64, stderr_after: u64, limit: usize) -> SessionSnapshot {
@@ -535,6 +584,7 @@ impl SessionData {
 
 enum SessionCmd {
     Write {
+        input_seq: u64,
         bytes: Vec<u8>,
         eof: bool,
         reply: oneshot::Sender<Result<()>>,
@@ -550,6 +600,8 @@ struct LiveSession {
     survive_host_restart: bool,
     state: Mutex<SessionData>,
     commands: mpsc::Sender<SessionCmd>,
+    /// Serializes admission and queue publication, not wait-for-delivery.
+    input_order: tokio::sync::Mutex<()>,
     changed: Arc<Notify>,
     stop: CancellationToken,
 }
@@ -755,6 +807,18 @@ async fn handle_connection(state: Arc<DaemonState>, stream: tokio::net::UnixStre
                     Ok(ack) => DaemonResponse::WriteAck(ack),
                     Err(err) => DaemonResponse::from_error(err),
                 };
+            let _ = write_frame(&mut writer, &response).await;
+        }
+        DaemonRequest::SessionInputReceipts {
+            session_id,
+            input_seqs,
+        } => {
+            let response = match handle_session_input_receipts(&state, &session_id, &input_seqs) {
+                Ok(receipts) => DaemonResponse::SessionInputReceipts {
+                    receipts: receipts.into_iter().collect(),
+                },
+                Err(err) => DaemonResponse::from_error(err),
+            };
             let _ = write_frame(&mut writer, &response).await;
         }
         DaemonRequest::SessionResize {
@@ -1988,10 +2052,11 @@ async fn handle_session_start(
             stdout: RingBuffer::default(),
             stderr: RingBuffer::default(),
             last_input_seq: 0,
-            input_digests: BTreeMap::new(),
+            input_receipts: BTreeMap::new(),
             finished_at_ms: None,
         }),
         commands: cmd_tx,
+        input_order: tokio::sync::Mutex::new(()),
         changed: Arc::new(Notify::new()),
         stop: CancellationToken::new(),
     });
@@ -2219,7 +2284,7 @@ async fn run_session_task(
                             .and_then(|t| t.resize(rows, columns).map_err(fs_util::unavailable));
                         let _ = reply.send(res);
                     }
-                    Some(SessionCmd::Write { mut bytes, eof, reply }) => {
+                    Some(SessionCmd::Write { input_seq, mut bytes, eof, reply }) => {
                         if eof && terminal_mode {
                             bytes.push(4);
                         }
@@ -2250,6 +2315,14 @@ async fn run_session_task(
                         if eof {
                             writer.take();
                         }
+                        // Publish exact delivery evidence at the actual writer,
+                        // before the RPC acknowledgement can be lost.
+                        let committed = delivered.is_ok();
+                        let delivered = match live.lock_state().and_then(|mut data| data.finish_input(input_seq, committed)) {
+                            Ok(()) => delivered,
+                            Err(err) => Err(err),
+                        };
+                        live.changed.notify_waiters();
                         let failed = delivered.is_err();
                         let _ = reply.send(delivered);
                         if failed {
@@ -2286,6 +2359,7 @@ async fn run_session_task(
         {
             let mut data = live.lock_state()?;
             data.state = final_state.into();
+            data.mark_pending_inputs_uncertain();
             data.exit_code = exit_code;
             data.finished_at_ms = Some(now_ms());
             data.error = final_error.or_else(|| {
@@ -2309,6 +2383,7 @@ async fn run_session_task(
         match live.lock_state() {
             Ok(mut data) => {
                 data.state = "failed".into();
+                data.mark_pending_inputs_uncertain();
                 data.finished_at_ms = Some(now_ms());
                 data.error = Some(err.to_string());
                 data.revision += 1;
@@ -2409,6 +2484,26 @@ async fn handle_session_attach(
     Ok(data.snapshot(stdout_after, stderr_after, limit))
 }
 
+fn handle_session_input_receipts(
+    state: &Arc<DaemonState>,
+    session_id: &str,
+    input_seqs: &[u64],
+) -> Result<BTreeMap<u64, SessionInputReceipt>> {
+    if input_seqs.len() > MAX_INPUT_RECEIPTS || input_seqs.contains(&0) {
+        return Err(SandboxError::Invalid("invalid input receipt query".into()));
+    }
+    let live = find_session(state, session_id)?;
+    let data = live.lock_state()?;
+    Ok(input_seqs
+        .iter()
+        .filter_map(|seq| {
+            data.input_receipts
+                .get(seq)
+                .map(|receipt| (*seq, receipt.clone()))
+        })
+        .collect())
+}
+
 async fn handle_session_write(
     state: &Arc<DaemonState>,
     session_id: &str,
@@ -2424,20 +2519,15 @@ async fn handle_session_write(
     let live = find_session(state, session_id)?;
     let digest = fs_util::hash(&serde_json::to_vec(&(&bytes, eof)).map_err(fs_util::unavailable)?);
 
+    // A duplicate query is not blocked behind another queued input.
+    if let Some(ack) = live.lock_state()?.input_ack(input_seq, &digest)? {
+        return Ok(ack);
+    }
+    let order = live.input_order.lock().await;
     {
         let mut data = live.lock_state()?;
-        if let Some(prev_digest) = data.input_digests.get(&input_seq) {
-            if *prev_digest != digest {
-                return Err(SandboxError::Conflict(
-                    "input_seq reused with different payload".into(),
-                ));
-            }
-            return Ok(WriteAck {
-                session_id: session_id.into(),
-                input_seq,
-                deduplicated: true,
-                revision: data.revision,
-            });
+        if let Some(ack) = data.input_ack(input_seq, &digest)? {
+            return Ok(ack);
         }
         if input_seq <= data.last_input_seq {
             return Err(SandboxError::Conflict(
@@ -2449,34 +2539,53 @@ async fn handle_session_write(
                 "process has ended; input was not sent".into(),
             ));
         }
-        if data.input_digests.len() >= MAX_INPUT_RECEIPTS {
+        if data.input_receipts.len() >= MAX_INPUT_RECEIPTS {
             return Err(SandboxError::Unavailable(
                 "input receipt capacity reached; start a new session".into(),
             ));
         }
         data.last_input_seq = input_seq;
-        data.input_digests.insert(input_seq, digest);
+        data.input_receipts.insert(
+            input_seq,
+            SessionInputReceipt {
+                digest: digest.clone(),
+                state: InputDeliveryState::Prepared,
+            },
+        );
         data.revision += 1;
     }
 
     let (reply_tx, reply_rx) = oneshot::channel();
-    live.commands
+    let queued = live
+        .commands
         .send(SessionCmd::Write {
+            input_seq,
             bytes,
             eof,
             reply: reply_tx,
         })
+        .await;
+    drop(order);
+    if let Err(err) = queued {
+        live.lock_state()?.finish_input(input_seq, false)?;
+        return Err(fs_util::unavailable(err));
+    }
+    let result = reply_rx
         .await
-        .map_err(fs_util::unavailable)?;
-    reply_rx.await.map_err(fs_util::unavailable)??;
-
-    let revision = live.lock_state()?.revision;
-    Ok(WriteAck {
-        session_id: session_id.into(),
-        input_seq,
-        deduplicated: false,
-        revision,
-    })
+        .map_err(fs_util::unavailable)
+        .and_then(|result| result);
+    if let Err(err) = result {
+        // A lost ACK is not allowed to undo a committed writer receipt.
+        live.lock_state()?.finish_input(input_seq, false)?;
+        return Err(err);
+    }
+    let data = live.lock_state()?;
+    // A normal ACK is issued only from the actual writer's committed receipt.
+    let mut ack = data.input_ack(input_seq, &digest)?.ok_or_else(|| {
+        SandboxError::Unavailable("writer completed without input receipt".into())
+    })?;
+    ack.deduplicated = false;
+    Ok(ack)
 }
 
 async fn handle_session_resize(
@@ -2770,6 +2879,80 @@ mod tests {
         assert!(unresolved.is_dir());
     }
 
+    #[tokio::test]
+    async fn pending_or_failed_input_duplicate_is_not_a_successful_ack() {
+        let state = Arc::new(DaemonState {
+            own_exe: PathBuf::from("/bin/true"),
+            _own_exe_file: None,
+            #[cfg(target_os = "linux")]
+            cgroup_store: None,
+            sessions: Mutex::new(BTreeMap::new()),
+            session_slots: Arc::new(Semaphore::new(MAX_SESSIONS)),
+            active_one_shots: AtomicUsize::new(0),
+            active_conns: AtomicUsize::new(0),
+            #[cfg(unix)]
+            admission: Mutex::new(()),
+            last_activity_ms: AtomicU64::new(now_ms()),
+            stop: CancellationToken::new(),
+            tasks: TaskTracker::new(),
+        });
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+        let live = Arc::new(LiveSession {
+            survive_host_restart: true,
+            state: Mutex::new(SessionData {
+                session_id: "pending".into(),
+                launch_digest: "d".into(),
+                terminal: false,
+                survive_host_restart: true,
+                revision: 0,
+                state: "running".into(),
+                exit_code: None,
+                error: None,
+                stdout: RingBuffer::default(),
+                stderr: RingBuffer::default(),
+                last_input_seq: 0,
+                input_receipts: BTreeMap::new(),
+                finished_at_ms: None,
+            }),
+            commands: cmd_tx,
+            input_order: tokio::sync::Mutex::new(()),
+            changed: Arc::new(Notify::new()),
+            stop: CancellationToken::new(),
+        });
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .insert("pending".into(), live);
+        let owner = state.clone();
+        let task = tokio::spawn(async move {
+            handle_session_write(&owner, "pending", 1, b"data".to_vec(), false).await
+        });
+        let command = cmd_rx.recv().await.unwrap();
+        let SessionCmd::Write { reply, .. } = command else {
+            panic!("expected write")
+        };
+        // The real writer has not processed the input yet. Do not manufacture a
+        // successful ACK from its sequence reservation.
+        let pending = handle_session_write(&state, "pending", 1, b"data".to_vec(), false).await;
+        assert!(
+            pending.is_err(),
+            "pending input was falsely acknowledged: {pending:?}"
+        );
+        reply
+            .send(Err(SandboxError::Unavailable(
+                "injected input delivery failure".into(),
+            )))
+            .unwrap();
+        assert!(task.await.unwrap().is_err());
+        let failed = handle_session_write(&state, "pending", 1, b"data".to_vec(), false).await;
+        assert!(
+            failed.is_err(),
+            "failed input was falsely acknowledged: {failed:?}"
+        );
+        assert!(cmd_rx.try_recv().is_err(), "duplicate was sent twice");
+    }
+
     #[test]
     fn poisoned_session_mutexes_return_unavailable_errors() {
         let state = Arc::new(DaemonState {
@@ -2803,10 +2986,11 @@ mod tests {
                 stdout: RingBuffer::default(),
                 stderr: RingBuffer::default(),
                 last_input_seq: 0,
-                input_digests: BTreeMap::new(),
+                input_receipts: BTreeMap::new(),
                 finished_at_ms: None,
             }),
             commands: cmd_tx,
+            input_order: tokio::sync::Mutex::new(()),
             changed: Arc::new(Notify::new()),
             stop: CancellationToken::new(),
         });

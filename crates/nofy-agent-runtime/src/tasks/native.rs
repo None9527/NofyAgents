@@ -113,7 +113,7 @@ fn digest(state: &RunState) -> Result<String, Error> {
 }
 fn status_view(desc: &Descriptor, outcome: Option<&TaskOutcome>) -> Result<Value, Error> {
     let mut value = match outcome {
-        Some(outcome) => serde_json::to_value(outcome).map_err(codec)?,
+        Some(outcome) => outcome.public_value().map_err(codec)?,
         None => json!({"status":"running"}),
     };
     let obj = value

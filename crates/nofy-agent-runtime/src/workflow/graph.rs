@@ -40,6 +40,13 @@ enum GraphOutcome {
     Cancelled,
     BudgetExceeded,
     Failed(String),
+    ModelFailed(crate::model::ModelFailure),
+    ToolFailed(Value),
+    Storage(crate::StorageFailure),
+    PolicyEvaluation {
+        message: String,
+        safe_to_retry: bool,
+    },
     Checkpoint(String),
 }
 struct GraphDispatch {
@@ -143,6 +150,15 @@ impl ToolDispatch for GraphDispatch {
             Err(Error::BudgetExceeded) => GraphOutcome::BudgetExceeded,
             Err(Error::GovernancePaused(reason)) => GraphOutcome::Paused(reason),
             Err(Error::Checkpoint(error)) => GraphOutcome::Checkpoint(error),
+            Err(Error::Storage(error)) => GraphOutcome::Storage(error),
+            Err(Error::PolicyEvaluation {
+                message,
+                safe_to_retry,
+            }) => GraphOutcome::PolicyEvaluation {
+                message,
+                safe_to_retry,
+            },
+            Err(Error::ModelFailure(failure)) => GraphOutcome::ModelFailed(failure),
             Err(error) => GraphOutcome::Failed(error.to_string()),
             Ok(outcome) => outcome,
         };
@@ -154,6 +170,16 @@ impl ToolDispatch for GraphDispatch {
                     GraphOutcome::Cancelled => ChildOutcome::Cancelled,
                     GraphOutcome::BudgetExceeded => ChildOutcome::BudgetExceeded,
                     GraphOutcome::Failed(error) => ChildOutcome::Failed(error),
+                    GraphOutcome::ModelFailed(failure) => ChildOutcome::ModelFailure(failure),
+                    GraphOutcome::ToolFailed(failure) => ChildOutcome::Failed(failure.to_string()),
+                    GraphOutcome::Storage(error) => ChildOutcome::Storage(error),
+                    GraphOutcome::PolicyEvaluation {
+                        message,
+                        safe_to_retry,
+                    } => ChildOutcome::PolicyEvaluation {
+                        message,
+                        safe_to_retry,
+                    },
                     GraphOutcome::Checkpoint(error) => ChildOutcome::Checkpoint(error),
                     GraphOutcome::Completed(_) => {
                         ChildOutcome::Checkpoint("unexpected completed graph outcome".into())
@@ -371,7 +397,20 @@ fn run_graph(
         frame.restore_failed_halt().await?;
         if let Some(halted) = &frame.state.halted {
             return Ok(match halted {
-                GraphHalt::Failed { error, .. } => GraphOutcome::Failed(error.clone()),
+                GraphHalt::Failed {
+                    error,
+                    model_failure,
+                    tool_failure,
+                    ..
+                } => {
+                    if let Some(failure) = model_failure {
+                        GraphOutcome::ModelFailed(failure.clone())
+                    } else if let Some(failure) = tool_failure {
+                        GraphOutcome::ToolFailed(failure.clone())
+                    } else {
+                        GraphOutcome::Failed(error.clone())
+                    }
+                }
                 GraphHalt::Paused { reason, .. } => {
                     let reason = reason.clone();
                     frame.observe_running_as_waiting().await?;
@@ -389,7 +428,20 @@ fn run_graph(
             frame.restore_failed_halt().await?;
             if let Some(halted) = &frame.state.halted {
                 return Ok(match halted {
-                    GraphHalt::Failed { error, .. } => GraphOutcome::Failed(error.clone()),
+                    GraphHalt::Failed {
+                        error,
+                        model_failure,
+                        tool_failure,
+                        ..
+                    } => {
+                        if let Some(failure) = model_failure {
+                            GraphOutcome::ModelFailed(failure.clone())
+                        } else if let Some(failure) = tool_failure {
+                            GraphOutcome::ToolFailed(failure.clone())
+                        } else {
+                            GraphOutcome::Failed(error.clone())
+                        }
+                    }
                     GraphHalt::Paused { reason, .. } => {
                         let reason = reason.clone();
                         frame.observe_running_as_waiting().await?;
@@ -595,6 +647,36 @@ fn run_graph(
                     }
                     r => r,
                 };
+                let (result, model_failure, tool_failure) = match result {
+                    Ok(GraphOutcome::ModelFailed(failure)) | Err(Error::ModelFailure(failure)) => {
+                        // A known, settled original model failure is distinct
+                        // from a provider/transport observation with uncertain
+                        // accounting or effects. Do not start a fresh node
+                        // attempt when the original lacks retry authority.
+                        if attempt < node.on_error.retries
+                            && !failure
+                                .details
+                                .get("_nofy_child_retry_ticket")
+                                .is_some_and(Value::is_object)
+                        {
+                            let reason = json!({"kind":"workflow_node_reconciliation_required",
+                                "node":node.id,"model_failure":failure});
+                            (Ok(GraphOutcome::Paused(reason)), None, None)
+                        } else {
+                            (
+                                Ok(GraphOutcome::Failed(failure.to_string())),
+                                Some(failure),
+                                None,
+                            )
+                        }
+                    }
+                    Ok(GraphOutcome::ToolFailed(failure)) => (
+                        Ok(GraphOutcome::Failed(failure.to_string())),
+                        None,
+                        Some(failure),
+                    ),
+                    other => (other, None, None),
+                };
                 let external_cancelled = frame.context.cancel.is_cancelled();
                 let observed_status = match &result {
                     Ok(GraphOutcome::Cancelled) | Err(Error::Cancelled) => {
@@ -663,7 +745,7 @@ fn run_graph(
                                     input,
                                 },
                             );
-                            frame.fact("node_failure",format!("node:{}:{attempt}:failure",node.id),json!({"node":node.id,"attempt":attempt,"error":error,"retry":attempt+1}));
+                            frame.fact("node_failure",format!("node:{}:{attempt}:failure",node.id),json!({"node":node.id,"attempt":attempt,"error":error,"model_failure":model_failure,"tool_failure":tool_failure,"retry":attempt+1}));
                             frame.fact(
                                 "node_start",
                                 format!("node:{}:{}:start", node.id, attempt + 1),
@@ -675,12 +757,15 @@ fn run_graph(
                                 NodeProgress::Failed {
                                     attempt,
                                     error: error.clone(),
+                                    model_failure: model_failure.clone(),
+                                    tool_failure: tool_failure.clone(),
                                 },
                             );
                             frame.fact(
                                 "node_failure",
                                 format!("node:{}:{attempt}:failure", node.id),
-                                json!({"node":node.id,"attempt":attempt,"error":error}),
+                                json!({"node":node.id,"attempt":attempt,"error":error,
+                                    "model_failure":model_failure,"tool_failure":tool_failure}),
                             );
                             match node.on_error.exhausted {
                                 FailureAction::Continue => {}
@@ -688,11 +773,20 @@ fn run_graph(
                                     frame.state.halted = Some(GraphHalt::Failed {
                                         node: node.id.clone(),
                                         error: error.clone(),
+                                        model_failure: model_failure.clone(),
+                                        tool_failure: tool_failure.clone(),
                                     });
-                                    control = Some(GraphOutcome::Failed(error));
+                                    control = Some(if let Some(failure) = model_failure {
+                                        GraphOutcome::ModelFailed(failure)
+                                    } else if let Some(failure) = tool_failure {
+                                        GraphOutcome::ToolFailed(failure)
+                                    } else {
+                                        GraphOutcome::Failed(error)
+                                    });
                                 }
                                 FailureAction::Pause => {
-                                    let reason = json!({"kind":"workflow_node_failed","node":node.id,"error":error});
+                                    let reason = json!({"kind":"workflow_node_failed","node":node.id,"error":error,
+                                        "model_failure":model_failure,"tool_failure":tool_failure});
                                     frame.state.halted = Some(GraphHalt::Paused {
                                         node: node.id.clone(),
                                         reason: reason.clone(),
@@ -714,6 +808,22 @@ fn run_graph(
                         control = Some(GraphOutcome::BudgetExceeded);
                     }
                     Ok(GraphOutcome::Checkpoint(error)) => return Err(Error::Checkpoint(error)),
+                    Ok(GraphOutcome::Storage(error)) => return Err(Error::Storage(error)),
+                    Ok(GraphOutcome::PolicyEvaluation {
+                        message,
+                        safe_to_retry,
+                    }) => {
+                        return Err(Error::PolicyEvaluation {
+                            message,
+                            safe_to_retry,
+                        });
+                    }
+                    Ok(GraphOutcome::ModelFailed(failure)) => {
+                        return Err(Error::ModelFailure(failure));
+                    }
+                    Ok(GraphOutcome::ToolFailed(failure)) => {
+                        return Err(Error::Tool(failure.to_string()));
+                    }
                     Err(error) => return Err(error),
                 }
                 if frame.state.recovering.as_ref() == Some(&node.id)

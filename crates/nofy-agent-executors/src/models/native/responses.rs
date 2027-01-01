@@ -24,11 +24,20 @@ pub(super) fn response_error(error: &Value) -> Error {
 pub(crate) struct ResponsesStream {
     state: Value,
     meter: Meter,
+    native_control: bool,
 }
 impl ResponsesStream {
     pub(crate) fn new(state: Value, cap: usize) -> Result<Self> {
         let meter = Meter::new(&state, cap)?;
-        Ok(Self { state, meter })
+        Ok(Self {
+            state,
+            meter,
+            native_control: false,
+        })
+    }
+    pub(crate) fn with_native_control(mut self, enabled: bool) -> Self {
+        self.native_control = enabled;
+        self
     }
     pub(crate) fn into_state(self) -> Value {
         self.state
@@ -104,24 +113,55 @@ impl ResponsesStream {
                 let mut response = field(&data, "response").clone();
                 if field(&response, "output").is_null() {
                     let items = nullable_array(field(&self.state, "items"))?;
-                    if items.is_empty() {
+                    let incomplete = items.is_empty()
+                        || nullable_array(field(&self.state, "completed"))?
+                            .iter()
+                            .any(|v| v.as_bool() != Some(true));
+                    if incomplete && !self.native_control {
                         return Err(reject(
                             "truncated_stream",
-                            "Responses has no completed output items",
+                            if items.is_empty() {
+                                "Responses has no completed output items"
+                            } else {
+                                "Responses left an output item incomplete"
+                            },
                         ));
                     }
-                    if nullable_array(field(&self.state, "completed"))?
-                        .iter()
-                        .any(|v| v.as_bool() != Some(true))
-                    {
-                        return Err(reject(
-                            "truncated_stream",
-                            "Responses left an output item incomplete",
-                        ));
+                    if !incomplete {
+                        object(&mut response)?
+                            .insert("output".into(), Value::Array(items.to_vec()));
+                    } else {
+                        // Preserve terminal response/usage, but do not invent missing output.
+                        meter.insert(
+                            object(&mut self.state)?,
+                            "_native_terminal_invalid_items",
+                            json!(true),
+                        )?;
                     }
-                    object(&mut response)?.insert("output".into(), Value::Array(items.to_vec()));
                 }
-                meter.replace(field_mut(object(&mut self.state)?, "response")?, response)?;
+                let state = object(&mut self.state)?;
+                if self.native_control {
+                    meter.insert(state, "_native_terminal_event", json!(kind))?;
+                }
+                meter.replace(field_mut(state, "response")?, response)?;
+                return Ok(json!({"deltas":[],"finished":true}));
+            }
+            "response.failed" | "response.cancelled"
+                if self.native_control && field(&data, "response").is_object() =>
+            {
+                let mut response = field(&data, "response").clone();
+                let event_status = if kind == "response.failed" {
+                    "failed"
+                } else {
+                    "cancelled"
+                };
+                // Do not manufacture a completed status from an inconsistent provider object.
+                let response_state = object(&mut response)?;
+                if !response_state.contains_key("status") {
+                    response_state.insert("status".into(), json!(event_status));
+                }
+                meter.insert(state, "_native_terminal_event", json!(kind))?;
+                meter.replace(field_mut(state, "response")?, response)?;
                 return Ok(json!({"deltas":[],"finished":true}));
             }
             "response.failed" => {

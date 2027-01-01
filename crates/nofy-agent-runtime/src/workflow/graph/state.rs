@@ -19,6 +19,10 @@ pub enum NodeProgress {
     Failed {
         attempt: u32,
         error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_failure: Option<crate::model::ModelFailure>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_failure: Option<Value>,
     },
     Skipped,
 }
@@ -63,8 +67,18 @@ pub struct WorkflowProgress {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GraphHalt {
-    Failed { node: String, error: String },
-    Paused { node: String, reason: Value },
+    Failed {
+        node: String,
+        error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_failure: Option<crate::model::ModelFailure>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_failure: Option<Value>,
+    },
+    Paused {
+        node: String,
+        reason: Value,
+    },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -249,6 +263,8 @@ mod tests {
         unknown_halted.halted = Some(GraphHalt::Failed {
             node: "ghost".into(),
             error: "boom".into(),
+            model_failure: None,
+            tool_failure: None,
         });
         assert!(matches!(
             validate_state(&unknown_halted, "run-1", &reference, &spec),

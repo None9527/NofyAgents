@@ -88,6 +88,8 @@ class WorkspaceHLClosureTests(unittest.TestCase):
         self.assertEqual(stall["classification"],"model_semantic_stall_settled")
         self.assertEqual(stall["runtime_evidence"],"consistent")
         self.assertEqual(stall["provider_sampling_effective"],"unknown")
+        self.assertEqual(classify(good, settled, "recipe_stalled")["classification"],
+                         "agent_semantic_stall_settled")
         for code in (400,401,429):
             self.assertEqual(classify(good,[{"status":"rejected","http_status":code}])["classification"],"provider_http_rejection")
         mismatch = {**good,"confirmed_usage":False}
@@ -97,6 +99,17 @@ class WorkspaceHLClosureTests(unittest.TestCase):
         self.assertEqual(failed["runtime_evidence"],"unresolved")
         self.assertEqual(classify(mismatch,[{"status":"completed","downstream_delivery_incomplete":True}])["runtime_evidence"],"unresolved")
         self.assertEqual(classify(good,settled,timeout=True)["classification"],"observer_deadline_unattributed")
+        for code, expected in [
+            ("completion_terminal", "protocol_response_invalid_settled"),
+            ("refusal_tool_conflict", "protocol_response_invalid_settled"),
+            ("empty_response", "model_semantic_failure_settled"),
+        ]:
+            row = classify_turn(good, settled, terminal_kind=None, observer_timeout=False,
+                                status="failed", terminal_model_failure_code=code)
+            self.assertEqual(row["classification"], expected)
+            row = classify_turn(mismatch, settled, terminal_kind=None, observer_timeout=False,
+                                status="failed", terminal_model_failure_code=code)
+            self.assertEqual(row["classification"], "runtime_observation_mismatch")
 
     def test_closure_gate_fail_closed_for_missing_evidence(self) -> None:
         cal={"calibrated":True}
@@ -635,6 +648,97 @@ class WorkspaceHLOfflineE2ETests(unittest.TestCase):
                         executor.cleanup()
                     server.shutdown(); server.server_close(); thread.join()
 
+
+
+    def test_actual_nofyd_invalid_terminal_never_executes_and_usage_is_observed(self) -> None:
+        target = Path(os.environ.get("CARGO_TARGET_DIR", REPO_ROOT / "target"))
+        if not target.is_absolute():
+            target = REPO_ROOT / target
+        nofyd, nofy, proc = (target / "debug" / name for name in ("nofyd", "nofy", "nofy-proc-daemon"))
+        if not all(p.is_file() for p in (nofyd, nofy, proc)):
+            self.skipTest("build nofyd/nofy/nofy-proc-daemon for terminal fault injection")
+        for mode in ("tool_calls", "missing", "unknown", "content_filter", "empty"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(prefix="nofy-terminal-fault-") as temp:
+                count = 0
+
+                class Provider(BaseHTTPRequestHandler):
+                    def log_message(self, *args):
+                        pass
+
+                    def do_POST(self):
+                        nonlocal count
+                        self.rfile.read(int(self.headers["Content-Length"]))
+                        count += 1
+                        if count == 1 and mode != "empty":
+                            delta = {
+                                "role": "assistant",
+                                "tool_calls": [{
+                                    "index": 0, "id": "audit-local-marker", "type": "function",
+                                    "function": {"name": "write_file", "arguments": json.dumps({
+                                        "path": "audit_terminal_marker.txt", "content": "isolated audit marker",
+                                    })},
+                                }],
+                            }
+                            finish = None if mode == "missing" else ("unrecognized_stop" if mode == "unknown" else mode)
+                        else:
+                            delta = {"role": "assistant", "content": "" if mode == "empty" else "done"}
+                            finish = "stop"
+                        chunk = {"id": "audit-fixture", "choices": [
+                            {"index": 0, "delta": delta, "finish_reason": finish}
+                        ]}
+                        data = ("data: " + json.dumps(chunk) + "\n\ndata: " + json.dumps({
+                            "choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                        }) + "\n\ndata: [DONE]\n\n").encode()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+
+                server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                executor = None
+                try:
+                    with LocalCampaignGateway(Path(temp),
+                            upstream_base_url=f"http://127.0.0.1:{server.server_port}/v1",
+                            upstream_api_key="local-audit-fixture", model="local-audit-fixture",
+                            request_limit=6, allow_loopback_http=True) as gw:
+                        old = os.environ.get(LOCAL_GATEWAY_TOKEN_ENV)
+                        os.environ[LOCAL_GATEWAY_TOKEN_ENV] = gw.token
+                        try:
+                            executor = RealNofyHostExecutor(gw, repo_root=REPO_ROOT, nofyd_bin=nofyd, nofy_bin=nofy,
+                                api_key_env=LOCAL_GATEWAY_TOKEN_ENV, scrubber=SecretScrubber([gw.token]),
+                                observer_seconds=20, keep_state=False,
+                                settings_overrides={"max_output_tokens": 32768, "reasoning_effort": None})
+                        finally:
+                            if old is None:
+                                os.environ.pop(LOCAL_GATEWAY_TOKEN_ENV, None)
+                            else:
+                                os.environ[LOCAL_GATEWAY_TOKEN_ENV] = old
+                        outcome = executor.run_turn("terminal-validation", "Only act in this isolated temporary workspace.")
+                        marker = executor.workspace_dir / "audit_terminal_marker.txt"
+                        positive = mode == "tool_calls"
+                        self.assertEqual(marker.is_file(), positive, outcome)
+                        self.assertEqual(outcome["tool_calls"], 1 if positive else 0, outcome)
+                        self.assertEqual(count, 2 if positive else 1, outcome)
+                        self.assertEqual(outcome["tokens"], count * 15, outcome)
+                        for key in ("ledger", "confirmed_usage", "physical_dispatch", "settled_gateway"):
+                            self.assertTrue(outcome["checks"][key], outcome)
+                        self.assertEqual(outcome["checks"]["terminal"], positive, outcome)
+                        self.assertEqual(outcome["gateway_after"]["states"], {"completed": count})
+                        self.assertEqual(outcome["attribution"]["runtime_evidence"], "consistent")
+                        expected = ("completed" if positive else "model_semantic_failure_settled"
+                                    if mode == "empty" else "protocol_response_invalid_settled")
+                        self.assertEqual(outcome["attribution"]["classification"], expected, outcome)
+                finally:
+                    if executor is not None:
+                        cleanup = executor.cleanup()
+                        self.assertEqual(cleanup["remaining_orphans"], 0)
+                        self.assertEqual(cleanup["zombies"], 0)
+                    server.shutdown()
+                    server.server_close()
+                    thread.join()
 
     def test_native_candidate_selftests_cannot_read_host_marker(self) -> None:
         target=Path(os.environ.get("CARGO_TARGET_DIR",REPO_ROOT/"target"))

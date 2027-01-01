@@ -315,9 +315,67 @@ while True:
         "deduplicated input_seq must never write twice: {after_text:?}"
     );
 
-    // Clean interactive exit via `input_seq = 2`.
+    // Simulate a Host disconnect after submitting the exact input frame,
+    // before reading its acknowledgement. The real writer must commit once.
+    use nofy_sandbox::protocol::{DaemonRequest, write_frame};
+    let mut stream = tokio::net::UnixStream::connect(client_v2.socket_path())
+        .await
+        .unwrap();
+    write_frame(
+        &mut stream,
+        &DaemonRequest::SessionWrite {
+            session_id: session_id.clone(),
+            input_seq: 2,
+            bytes: b"ACK_LOST\n".to_vec(),
+            eof: false,
+        },
+    )
+    .await
+    .unwrap();
+    drop(stream);
+    let receipt = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let receipts = client_v2
+                .session_input_receipts(&session_id, vec![2])
+                .await
+                .unwrap();
+            if let Some(receipt) = receipts.get(&2)
+                && receipt.state == nofy_sandbox::InputDeliveryState::Committed
+            {
+                break receipt.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let duplicate = client_v2
+        .session_write(&session_id, 2, b"ACK_LOST\n".to_vec(), false)
+        .await
+        .unwrap();
+    assert!(duplicate.deduplicated);
+    assert_eq!(
+        duplicate.confirmed_digest.as_deref(),
+        Some(receipt.digest.as_str())
+    );
+    let mut output = String::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !output.contains("ECHO:ACK_LOST") {
+            let snap = client_v2
+                .session_attach(&session_id, cursor, 0, 65536, 200)
+                .await
+                .unwrap();
+            cursor = snap.stdout.next_cursor;
+            output.push_str(&String::from_utf8_lossy(&snap.stdout.data));
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(output.matches("ECHO:ACK_LOST").count(), 1);
+
+    // Clean interactive exit via `input_seq = 3`.
     let ack2 = client_v2
-        .session_write(&session_id, 2, b"QUIT\n".to_vec(), false)
+        .session_write(&session_id, 3, b"QUIT\n".to_vec(), false)
         .await
         .unwrap();
     assert!(!ack2.deduplicated);

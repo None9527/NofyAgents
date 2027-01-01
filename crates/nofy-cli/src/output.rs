@@ -363,7 +363,37 @@ pub async fn stream_workspace_changes(
 
 async fn emit_sse_frames(stream: &mut nofy_agent_client::SseStream, format: &str) -> Result<i32> {
     let stdout = std::io::stdout();
-    while let Some(frame) = stream.next_frame().await? {
+    let mut last_cursor = None;
+    loop {
+        let Some(frame) = stream.next_frame().await.map_err(|mut err| {
+            err.details =
+                json!({"origin":"observer_stream","last_cursor":last_cursor,"cause":err.details});
+            err
+        })?
+        else {
+            break;
+        };
+        let data = frame.json().map_err(|mut err| {
+            err.details =
+                json!({"origin":"observer_stream","last_cursor":last_cursor,"cause":err.details});
+            err
+        })?;
+        if frame.event.as_deref() == Some("error") {
+            let code = data
+                .pointer("/error/code")
+                .and_then(Value::as_str)
+                .filter(|code| nofy_protocol::lookup_error_code(code).is_some())
+                .unwrap_or("unavailable");
+            let message = data
+                .pointer("/error/message")
+                .or_else(|| data.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("kernel event stream observation failed");
+            let mut err = Error::new(code, message);
+            err.details =
+                json!({"origin":"observer_stream","last_cursor":last_cursor,"stream_error":data});
+            return Err(err);
+        }
         let mut out = stdout.lock();
         if format == "text" {
             let event = frame.event.as_deref().unwrap_or("message");
@@ -373,8 +403,6 @@ async fn emit_sse_frames(stream: &mut nofy_agent_client::SseStream, format: &str
                 writeln!(out, "[{event}] {}", frame.data)?;
             }
         } else {
-            let data = serde_json::from_str::<Value>(&frame.data)
-                .unwrap_or_else(|_| Value::String(frame.data.clone()));
             let line = json!({
                 "id": frame.id,
                 "event": frame.event,
@@ -384,6 +412,9 @@ async fn emit_sse_frames(stream: &mut nofy_agent_client::SseStream, format: &str
             writeln!(out)?;
         }
         out.flush()?;
+        if let Some(cursor) = frame.id {
+            last_cursor = Some(cursor);
+        }
     }
     Ok(0)
 }
@@ -395,7 +426,7 @@ const EXIT_MEANING: &[(i32, &str)] = &[
     (5, "not found"),
     (
         6,
-        "kernel unavailable, busy, or the outcome of a write is unknown",
+        "kernel unavailable, busy, storage fault, or the outcome of a write is unknown",
     ),
     (9, "local file error"),
     (10, "unsupported operation or protocol"),

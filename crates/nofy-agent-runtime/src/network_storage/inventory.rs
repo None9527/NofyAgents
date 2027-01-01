@@ -312,7 +312,7 @@ impl NetworkRuntimeCore {
         if !owners.is_empty() || !certifications.is_empty() {
             return Err(invalid("retained proof source missing from snapshot"));
         }
-        tx.commit().await.map_err(db_error)?;
+        tx.commit().await.map_err(commit_error)?;
         scan.coverage.fingerprint = format!("{:x}", scan.hash.finalize());
         Ok(RetentionInspection {
             value,

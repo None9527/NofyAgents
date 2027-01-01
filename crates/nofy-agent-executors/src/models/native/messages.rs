@@ -13,6 +13,7 @@ pub(crate) struct MessagesStream {
     meter: Meter,
     cap: usize,
     unnamed_errors: bool,
+    native_control: bool,
 }
 impl MessagesStream {
     pub(crate) fn new(state: Value, cap: usize, unnamed_errors: bool) -> Result<Self> {
@@ -22,7 +23,12 @@ impl MessagesStream {
             meter,
             cap,
             unnamed_errors,
+            native_control: false,
         })
+    }
+    pub(crate) fn with_native_control(mut self, enabled: bool) -> Self {
+        self.native_control = enabled;
+        self
     }
     pub(crate) fn into_state(self) -> Value {
         self.state
@@ -66,6 +72,9 @@ impl MessagesStream {
                     usage.clone()
                 },
             )?;
+            if self.native_control {
+                meter.insert(state, "_native_terminal_usage", json!(true))?;
+            }
             meter.replace(field_mut(state, "message")?, data)?;
             return Ok(json!({"deltas":[],"finished":true}));
         }
@@ -284,6 +293,10 @@ impl MessagesStream {
                 {
                     meter.insert(message, key, val.clone())?;
                 }
+                if self.native_control && field(field(&data, "usage"), "output_tokens").is_number()
+                {
+                    meter.insert(state, "_native_terminal_usage", json!(true))?;
+                }
                 let usage = object(field_mut(state, "usage")?)?;
                 if let Some(values) = field(&data, "usage").as_object() {
                     for (key, val) in values {
@@ -296,10 +309,13 @@ impl MessagesStream {
                     .iter()
                     .any(|v| v.as_bool() != Some(true))
                 {
-                    return Err(reject(
-                        "truncated_stream",
-                        "Messages left a content block open",
-                    ));
+                    if !self.native_control {
+                        return Err(reject(
+                            "truncated_stream",
+                            "Messages left a content block open",
+                        ));
+                    }
+                    meter.insert(state, "_native_terminal_open_block", json!(true))?;
                 }
                 let blocks = state
                     .get("blocks")

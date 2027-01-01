@@ -71,14 +71,14 @@ impl NetworkRuntimeCore {
             .fetch_optional(conn)
             .await
             .map_err(db_error)?
-            .ok_or_else(|| invalid("managed scheduler fence missing"))?;
+            .ok_or_else(|| fence_lost("managed scheduler fence missing"))?;
         if row.try_get::<String, _>("original_key").map_err(db_error)? != KEY
             || row.try_get::<String, _>("owner").map_err(db_error)? != proof.owner()
             || row.try_get::<i64, _>("fence").map_err(db_error)? != proof.fence()
             || row.try_get::<i64, _>("expires_ms").map_err(db_error)?
                 <= row.try_get::<i64, _>("now_ms").map_err(db_error)?
         {
-            return Err(invalid("managed scheduler fence lost or expired"));
+            return Err(fence_lost("managed scheduler fence lost or expired"));
         }
         Ok(())
     }

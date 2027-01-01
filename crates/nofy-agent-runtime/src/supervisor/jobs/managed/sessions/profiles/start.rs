@@ -183,15 +183,38 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
                 .await
             {
                 Ok(p) => prepared.proposal = Some(p),
-                Err(e) => {
-                    prepared.proposal = Some(policy::Proposal {
-                        decision: policy::Decision::Deny,
-                        reason: policy::diagnostic(e),
-                        session_id: prepared.input.request.session_id.clone(),
-                        display_name: None,
-                        archive: false,
-                    })
+                Err(Error::Composition(ref message)) if message.starts_with("policy_invalid:") => {
+                    // Invalid output is a terminal validation failure, not a
+                    // policy Decision::Deny. Keep the precise command receipt.
+                    return self
+                        .store
+                        .reject_session_start(
+                            &command.command_id,
+                            &hash,
+                            "policy_invalid",
+                            &policy::diagnostic(message),
+                        )
+                        .await;
                 }
+                Err(Error::PolicyEvaluation {
+                    safe_to_retry: false,
+                    ..
+                }) => {
+                    // Do not repeat an evaluator whose effect cannot be
+                    // established. Admission was not granted; the outcome
+                    // of the attempted external evaluation is unconfirmed.
+                    return self
+                        .store
+                        .reject_session_start(
+                            &command.command_id,
+                            &hash,
+                            "policy_evaluation_unconfirmed",
+                            "policy evaluator outcome is unconfirmed; inspect original command",
+                        )
+                        .await;
+                }
+                // Pure transient/restore errors preserve the prepared intent.
+                Err(error) => return Err(error),
             }
             let proposal = prepared
                 .proposal
@@ -237,16 +260,38 @@ impl<A: RuntimeAuthority> RunSupervisor<A> {
             .store
             .apply_session_start(&lease, &command.command_id, &hash)
             .await;
-        let released = self.store.release_lease(&lease).await;
+        if let Err(error) = self.store.release_lease(&lease).await {
+            // A lease cleanup failure cannot reverse an already committed
+            // session receipt. Expiration/fencing remains authoritative.
+            eprintln!("session start lease cleanup failed: {error}");
+        }
         match result {
-            Ok(receipt) => {
-                released?;
-                Ok(receipt)
-            }
-            Err(e) => {
-                self.store
-                    .reject_session_start(&command.command_id, &hash, "conflict", &e.to_string())
+            Ok(receipt) => Ok(receipt),
+            Err(error) => {
+                // An acknowledgement may have been lost after apply. Always
+                // check the original command rather than fabricating a reject.
+                if let Ok(Some(receipt)) = self
+                    .store
+                    .replay_session_operation(&command.command_id, &hash, true)
                     .await
+                {
+                    return Ok(receipt);
+                }
+                if matches!(&error, Error::Storage(failure)
+                    if failure.kind == crate::StorageFailureKind::Conflict)
+                {
+                    return self
+                        .store
+                        .reject_session_start(
+                            &command.command_id,
+                            &hash,
+                            "conflict",
+                            &error.to_string(),
+                        )
+                        .await;
+                }
+                // Leave prepared for reconciliation/safe exact retry.
+                Err(error)
             }
         }
     }
@@ -360,9 +405,13 @@ impl SqliteStore {
             }
             if read(tx, &op.receipt.session_id)?.is_some() || load(tx, &p.request.run_id)?.is_some()
             {
-                return Err(Error::Checkpoint(
-                    "session or first root already exists; use explicit enrollment".into(),
-                ));
+                return Err(crate::StorageFailure::new(
+                    crate::StorageFailureKind::Conflict,
+                    crate::StoragePhase::Operation,
+                    "sqlite",
+                    "session or first root already exists; use explicit enrollment",
+                )
+                .into());
             }
             p.submission.require_unbound_resource_root()?;
             super::super::super::ensure_managed_run_capacity(tx, now, None)?;

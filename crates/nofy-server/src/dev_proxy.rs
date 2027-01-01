@@ -569,6 +569,7 @@ async fn proxy_api(
     request: Request,
 ) -> Result<Response, HostError> {
     let target_url = build_upstream_url(&upstream.base_url, request.method(), request.uri())?;
+    let write = !matches!(*request.method(), Method::GET | Method::HEAD);
     let method = reqwest::Method::from_bytes(request.method().as_str().as_bytes())
         .map_err(|_| HostError::Invalid("unsupported HTTP method".into()))?;
 
@@ -593,10 +594,19 @@ async fn proxy_api(
         forward = forward.body(body_bytes);
     }
 
-    let upstream_response = forward
-        .send()
-        .await
-        .map_err(|err| HostError::Unavailable(format!("upstream nofyd request failed: {err}")))?;
+    let upstream_response = forward.send().await.map_err(|err| {
+        if write && !err.is_connect() {
+            HostError::Structured {
+                code: nofy_protocol::ErrorCode::ResultUnconfirmed,
+                message:
+                    "upstream nofyd write response was interrupted; inspect the original receipt"
+                        .into(),
+                details: serde_json::json!({"origin":"transport","delivery":"unconfirmed"}),
+            }
+        } else {
+            HostError::Unavailable("upstream nofyd request failed".into())
+        }
+    })?;
 
     let status = StatusCode::from_u16(upstream_response.status().as_u16())
         .unwrap_or(StatusCode::BAD_GATEWAY);

@@ -1015,7 +1015,7 @@ impl Compiled {
             ResidentStreamState::Native(native) => {
                 let state = native.into_state();
                 count_encoded(&state, self.program.limits.max_state_bytes)?;
-                self.evaluate(json!({"phase":"finish","state":state}), spent, cap, cancel)
+                self.evaluate(json!({"phase":if self.program.native_codec.is_some_and(|codec| codec.has_native_control()) {"finish_observed"} else {"finish"},"state":state}), spent, cap, cancel)
             }
             #[cfg(feature = "rhai")]
             ResidentStreamState::Rhai(state) => {

@@ -315,6 +315,48 @@ async fn native_session_contract(url: &str) {
     );
     assert!(a.execution_record(&third).await.unwrap().is_none());
 
+    // An evaluator fault is not a policy Deny. Persist its own evidence,
+    // cancel only the unstarted affected job, and observe it across pools.
+    let faulted = format!("{base}-faulted-policy");
+    a.enqueue_program_job(submit(&faulted, "faulted policy"))
+        .await
+        .unwrap();
+    let intent = b
+        .prepare_session_admission(&faulted)
+        .await
+        .unwrap()
+        .unwrap();
+    a.persist_session_admission_fault(
+        intent.clone(),
+        SessionError {
+            code: "policy_evaluation_unconfirmed".into(),
+            message: "fixture evaluator unknown".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        b.persist_session_admission_proposal(
+            intent.clone(),
+            policy::Proposal::allow(&intent.input)
+        )
+        .await
+        .is_err()
+    );
+    let evidence = b
+        .session_policy_admission(&session, &faulted)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(evidence["phase"], "evaluation_failed");
+    assert_eq!(evidence["error"]["code"], "policy_evaluation_unconfirmed");
+    assert!(evidence["proposal"].is_null());
+    assert_eq!(
+        b.execution_job(&faulted).await.unwrap().unwrap().status,
+        JobStatus::Cancelled
+    );
+    assert!(b.execution_record(&faulted).await.unwrap().is_none());
+
     let record = |job: &ProgramJobRecord| ExecutionRecord {
         submission: Some(job.digest.clone()),
         run_id: job.submission.run_id.clone(),
@@ -679,7 +721,8 @@ async fn native_session_contract(url: &str) {
     let tree = a.session_tree(&branch_session).await.unwrap();
     assert_eq!(tree["root_session_id"], session);
     assert_eq!(tree["branches"].as_array().unwrap().len(), 1);
-    assert_eq!(b.session_turns(&session, 0, 20).await.unwrap().len(), 3);
+    // Includes the additional explicitly faulted (unstarted) turn above.
+    assert_eq!(b.session_turns(&session, 0, 20).await.unwrap().len(), 4);
     assert_eq!(
         b.session_turns(&branch_session, 0, 20).await.unwrap().len(),
         1

@@ -205,7 +205,8 @@ impl ServerHandler for NofyServer {
                 )
             })?;
 
-        let input = Value::Object(request.arguments.unwrap_or_default());
+        let mut input = Value::Object(request.arguments.unwrap_or_default());
+        let _ = engine.prepare_input(spec.operation, &mut input);
         let output = tokio::select! {
             biased;
             _ = context.ct.cancelled() => {

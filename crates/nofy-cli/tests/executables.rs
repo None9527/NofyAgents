@@ -105,7 +105,7 @@ fn contract_export_runs_offline_and_meets_counts_and_mcp_budgets() {
     assert_eq!(doc["counts"]["sdk_operations"], 43);
     assert_eq!(doc["counts"]["mcp_tools"], 41);
     assert_eq!(doc["counts"]["sse_streams"], 2);
-    assert_eq!(doc["counts"]["error_codes"], 21);
+    assert_eq!(doc["counts"]["error_codes"], 22);
     assert_eq!(doc["sse_streams"].as_array().unwrap().len(), 2);
 
     let metrics = &doc["mcp_metrics"];
@@ -432,5 +432,110 @@ async fn login_status_logout_and_sse_stream_commands_work_end_to_end() {
     assert_eq!(logout_out.status.code(), Some(0));
     let logout_env: Value = serde_json::from_slice(&logout_out.stdout).unwrap();
     assert_eq!(logout_env["data"]["removed"], true);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observer_stream_error_exits_nonzero_with_last_cursor() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let app = axum::Router::new().route("/api/v1/runs/{id}/stream", axum::routing::get(|| async {
+            ([(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                "id: 7\nevent: runtime\ndata: {\"cursor\":\"7\"}\n\nevent: error\ndata: {\"error\":{\"code\":\"unavailable\",\"message\":\"history unavailable\"}}\n\n")
+        }));
+        axum::serve(listener, app).await.unwrap();
+    });
+    let run = tokio::task::spawn_blocking(move || nofy(&url, "run", &["stream", "run", "test"]))
+        .await
+        .unwrap();
+    assert_eq!(run.code, 6, "{}", run.stdout);
+    let frames: Vec<Value> = run
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0]["id"], "7");
+    assert_eq!(frames[1]["error"]["code"], "unavailable");
+    assert_eq!(frames[1]["error"]["details"]["last_cursor"], "7");
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_cli_write_returns_the_key_actually_received_by_host() {
+    let seen = Arc::new(Mutex::new(None::<Value>));
+    let log = seen.clone();
+    let received = Arc::new(tokio::sync::Notify::new());
+    let notify = received.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let app = axum::Router::new().route(
+            "/api/v1/runs",
+            axum::routing::post(move |axum::Json(input): axum::Json<Value>| {
+                let log = log.clone();
+                let notify = notify.clone();
+                async move {
+                    *log.lock().unwrap() = Some(input);
+                    notify.notify_one();
+                    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                    axum::Json(json!({"run_id":"fixture"}))
+                }
+            }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    let cfg = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(cfg.path(), "[profiles.local]\n").unwrap();
+    #[allow(clippy::disallowed_methods)] // Reaped by wait_with_output (including error path).
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nofy"))
+        .args([
+            "--config",
+            cfg.path().to_str().unwrap(),
+            "--endpoint",
+            &url,
+            "run",
+            "start",
+            "--system",
+            "coder",
+            "--program",
+            "main",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if tokio::time::timeout(std::time::Duration::from_secs(5), received.notified())
+        .await
+        .is_err()
+    {
+        let _ = child.kill();
+        let result = child.wait_with_output().unwrap();
+        panic!(
+            "host did not receive the request: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let status = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(130));
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["status"], "unconfirmed");
+    assert_eq!(value["error"]["code"], "result_unconfirmed");
+    let original = seen.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        value["refs"]["idempotency_key"],
+        original["idempotency_key"]
+    );
+    assert!(original["idempotency_key"].is_string());
     server.abort();
 }

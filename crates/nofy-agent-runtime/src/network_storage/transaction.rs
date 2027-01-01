@@ -275,7 +275,7 @@ impl<'a> NativeTransaction<'a> {
             }
         }
         core.check_scheduler(&mut self.inner, true).await?;
-        self.inner.commit().await.map_err(db_error)?;
+        self.inner.commit().await.map_err(commit_error)?;
         // Durable commit has already succeeded. A failed advisory signal is
         // not a failed SQL command; callers poll committed evidence instead.
         if let Err(error) = self.core.observer.committed(self.hints) {

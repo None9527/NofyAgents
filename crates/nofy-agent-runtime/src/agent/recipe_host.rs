@@ -172,7 +172,29 @@ impl AgentHost<'_> {
                 data: &data,
                 observation: frame.observation.as_ref().map(|saved| &saved.value),
             };
-            let effect = binding.stage.evaluate(&input, &self.context)?;
+            // Only the host-selected registered dispatcher can mark a result
+            // as passive. A model or arbitrary result field cannot grant it.
+            let mut stage_context = self.context.clone();
+            stage_context
+                .capabilities
+                .remove::<ObservedReadOnlyResult>();
+            if let (Some(result), Some(call)) = (&result, &frame.call)
+                && !result.is_error
+                && let Some(entry) = self.tools.get(&call.name)
+                && entry.dispatch.approval_effect()
+                    == nofy_tool::runtime::dispatch::ApprovalEffect::ReadOnly
+            {
+                let call_context = crate::tools::call_context(&call.id, &self.context)?;
+                let live_wait = entry.dispatch.is_live_wait_result(
+                    &call.arguments,
+                    observed_tool_value(&result.content),
+                    &call_context,
+                );
+                stage_context
+                    .capabilities
+                    .insert(ObservedReadOnlyResult { live_wait });
+            }
+            let effect = binding.stage.evaluate(&input, &stage_context)?;
             effect.validate(frame.boundary)?;
             if let StageAction::Pause { reason } = effect.action {
                 // Explicit resume may observe changed approvals/task state.
@@ -224,13 +246,22 @@ impl AgentHost<'_> {
                         self.state.hook_progress_mut().stop_done = false;
                     }
                 }
-                StageAction::Limit { reason } => {
-                    self.state.recipe_progress_mut().halted = Some(reason);
-                    self.state.recipe_progress_mut().pending = None;
+                action @ (StageAction::Limit { .. } | StageAction::Stalled { .. }) => {
+                    let (reason, cause) = match action {
+                        StageAction::Limit { reason } => (reason, None),
+                        StageAction::Stalled { reason, cause } => (reason, Some(cause)),
+                        _ => unreachable!(),
+                    };
+                    // Keep the historical lifecycle outcome, but persist the
+                    // actual semantic cause for exact recovery/diagnostics.
+                    let progress = self.state.recipe_progress_mut();
+                    progress.halted = Some(reason);
+                    progress.halt_cause = cause;
+                    progress.pending = None;
                     self.commit().await?;
                     crate::governance::BudgetStopRecorder::record(
                         &self.context,
-                        crate::governance::BudgetStopReason::RecipeLimit,
+                        self.state.recipe_progress.budget_stop_reason(),
                     );
                     return Err(Error::BudgetExceeded);
                 }

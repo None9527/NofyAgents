@@ -14,6 +14,12 @@ pub(crate) enum ChildOutcome {
     Cancelled,
     BudgetExceeded,
     Failed(String),
+    ModelFailure(crate::model::ModelFailure),
+    Storage(crate::StorageFailure),
+    PolicyEvaluation {
+        message: String,
+        safe_to_retry: bool,
+    },
     Checkpoint(String),
 }
 
@@ -120,6 +126,7 @@ async fn invoke_child(
 pub(crate) enum ChildGroupReceipt {
     Completed { outcome: Box<RunOutcome> },
     ModelError { message: String },
+    ModelFailure { failure: crate::model::ModelFailure },
     ToolError { message: String },
     CompositionError { message: String },
 }
@@ -131,7 +138,15 @@ impl ChildGroupReceipt {
                 .capabilities
                 .get::<crate::tasks::AttachedCancellation>()
                 .is_some_and(|attached| attached.0.is_cancelled()),
-            Ok(RunOutcome::Paused { .. }) | Err(Error::Checkpoint(_)) => false,
+            Ok(RunOutcome::Paused { .. })
+            | Err(
+                Error::Checkpoint(_)
+                | Error::Storage(_)
+                | Error::PolicyEvaluation { .. }
+                | Error::GovernancePaused(_)
+                | Error::Cancelled
+                | Error::BudgetExceeded,
+            ) => false,
             Err(_) => true,
         }
     }
@@ -143,8 +158,8 @@ impl ChildGroupReceipt {
             Err(Error::Model(message)) => Ok(Self::ModelError {
                 message: message.clone(),
             }),
-            Err(Error::ModelFailure(failure)) => Ok(Self::ModelError {
-                message: failure.to_string(),
+            Err(Error::ModelFailure(failure)) => Ok(Self::ModelFailure {
+                failure: failure.clone(),
             }),
             Err(Error::Tool(message)) => Ok(Self::ToolError {
                 message: message.clone(),
@@ -161,9 +176,29 @@ impl ChildGroupReceipt {
         match self {
             Self::Completed { outcome } => Ok(*outcome),
             Self::ModelError { message } => Err(Error::Model(message)),
+            Self::ModelFailure { failure } => Err(Error::ModelFailure(failure)),
             Self::ToolError { message } => Err(Error::Tool(message)),
             Self::CompositionError { message } => Err(Error::Composition(message)),
         }
+    }
+}
+
+fn tool_error_kind(code: Option<&str>) -> nofy_tool::runtime::ToolErrorKind {
+    use nofy_tool::runtime::ToolErrorKind::*;
+    match code {
+        Some("not_implemented") => NotImplemented,
+        Some("invalid_arguments") => InvalidArguments,
+        Some("not_found") => NotFound,
+        Some("permission_denied") => PermissionDenied,
+        Some("unauthorized") => Unauthorized,
+        Some("timeout") => Timeout,
+        Some("cancelled") => Cancelled,
+        Some("rate_limited") => RateLimited,
+        Some("service_unavailable") => ServiceUnavailable,
+        Some("network_error") => NetworkError,
+        Some("execution") => Execution,
+        Some("terminal_error") => TerminalError,
+        _ => Custom,
     }
 }
 
@@ -350,7 +385,7 @@ impl ToolDispatch for ChildAgent {
                 Err(Error::GovernancePaused(reason)) => Ok(RunOutcome::Paused { reason, state: Default::default() }),
                 result => result,
             };
-            if outcome.is_err() && !matches!(&outcome,Err(Error::Checkpoint(_)))
+            if outcome.is_err() && !matches!(&outcome,Err(Error::Checkpoint(_) | Error::Storage(_) | Error::PolicyEvaluation { .. }))
                 && let Some(controller)=&controller
                     && let Err(error)=controller.record_failure(&child_context.run_id,epoch,child.composition_identity()).await {
                         let control=context.get::<ChildControl>().ok_or_else(||nofy_tool::runtime::ToolError::custom("missing_control","child journal requires a runtime control rail"))?;
@@ -361,7 +396,7 @@ impl ToolDispatch for ChildAgent {
                 observer.0.finished(&child_context,&outcome).await
                     .map_err(|e| nofy_tool::runtime::ToolError::custom("child_receipt",e.to_string()))?;
             }
-            if self.primitive.is_none() && !matches!(&outcome,Ok(RunOutcome::Paused{..}) | Err(Error::Checkpoint(_))) {
+            if self.primitive.is_none() && !matches!(&outcome,Ok(RunOutcome::Paused{..}) | Err(Error::Checkpoint(_) | Error::Storage(_) | Error::PolicyEvaluation { .. })) {
                 let status=outcome.as_ref().map_or("failed", crate::runtime_contract::run_outcome_status);
                 child_hook(&parent,&child_context,"subagent_finished",serde_json::json!({"id":child_context.run_id,"agent":child.name(),"status":status}),&context).await?;
             }
@@ -374,7 +409,24 @@ impl ToolDispatch for ChildAgent {
                             return Err(nofy_tool::runtime::ToolError::custom("attached_result", "tool program completed without its result"));
                         };
                         if *is_error {
-                            return Err(nofy_tool::runtime::ToolError::custom("attached_tool_failed", content.to_string()));
+                            // Legacy failed content may not carry a typed kind.
+                            // Preserve its text and native details while carrying
+                            // the structured current receipt unchanged.
+                            let detail = content.get("error").and_then(serde_json::Value::as_str)
+                                .map(str::to_owned).unwrap_or_else(|| content.to_string());
+                            let mut details = serde_json::json!({
+                                "code":content.get("code").and_then(serde_json::Value::as_str).unwrap_or("attached_tool_failed"),
+                                "original":content,
+                                "child_run_id": child_context.run_id,
+                                "child_thread_id": child_context.thread_id
+                            });
+                            if let Some(phase)=content.get("phase") {
+                                details["phase"]=phase.clone();
+                            }
+                            return Err(nofy_tool::runtime::ToolError::new(
+                                tool_error_kind(content.get("kind").and_then(serde_json::Value::as_str)),
+                                detail,
+                            ).with_details(details));
                         }
                         let value = content.get("value").cloned().ok_or_else(|| nofy_tool::runtime::ToolError::custom("attached_result", "tool program result has no value"))?;
                         return Ok(TypedToolOutput::from_value(id, value));
@@ -393,6 +445,32 @@ impl ToolDispatch for ChildAgent {
                 Ok(RunOutcome::Cancelled { .. }) => ChildOutcome::Cancelled,
                 Ok(RunOutcome::BudgetExceeded { .. }) => ChildOutcome::BudgetExceeded,
                 Err(Error::Checkpoint(error)) => ChildOutcome::Checkpoint(error),
+                Err(Error::Storage(error)) => ChildOutcome::Storage(error),
+                Err(Error::PolicyEvaluation { message, safe_to_retry }) =>
+                    ChildOutcome::PolicyEvaluation { message, safe_to_retry },
+                Err(Error::ModelFailure(mut failure)) => {
+                    if !failure.details.is_object() {
+                        failure.details = serde_json::json!({"native_details":failure.details});
+                    }
+                    // Attach actual runtime-assigned lineage rather than
+                    // accepting an origin supplied by a provider/tool.
+                    failure.details["_nofy_child_scope"] = serde_json::json!({
+                        "run_id":child_context.run_id,
+                        "thread_id":child_context.thread_id,
+                        "agent":child.name()
+                    });
+                    // A workflow may declare a whole-node retry. Only the
+                    // runtime's own exact settled-failure ticket supplies that
+                    // authorization predicate, not a provider status or hint.
+                    match child.model_retry_ticket(&child_context.thread_id, &child_context.run_id).await {
+                        Ok(ticket) => {
+                            failure.details["_nofy_child_retry_ticket"] = serde_json::json!(ticket);
+                            ChildOutcome::ModelFailure(failure)
+                        }
+                        Err(Error::Storage(error)) => ChildOutcome::Storage(error),
+                        Err(error) => ChildOutcome::Checkpoint(format!("child retry ticket could not be observed: {error}")),
+                    }
+                }
                 Err(error) => ChildOutcome::Failed(error.to_string()),
             };
             let control = context.get::<ChildControl>().ok_or_else(|| {
@@ -628,4 +706,38 @@ pub async fn parallel(
         agent.invoke(input.clone(), child)
     }))
     .await
+}
+
+#[cfg(test)]
+mod failure_receipt_tests {
+    use super::*;
+
+    #[test]
+    fn typed_model_failure_survives_child_receipt_and_old_string_is_readable() {
+        let failure = crate::model::ModelFailure {
+            category: "rate_limit".into(),
+            message: "limited".into(),
+            status: Some(429),
+            retryable: true,
+            retry_after_ms: Some(2500),
+            code: Some("rate_limited".into()),
+            details: serde_json::json!({"retry_document":"provider"}),
+        };
+        let result: Result<RunOutcome, Error> = Err(failure.clone().into());
+        let receipt = ChildGroupReceipt::from_result(&result).unwrap();
+        let encoded = serde_json::to_value(receipt).unwrap();
+        let restored = serde_json::from_value::<ChildGroupReceipt>(encoded).unwrap();
+        match restored.into_result() {
+            Err(Error::ModelFailure(typed)) => assert_eq!(
+                serde_json::to_value(typed).unwrap(),
+                serde_json::to_value(failure).unwrap()
+            ),
+            other => panic!("typed failure was downgraded: {other:?}"),
+        }
+        let legacy = serde_json::from_value::<ChildGroupReceipt>(
+            serde_json::json!({"kind":"model_error","message":"legacy"}),
+        )
+        .unwrap();
+        assert!(matches!(legacy.into_result(), Err(Error::Model(message)) if message=="legacy"));
+    }
 }

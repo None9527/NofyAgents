@@ -70,6 +70,82 @@ pub(super) enum CachedModel {
         partial_usage: Option<PartialFailureUsage>,
     },
 }
+/// The projection is not an accounting authority. It links an already
+/// settled, exact local failure receipt to the matching runtime usage event.
+async fn project_confirmed_failed_usage(
+    failure: &mut ModelFailure,
+    accounting: &str,
+    usage: Option<ConfirmedFailureUsage>,
+    partial: Option<PartialFailureUsage>,
+    journal: Option<crate::model::physical::Journal>,
+    operation_id: &str,
+    attempt: u32,
+    generation: u32,
+) {
+    failure.strip_confirmed_failed_usage();
+    let Some(usage) = usage else { return };
+    if operation_id.len() > 256
+        || partial.is_some()
+        || failure.retryable
+        || !matches!(
+            accounting,
+            "confirmed_failed_response" | "confirmed_unmetered_length_discard"
+        )
+    {
+        return;
+    }
+    let Some(journal) = journal else { return };
+    // Failure to obtain optional proof cannot replace the original failure.
+    let Ok(Some(receipts)) = journal.settled_local_receipts().await else {
+        return;
+    };
+    if receipts.is_empty()
+        || receipts.iter().any(|r| {
+            r.authoritative.is_some()
+                || !matches!(
+                    r.observation,
+                    Some(
+                        crate::model::physical::PhysicalObservation::Usage { .. }
+                            | crate::model::physical::PhysicalObservation::Unsent
+                    )
+                )
+        })
+    {
+        return;
+    }
+    let Ok(observed) = crate::model::physical::summarize(&receipts) else {
+        return;
+    };
+    if observed.unknown != 0
+        || observed.no_effect != 0
+        || observed.known_requests != usage.physical_requests
+        || observed.known_input != usage.input_tokens
+        || observed.known_output != usage.output_tokens
+        || observed.known_requests.saturating_add(observed.unsent) != receipts.len() as u64
+        || usage.physical_requests == 0
+        || usage
+            .input_tokens
+            .checked_add(usage.output_tokens)
+            .is_none_or(|total| total == 0)
+    {
+        return;
+    }
+    if !failure.details.is_object() {
+        let previous = std::mem::take(&mut failure.details);
+        failure.details = if previous.is_null() {
+            json!({})
+        } else {
+            json!({"provider_details":previous})
+        };
+    }
+    if let Some(details) = failure.details.as_object_mut() {
+        details.insert(crate::model::CONFIRMED_FAILED_USAGE_KEY.into(), json!({
+            "version":1,"operation_id":operation_id,"attempt":attempt,"generation":generation,
+            "input_tokens":usage.input_tokens,"output_tokens":usage.output_tokens,"physical_requests":usage.physical_requests
+        }));
+    }
+}
+
 async fn record_discarded_usage(
     context: &RunContext,
     evidence: (Option<ConfirmedFailureUsage>, Option<PartialFailureUsage>),
@@ -187,7 +263,10 @@ where
     F: FnMut(ModelDelta) -> Fut,
     Fut: Future<Output = Result<(), Error>>,
 {
-    let result = collect_inner(model, request, context, emit).await;
+    let mut result = collect_inner(model, request, context, emit).await;
+    if let Err(Error::ModelFailure(failure)) = &mut result {
+        failure.strip_confirmed_failed_usage();
+    }
     let flushed = crate::events::flush_event_sink(context).await;
     match (result, flushed) {
         (Ok(response), Ok(())) => Ok(response),
@@ -557,6 +636,16 @@ fn sealed_unknown_outcome(
         unknown_requests: physical.unknown,
     });
     Ok(Some(match result {
+        Ok(response) if response.validate_local_calls().is_err() => {
+            let failure = response.validate_local_calls().unwrap_err();
+            CachedModel::Failed {
+                failure,
+                retry_at_ms: 0,
+                accounting: "deferred_unknown".into(),
+                failure_usage: None,
+                partial_usage,
+            }
+        }
         Ok(response) => {
             let mut response = response.clone();
             if !response.info.provider.is_object() {
@@ -621,6 +710,7 @@ async fn deliver_sealed_outcome(
 ) -> Result<ModelResponse, Error> {
     match cached {
         CachedModel::Completed { mut response } => {
+            response.validate_local_calls()?;
             if let Some(journal) = recovery {
                 journal
                     .completed(context, operation_id, fingerprint, generation)
@@ -659,11 +749,12 @@ async fn deliver_sealed_outcome(
             }
         }
         CachedModel::Failed {
-            failure,
+            mut failure,
             failure_usage,
             partial_usage,
             ..
         } => {
+            failure.strip_confirmed_failed_usage();
             record_discarded_usage(
                 context,
                 (failure_usage, partial_usage),
@@ -940,7 +1031,9 @@ where
             )
             .await;
         }
-        return collect(model, request, context, &mut emit).await;
+        let response = collect(model, request, context, &mut emit).await?;
+        response.validate_local_calls()?;
+        return Ok(response);
     };
     let bound =
         crate::governance::await_resource(context, model.request_bound(&request, context)).await?;
@@ -1532,11 +1625,10 @@ where
                                 Err(Error::Cancelled | Error::BudgetExceeded) => {
                                     transport.and_then(|(_, usage)| usage)
                                 }
-                                Err(Error::ModelFailure(f))
-                                    if f.category == "protocol"
-                                        && f.code.as_deref() == Some("completion_length")
-                                        && !f.retryable =>
-                                {
+                                // A transport-owned proof is not a provider
+                                // failure claim. It covers all dispatched native requests
+                                // even in a non-journaled SDK invocation.
+                                Err(Error::ModelFailure(f)) if !f.retryable => {
                                     transport.and_then(|(_, usage)| usage)
                                 }
                                 _ => None,
@@ -1661,7 +1753,35 @@ where
                                 // independently attest the number of physical provider requests.
                                 used.model_calls = used.model_calls.max(reserved.model_calls);
                             }
-                            (CachedModel::Completed { response }, used)
+                            match response.validate_local_calls() {
+                                Ok(()) => (CachedModel::Completed { response }, used),
+                                Err(failure) => {
+                                    // Preserve the independently settled model consumption.
+                                    // The returned answer is invalid, not an unsent request.
+                                    let confirmed = (exactly_classified
+                                        && physical.known_requests > 0)
+                                        .then_some(ConfirmedFailureUsage {
+                                            input_tokens: physical.known_input,
+                                            output_tokens: physical.known_output,
+                                            physical_requests: physical.known_requests,
+                                        });
+                                    (
+                                        CachedModel::Failed {
+                                            failure,
+                                            retry_at_ms: 0,
+                                            accounting: if confirmed.is_some() {
+                                                "confirmed_failed_response"
+                                            } else {
+                                                "adapter_reported_response"
+                                            }
+                                            .into(),
+                                            failure_usage: confirmed,
+                                            partial_usage: None,
+                                        },
+                                        used,
+                                    )
+                                }
+                            }
                         }
                         Err(Error::Cancelled) => (
                             CachedModel::Stopped {
@@ -1775,6 +1895,7 @@ where
         };
         match cached {
             CachedModel::Completed { mut response } => {
+                response.validate_local_calls()?;
                 if let Some(journal) = &recovery {
                     journal
                         .completed(context, operation_id, &fingerprint, generation)
@@ -1825,12 +1946,13 @@ where
                 return Err(Error::Cancelled);
             }
             CachedModel::Failed {
-                failure,
+                mut failure,
                 retry_at_ms,
                 failure_usage,
                 partial_usage,
-                ..
+                accounting,
             } => {
+                failure.strip_confirmed_failed_usage();
                 record_discarded_usage(
                     context,
                     (failure_usage, partial_usage),
@@ -1866,6 +1988,24 @@ where
                     if let Some(slot) = discard.as_deref_mut() {
                         *slot = confirmed_discard;
                     }
+                    let proof_journal = if recovery.as_ref().is_some_and(|j| j.is_durable())
+                        && control.entries.iter().all(|entry| entry.store.is_durable())
+                    {
+                        evidence.physical_journal().ok().flatten()
+                    } else {
+                        None
+                    };
+                    project_confirmed_failed_usage(
+                        &mut failure,
+                        &accounting,
+                        failure_usage,
+                        partial_usage,
+                        proof_journal,
+                        operation_id,
+                        attempt,
+                        generation,
+                    )
+                    .await;
                     return Err(Error::ModelFailure(failure));
                 }
                 if planner.window.is_some() {

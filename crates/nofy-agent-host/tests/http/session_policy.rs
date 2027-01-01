@@ -248,6 +248,7 @@ async fn malformed_policy_output_rejects_start_without_dispatch_and_can_be_queri
     )
     .await;
     assert_eq!(failed["phase"], "rejected");
+    assert_eq!(failed["error"]["code"], "policy_invalid");
     assert!(
         kernel
             .store()

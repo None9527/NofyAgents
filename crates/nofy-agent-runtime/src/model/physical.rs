@@ -1152,6 +1152,18 @@ impl Journal {
         .then_some(state.requests))
     }
 
+    /// Original local terminal receipts for proof projection only. A retired
+    /// or reconstructed attempt requires independent reconciliation instead.
+    pub(crate) async fn settled_local_receipts(
+        &self,
+    ) -> Result<Option<Vec<PhysicalReceipt>>, Error> {
+        let (_, state) = self.load().await?;
+        Ok(
+            (state.closed && state.deferral.is_none() && state.admission.is_some())
+                .then_some(state.requests),
+        )
+    }
+
     pub(crate) async fn receipts(&self) -> Result<Vec<PhysicalReceipt>, Error> {
         Ok(self.load().await?.1.requests)
     }

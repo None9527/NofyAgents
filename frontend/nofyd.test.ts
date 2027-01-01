@@ -101,10 +101,10 @@ test('Bearer 认证头、严格请求字段与所有核心路由与 nofyd 契约
       const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined
       seen.push({ url, method, headers, body })
       if (url.endsWith('/api/v1/protocol')) return jsonResponse({ protocol: 'nofy.kernel', contract_revision: '1', transports: ['http-sse'] })
-      if (url.includes('/api/v1/sessions/send')) return jsonResponse({ session_id: 'sess-1', command_id: 'cmd-1', operation: 'session.start', phase: 'accepted', run_id: 'run-1', created: true })
-      if (url.includes('/api/v1/sessions/branch')) return jsonResponse({ session_id: 'sess-2', command_id: 'cmd-2', operation: 'session.fork', phase: 'accepted', run_id: 'run-2' })
-      if (url.includes('/api/v1/runs/run-1/inputs')) return jsonResponse({ sequence: 1, digest: 'd', envelope: {}, status: 'pending' })
-      if (url.includes('/api/v1/runs/run-1/control')) return jsonResponse({ action: 'approve', allow: true })
+      if (url.includes('/api/v1/sessions/send')) return jsonResponse({ session_id: 'sess-1', command_id: body?.idempotency_key, operation: 'session.start', phase: 'accepted', run_id: 'run-1', created: true })
+      if (url.includes('/api/v1/sessions/branch')) return jsonResponse({ session_id: 'sess-2', command_id: body?.idempotency_key, operation: 'session.fork', phase: 'accepted', run_id: 'run-2' })
+      if (url.includes('/api/v1/runs/run-1/inputs')) return jsonResponse({ sequence: 1, digest: 'd', envelope: { input_id: body?.idempotency_key }, status: 'pending' })
+      if (url.includes('/api/v1/runs/run-1/control')) return jsonResponse({ action: 'approve', run_id: 'run-1', approval_id: body?.approval_id, allow: true, scope: body?.scope, continue_run: body?.continue_run })
       return jsonResponse({ sessions: [], next_cursor: null })
     },
   })
@@ -125,20 +125,24 @@ test('Bearer 认证头、严格请求字段与所有核心路由与 nofyd 契约
   assert.ok(!seen[0].url.includes('token='))
 
   assert.equal(seen[1].url, 'http://127.0.0.1:7331/api/v1/sessions?limit=25&include_archived=true')
-  assert.deepEqual(seen[2].body, { text: '整理一下思路', approval_mode: 'ask', expected_revision: '0' })
-  assert.deepEqual(seen[3].body, { kind: 'steer', text: '先别改代码' })
+  assert.match(String(seen[2].body?.idempotency_key), /^web-[0-9a-f]{32}$/)
+  assert.deepEqual(seen[2].body, { text: '整理一下思路', approval_mode: 'ask', expected_revision: '0', idempotency_key: seen[2].body?.idempotency_key })
+  assert.match(String(seen[3].body?.idempotency_key), /^web-[0-9a-f]{32}$/)
+  assert.deepEqual(seen[3].body, { kind: 'steer', text: '先别改代码', idempotency_key: seen[3].body?.idempotency_key })
   assert.deepEqual(seen[4].body, {
     action: 'approve',
     approval_id: 'apr_0123456789abcdef',
     allow: true,
     scope: 'session',
     continue_run: true,
+    idempotency_key: seen[4].body?.idempotency_key,
   })
   assert.deepEqual(seen[5].body, {
     source_session_id: 'sess-1',
     source_run_id: 'run-1',
     through_message: 2,
     text: '换个方向试试',
+    idempotency_key: seen[5].body?.idempotency_key,
   })
   assert.equal(seen[6].url, 'http://127.0.0.1:7331/api/v1/runs/run-1/wait?mode=events&after=10&limit=50&timeout_ms=5000')
   assert.equal(seen[7].url, 'http://127.0.0.1:7331/api/v1/runs?session_id=sess-1&limit=32')
@@ -155,7 +159,8 @@ test('dev-proxy BFF 模式自动携带 x-nofy-csrf 且不在 GET 上发送或泄
       calls.push({ url: String(input), method: init?.method || 'GET', headers, credentials: init?.credentials })
       if (String(input) === '/local/bootstrap') return jsonResponse({ csrfToken: 'csrf-xyz' })
       if (String(input) === '/local/logout') return jsonResponse(null, 204)
-      return jsonResponse({ session_id: 'sess-1', command_id: 'c1', operation: 'session.start', phase: 'accepted' })
+      const body = init?.body ? JSON.parse(String(init.body)) : {}
+      return jsonResponse({ session_id: 'sess-1', command_id: body.idempotency_key, operation: 'session.start', phase: 'accepted' })
     },
   })
 
@@ -528,4 +533,98 @@ test('SessionWorkPage(无 root) 与 listRunWork(含 Stage F 附属命令) 正确
     () => client.waitRun('run-1', { mode: 'events', after: '01' }),
     NofydError,
   )
+})
+
+test('写回执不完整、连接中断、裸503保留原 key；明确拒绝不是成功', async () => {
+  const keys: string[] = []
+  let attempts = 0
+  const client = new NofydClient({
+    authMode: 'proxy',
+    fetchImpl: async (_input, init) => {
+      const body = JSON.parse(String(init?.body))
+      keys.push(body.idempotency_key)
+      attempts += 1
+      if (attempts === 1) return new Response('<html>', {status: 200})
+      if (attempts === 2) throw new TypeError('response lost')
+      if (attempts === 3) return new Response('proxy failed', {status: 503})
+      if (attempts === 4) return jsonResponse({session_id: 's', command_id: 'wrong', phase: 'applied'})
+      return jsonResponse({session_id: 's', command_id: body.idempotency_key, phase: 'rejected',
+        error: {code:'policy_invalid',message:'invalid policy result'}})
+    },
+  })
+  for (let i = 0; i < 4; i += 1) {
+    await assert.rejects(() => client.sendSession({text:'audit'}), (e: unknown) => {
+      assert.ok(e instanceof NofydError)
+      assert.equal(e.code, 'result_unconfirmed')
+      assert.equal((e.details?.refs as Record<string,unknown>).idempotency_key, keys[0])
+      return true
+    })
+  }
+  await assert.rejects(() => client.sendSession({text:'audit'}), (e: unknown) => {
+    assert.ok(e instanceof NofydError)
+    assert.equal(e.code, 'policy_invalid')
+    assert.equal(e.message, 'invalid policy result')
+    return true
+  })
+  assert.equal(new Set(keys).size, 1)
+})
+
+test('SSE 损坏帧后不跳过游标，重连从上次有效观察继续', async () => {
+  const requests: string[] = []
+  const seen: string[] = []
+  const errors: string[] = []
+  const client = new NofydClient({
+    authMode: 'proxy',
+    fetchImpl: async input => {
+      requests.push(String(input))
+      if (requests.length === 1) return new Response(
+        'id: 1\nevent: runtime\ndata: invalid-json\n\nid: 2\nevent: runtime\ndata: ' +
+        JSON.stringify(makeEnvelope('2', {type:'finished'})) + '\n\n')
+      return new Response('', {status:401})
+    },
+  })
+  await new Promise<void>(resolve => {
+    client.streamRunEvents('run-1', {
+      reconnectDelayMs: 1,
+      onEvent: event => seen.push(String(event.cursor)),
+      onError: error => errors.push(error.code),
+      onStatus: status => { if (status === 'closed') resolve() },
+    })
+  })
+  assert.deepEqual(seen, [])
+  assert.deepEqual(errors, ['unsupported_protocol','http_401'])
+  assert.ok(requests[1].includes('after=0'))
+})
+
+test('SSE EOF 截断帧不会作为完整观察投递', async () => {
+  const seen: string[] = []
+  const stream = new Response('id: 1\nevent: runtime\ndata: {"partial": true}').body!
+  await assert.rejects(() => parseSseStream(stream, frame => seen.push(frame.data)), NofydError)
+  assert.deepEqual(seen, [])
+})
+
+
+test('策略 admission rejected 但 evaluator 效果未确认时保留原回执和 key', async () => {
+  const keys: string[] = []
+  const client = new NofydClient({
+    authMode: 'proxy',
+    fetchImpl: async (_input, init) => {
+      if (init?.method === 'POST') keys.push(JSON.parse(String(init.body)).idempotency_key)
+      return jsonResponse({session_id:'s', command_id:keys[0], phase:'rejected',
+        error:{code:'policy_evaluation_unconfirmed', message:'policy effect unknown'}})
+    },
+  })
+  const verify = (error: unknown) => {
+    assert.ok(error instanceof NofydError)
+    assert.equal(error.code, 'result_unconfirmed')
+    assert.equal(error.details?.native_code, 'policy_evaluation_unconfirmed')
+    assert.equal((error.details?.refs as Record<string, unknown>).idempotency_key, keys[0])
+    assert.equal((error.details?.receipt as Record<string, unknown>).phase, 'rejected')
+    return true
+  }
+  await assert.rejects(() => client.sendSession({session_id:'s', text:'audit'}), verify)
+  await assert.rejects(() => client.inspectSessionCommand('s', keys[0]), verify)
+  await assert.rejects(() => client.sendSession({session_id:'s', text:'audit'}), verify)
+  assert.equal(keys.length, 2)
+  assert.equal(new Set(keys).size, 1)
 })

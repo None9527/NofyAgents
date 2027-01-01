@@ -106,6 +106,9 @@ impl crate::runtime_contract::RuntimeAuthorityPort for NetworkRuntimeCore {
     fn event_clock(&self) -> std::sync::Arc<dyn crate::lease::Clock> {
         std::sync::Arc::new(crate::lease::SystemClock)
     }
+    fn retryable_renew_error(&self, error: &Error) -> bool {
+        error.transient_storage_failure()
+    }
 }
 
 #[cfg(test)]

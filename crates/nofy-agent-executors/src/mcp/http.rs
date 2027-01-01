@@ -149,9 +149,18 @@ impl Connection {
         message: &Value,
         session: Option<&str>,
         context: &ToolCallContext,
+        attempt: Option<&crate::http::RemoteAttempt>,
     ) -> Result<reqwest::Response, ToolError> {
-        let response = self.request(reqwest::Method::POST, session, context).await?
-            .json(message).send().await
+        let request = self
+            .request(reqwest::Method::POST, session, context)
+            .await?
+            .json(message);
+        let (client, request) = request.build_split();
+        let request = request.map_err(|_| protocol("MCP request could not be built"))?;
+        if let Some(attempt) = attempt {
+            attempt.sending();
+        }
+        let response = client.execute(request).await
             .map_err(|_| crate::tool_error("mcp_transport", "MCP HTTP request failed; delivery/effect is unconfirmed, do not retry automatically"))?;
         if !response.status().is_success() {
             let code = if response.status() == reqwest::StatusCode::NOT_FOUND && session.is_some() {
@@ -162,7 +171,8 @@ impl Connection {
             return Err(crate::tool_error(
                 code,
                 format!("MCP HTTP returned status {}", response.status().as_u16()),
-            ));
+            )
+            .with_details(json!({"code":code, "http_status":response.status().as_u16()})));
         }
         Ok(response)
     }
@@ -172,7 +182,7 @@ impl Connection {
         session: Option<&str>,
         context: &ToolCallContext,
     ) -> Result<(), ToolError> {
-        let response = self.post(message, session, context).await?;
+        let response = self.post(message, session, context, None).await?;
         if response.status() != reqwest::StatusCode::ACCEPTED {
             return Err(protocol("MCP notification/response requires HTTP 202"));
         }

@@ -12,6 +12,11 @@ pub enum BudgetStopReason {
         max_steps: usize,
     },
     RecipeLimit,
+    /// Compatibility status is still budget_exceeded; this is a semantic
+    /// protection and explicitly does not assert resource consumption.
+    RecipeStalled {
+        cause: crate::recipe::RecipeStallCause,
+    },
     LedgerDenied {
         phase: BudgetDenialPhase,
         scope_digest: String,
@@ -64,6 +69,7 @@ impl BudgetStopReason {
     pub fn is_valid_evidence(&self) -> bool {
         match self {
             Self::AgentStepLimit { steps, max_steps } => steps >= max_steps,
+            Self::RecipeStalled { cause } => cause.is_valid_evidence(),
             Self::LedgerDenied {
                 scope_digest,
                 dimension,

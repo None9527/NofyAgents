@@ -76,6 +76,57 @@ pub use settings::{
 pub use state::{Checkpoint, Checkpointer, InMemoryCheckpointer, RunState};
 pub use tools::{ToolCatalog, ToolEntry, ToolSnapshot, ToolSource};
 
+/// Storage-originated faults do not imply a business/CAS conflict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageFailureKind {
+    Busy,
+    Unavailable,
+    Fault,
+    CommitUnknown,
+    FenceLost,
+    Conflict,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoragePhase {
+    Operation,
+    Commit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{backend} {phase:?}: {diagnostic}")]
+pub struct StorageFailure {
+    pub kind: StorageFailureKind,
+    pub phase: StoragePhase,
+    pub backend: &'static str,
+    /// SQLSTATE or SQLite extended result number, never raw driver text.
+    pub native_code: Option<String>,
+    /// Safe diagnostics only: never embed connection credentials or SQL values.
+    pub diagnostic: String,
+}
+impl StorageFailure {
+    pub fn new(
+        kind: StorageFailureKind,
+        phase: StoragePhase,
+        backend: &'static str,
+        diagnostic: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind,
+            phase,
+            backend,
+            native_code: None,
+            diagnostic: diagnostic.into(),
+        }
+    }
+    pub fn with_native_code(mut self, native_code: impl Into<String>) -> Self {
+        self.native_code = Some(native_code.into());
+        self
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid agent composition: {0}")]
@@ -88,10 +139,26 @@ pub enum Error {
     Tool(String),
     #[error("checkpoint failed: {0}")]
     Checkpoint(String),
+    #[error("storage failed: {0}")]
+    Storage(#[from] StorageFailure),
+    /// A policy executor did not reach a decision. Distinguish a proven-pure
+    /// evaluation failure from an evaluator with an unconfirmed outcome.
+    #[error("session policy evaluation failed: {message}")]
+    PolicyEvaluation {
+        message: String,
+        safe_to_retry: bool,
+    },
     #[error("agent run cancelled")]
     Cancelled,
     #[error("agent run exceeded its execution budget")]
     BudgetExceeded,
     #[error("governed operation requires reconciliation: {0}")]
     GovernancePaused(serde_json::Value),
+}
+
+impl Error {
+    pub fn transient_storage_failure(&self) -> bool {
+        matches!(self, Self::Storage(failure) if matches!(failure.kind,
+            StorageFailureKind::Busy | StorageFailureKind::Unavailable))
+    }
 }

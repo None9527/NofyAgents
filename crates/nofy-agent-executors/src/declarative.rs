@@ -3,7 +3,7 @@
 mod source;
 use crate::{
     config::{self, JsonBinding, ToolContract},
-    http::{HttpConnection, HttpDispatch, Method},
+    http::{HttpConnection, HttpDispatch, Method, RemoteAttempt},
     resources::CredentialProvider,
     transport::http::{PolicyError, join_endpoint, parse_directory_base, validate_network_policy},
 };
@@ -264,9 +264,10 @@ impl ToolDispatch for ConnectedDispatch {
             .get::<nofy_tool::runtime::Cancellation>()
             .map(|c| c.0.clone())
             .unwrap_or_default();
+        let attempt = RemoteAttempt::default();
         let operation = async {
             let dispatch = self.dispatch().await?;
-            dispatch.execute(id, args, &context).await
+            dispatch.execute(id, args, &context, &attempt).await
         };
         let result = tokio::select! {
             biased;
@@ -275,6 +276,9 @@ impl ToolDispatch for ConnectedDispatch {
                 result.unwrap_or_else(|_| Err(crate::tool_error("timeout", "HTTP tool timed out")))
             }
         };
-        nofy_tool::runtime::terminal_only(result)
+        nofy_tool::runtime::terminal_only(attempt.classify(
+            self.approval_effect() == nofy_tool::runtime::dispatch::ApprovalEffect::ReadOnly,
+            result,
+        ))
     }
 }

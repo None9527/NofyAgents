@@ -83,7 +83,7 @@ impl NetworkRuntimeCore {
             5 | 6 => self.probe_history_catalog().await?,
             _ => return Err(invalid("unrecognized history catalog schema")),
         }
-        tx.commit().await.map_err(db_error)
+        tx.commit().await.map_err(commit_error)
     }
 
     /// Called only during guarded additive schema admission (not read/reopen).

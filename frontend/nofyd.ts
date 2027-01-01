@@ -157,7 +157,7 @@ export interface SessionReceipt {
   policy_revision?: string | null
   session?: SessionState | null
   run_id?: string | null
-  error?: string | null
+  error?: string | { code: string; message: string } | null
   created?: boolean
   binding?: unknown
 }
@@ -375,6 +375,8 @@ export interface RunRecoveryView {
   approvals: PendingApprovalItem[]
   human_gates: HumanGateItem[]
   model_retry: ModelRetryItem | null
+  complete?: boolean
+  issues?: { target_run_id: string; part: string; code: string; message: string }[]
   reconciliation: {
     root_tool: unknown
     children: unknown[]
@@ -581,6 +583,13 @@ function compactObject<T extends Record<string, unknown>>(obj: T): Record<string
   return out
 }
 
+export function newOperationKey(): string {
+  // getRandomValues is available for local development on non-secure LAN
+  // origins too; never use an insecure random fallback for command identity.
+  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16))
+  return 'web-' + Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+}
+
 function normalizeBaseUrl(config: Pick<ConnectionConfig, 'authMode' | 'endpoint'>): string {
   if (config.authMode !== 'direct') return ''
   return config.endpoint.trim().replace(/\/+$/, '')
@@ -602,7 +611,9 @@ export async function parseSseStream(
   signal?: AbortSignal,
 ): Promise<void> {
   const reader = stream.getReader()
-  const decoder = new TextDecoder('utf-8')
+  const decoder = new TextDecoder('utf-8', { fatal: true })
+  const maxFrameUnits = 8 * 1024 * 1024
+  let dataUnits = 0
   let buffer = ''
   let eventName = 'message'
   let eventId = ''
@@ -620,6 +631,7 @@ export async function parseSseStream(
     })
     eventName = 'message'
     dataLines = []
+    dataUnits = 0
   }
 
   const processLine = (rawLine: string) => {
@@ -634,7 +646,11 @@ export async function parseSseStream(
     let value = colon === -1 ? '' : line.slice(colon + 1)
     if (value.startsWith(' ')) value = value.slice(1)
     if (field === 'event') eventName = value
-    else if (field === 'data') dataLines.push(value)
+    else if (field === 'data') {
+      dataUnits += value.length + 1
+      if (dataUnits > maxFrameUnits) throw new NofydError('事件流单帧超出传输边界', 0, 'unsupported_protocol')
+      dataLines.push(value)
+    }
     else if (field === 'id' && !value.includes('\0')) eventId = value
   }
 
@@ -656,14 +672,44 @@ export async function parseSseStream(
         processLine(line)
         newlineIndex = buffer.indexOf('\n')
       }
+      if (buffer.length > maxFrameUnits) throw new NofydError('事件流单行超出传输边界', 0, 'unsupported_protocol')
     }
-    buffer += decoder.decode()
-    if (buffer.length > 0) processLine(buffer)
-    dispatch()
+    if (!signal?.aborted) {
+      buffer += decoder.decode()
+      if (buffer.length > 0 || dataLines.length > 0 || eventName !== 'message') {
+        throw new NofydError('事件流在帧未完成时断开', 0, 'stream_disconnected')
+      }
+    }
+  } catch (error) {
+    // Abandon this unread response before reconnecting from the last
+    // acknowledged cursor. Never consume later frames after a broken frame.
+    await reader.cancel().catch(() => {})
+    throw error
   } finally {
     signal?.removeEventListener('abort', onAbort)
     reader.releaseLock()
   }
+}
+
+function parseStreamJson(data: string): unknown {
+  try {
+    return JSON.parse(data)
+  } catch {
+    throw new NofydError('事件流 JSON 无效，保留最后已确认游标重连', 0, 'unsupported_protocol')
+  }
+}
+
+function reconnectWait(delay: number, signal: AbortSignal): Promise<void> {
+  return new Promise(resolve => {
+    if (signal.aborted) { resolve(); return }
+    const finish = () => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', finish)
+      resolve()
+    }
+    const timer = setTimeout(finish, delay)
+    signal.addEventListener('abort', finish, { once: true })
+  })
 }
 
 export interface NofydClientOptions {
@@ -680,6 +726,8 @@ export class NofydClient {
   private readonly token: string
   private csrfToken: string
   private readonly fetchImpl: typeof fetch
+  // Logical write identity survives transport uncertainty in this client.
+  private readonly pendingWrites = new Map<string, string>()
 
   constructor(options: NofydClientOptions) {
     this.authMode = options.authMode
@@ -725,6 +773,23 @@ export class NofydClient {
     body?: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<T> {
+    const write = method === 'POST' && path.startsWith('/api/v1/') && body?.dry_run !== true
+    const signature = write ? path + JSON.stringify(body || {}) : ''
+    if (write && body && !body.idempotency_key) {
+      const key = this.pendingWrites.get(signature) || newOperationKey()
+      body = { ...body, idempotency_key: key }
+      this.pendingWrites.set(signature, key)
+    }
+    const refs = (write && body) ? {
+      idempotency_key: body.idempotency_key,
+      session_id: body.session_id,
+      run_id: body.run_id,
+      path,
+    } : undefined
+    const unknown = (status: number, reason: string) => new NofydError(
+      '服务端尚未确认操作结果，请按原始请求身份核实，不要另发新请求。',
+      status, 'result_unconfirmed', { reason, refs, delivery: 'unconfirmed' },
+    )
     const url = `${this.baseUrl}${path}`
     const headers = this.headers(method, body ? { 'Content-Type': 'application/json' } : undefined)
     let response: Response
@@ -737,6 +802,7 @@ export class NofydClient {
         signal,
       })
     } catch (error) {
+      if (write) throw unknown(0, signal?.aborted ? 'aborted_after_dispatch' : 'transport')
       if (signal?.aborted) {
         throw new NofydError('请求已取消', 0, 'aborted')
       }
@@ -752,10 +818,17 @@ export class NofydClient {
     }
 
     if (response.status === 204) {
+      if (write) throw unknown(response.status, 'missing_write_receipt')
       return undefined as T
     }
 
-    const text = await response.text()
+    let text: string
+    try {
+      text = await response.text()
+    } catch {
+      if (write) throw unknown(response.status, 'response_interrupted')
+      throw new NofydError('nofyd 响应读取中断', response.status, 'unavailable')
+    }
     let parsed: unknown = undefined
     if (text) {
       try {
@@ -777,9 +850,74 @@ export class NofydClient {
             : response.status === 503
               ? 'nofyd 暂时不可用或结果尚未确认'
               : `请求失败 (${response.status})`)
-      throw new NofydError(message, response.status, code, envelope?.error?.details)
+      const knownServerRejection =
+        ((code === 'busy' || code === 'unavailable') && response.status === 503) ||
+        (code === 'storage_fault' && response.status === 500)
+      if (write && response.status >= 500 && code !== 'result_unconfirmed' &&
+          !(knownServerRejection && typeof envelope?.error?.message === 'string')) {
+        throw unknown(response.status, 'unclassified_server_response')
+      }
+      if (write && code === 'result_unconfirmed') {
+        throw new NofydError(message, response.status, code, { ...envelope?.error?.details, refs, delivery: 'unconfirmed' })
+      }
+      if (write && code !== 'busy' && code !== 'unavailable') this.pendingWrites.delete(signature)
+      throw new NofydError(message, response.status, code, { ...envelope?.error?.details, refs })
     }
 
+    if (write) {
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw unknown(response.status, 'invalid_receipt_shape')
+      }
+      const value = parsed as Record<string, unknown>
+      const key = body?.idempotency_key
+      if (path.includes('/sessions/')) {
+        if (typeof value.session_id !== 'string' || typeof value.command_id !== 'string' ||
+            typeof value.phase !== 'string' || value.command_id !== key ||
+            (typeof body?.session_id === 'string' && value.session_id !== body.session_id)) {
+          throw unknown(response.status, 'receipt_identity_or_shape')
+        }
+        if (value.phase === 'rejected') {
+          const error = value.error as SessionReceipt['error']
+          const nativeCode = typeof error === 'object' && error?.code ? error.code : 'policy_rejected'
+          const message = typeof error === 'string' ? error : error?.message || '会话操作被拒绝'
+          if (nativeCode === 'policy_evaluation_unconfirmed' || nativeCode === 'result_unconfirmed') {
+            // The admission was not granted, but evaluator effects are unknown.
+            // Retain the original pending key instead of authorizing a new ID.
+            throw new NofydError(message, response.status, 'result_unconfirmed',
+              { receipt: value, refs, native_code: nativeCode, delivery: 'unconfirmed' })
+          }
+          this.pendingWrites.delete(signature)
+          throw new NofydError(message, response.status, nativeCode, { receipt: value, refs })
+        }
+        if (!['accepted', 'prepared', 'applied', 'completed'].includes(value.phase)) {
+          throw unknown(response.status, 'unknown_receipt_phase')
+        }
+      } else if (path.endsWith('/inputs')) {
+        const delivery = value as unknown as MailDelivery
+        if (delivery.envelope?.input_id !== key || !['pending', 'claimed', 'delivered', 'rejected'].includes(delivery.status)) {
+          throw unknown(response.status, 'receipt_identity_or_shape')
+        }
+        if (delivery.status === 'rejected') {
+          this.pendingWrites.delete(signature)
+          throw new NofydError(delivery.reason || '输入未被接纳', response.status, 'policy_rejected', { receipt: value, refs })
+        }
+      } else if (path.endsWith('/control')) {
+        // Control actions acknowledge a command, not its asynchronously
+        // executed result. Accept the root action receipt or nested work receipt.
+        const record = value.record as Record<string, unknown> | undefined
+        const receipt = value.receipt as Record<string, unknown> | undefined
+        const action = record?.action as Record<string, unknown> | undefined
+        const returned = value.command_id ?? receipt?.command_id ?? action?.command_id
+        const approved = body?.action === 'approve' && value.action === 'approve' &&
+          value.approval_id === body.approval_id && value.allow === body.allow &&
+          value.scope === body.scope && value.continue_run === body.continue_run
+        const workControl = typeof value.work_id === 'string' && typeof value.phase === 'string'
+        if (!approved && (returned !== key || (!workControl && value.action !== body?.action))) {
+          throw unknown(response.status, 'receipt_identity_or_shape')
+        }
+      }
+      this.pendingWrites.delete(signature)
+    }
     return parsed as T
   }
 
@@ -838,6 +976,23 @@ export class NofydClient {
       idempotency_key: input.idempotency_key,
     })
     return this.request<SessionReceipt>('POST', '/api/v1/sessions/send', payload, signal)
+  }
+
+  async inspectSessionCommand(sessionId: string, commandId: string): Promise<SessionReceipt> {
+    const receipt = await this.request<SessionReceipt>('GET', '/api/v1/sessions/' + encodeURIComponent(sessionId) +
+      buildQuery({ view: 'command', command_id: commandId }))
+    const error = receipt?.error
+    const nativeCode = typeof error === 'object' && error?.code
+    if (receipt?.phase === 'rejected' && (nativeCode === 'policy_evaluation_unconfirmed' || nativeCode === 'result_unconfirmed')) {
+      throw new NofydError(typeof error === 'object' && error?.message || '会话策略执行结果待确认', 200, 'result_unconfirmed',
+        { receipt, refs: { session_id: sessionId, idempotency_key: commandId }, native_code: nativeCode, delivery: 'unconfirmed' })
+    }
+    return receipt
+  }
+
+  async inspectInputReceipt(runId: string, inputId: string): Promise<MailDelivery> {
+    return this.request<MailDelivery>('GET', '/api/v1/runs/' + encodeURIComponent(runId) +
+      buildQuery({ input_id: inputId }))
   }
 
   async inspectSessionSummary(sessionId: string, signal?: AbortSignal): Promise<SessionState> {
@@ -1206,36 +1361,32 @@ export class NofydClient {
               fatal = true
             }
           } else {
-            attempt = 0
             options.onStatus?.('open')
             await parseSseStream(
               response.body,
               frame => {
                 if (frame.event === 'error') {
-                  try {
-                    const payload = JSON.parse(frame.data) as { message?: string }
-                    options.onError?.(new NofydError(payload.message || '事件流出错', 500, 'stream_error'))
-                  } catch {
-                    options.onError?.(new NofydError(frame.data || '事件流出错', 500, 'stream_error'))
-                  }
-                  return
+                  const payload = parseStreamJson(frame.data) as ErrorEnvelopePayload & { message?: string }
+                  throw new NofydError(payload.error?.message || payload.message || '事件流出错', 0,
+                    payload.error?.code || 'stream_error', { ...payload.error?.details, last_cursor: lastCursor.toString() })
                 }
                 if (frame.event !== 'runtime') return
-                let envelope: EventEnvelope
-                try {
-                  envelope = JSON.parse(frame.data) as EventEnvelope
-                } catch {
-                  return
+                const envelope = parseStreamJson(frame.data) as EventEnvelope
+                if (!envelope || envelope.version !== 1 || !envelope.scope || !envelope.event ||
+                    typeof envelope.event.type !== 'string' || typeof envelope.scope.root_run_id !== 'string') {
+                  throw new NofydError('事件流回执结构无效', 0, 'unsupported_protocol', { last_cursor: lastCursor.toString() })
                 }
                 const cursorRaw = frame.id || String(envelope.cursor)
-                try {
-                  const cursor = BigInt(formatExactCursor(cursorRaw))
-                  if (cursor <= lastCursor) return
-                  lastCursor = cursor
-                  options.onEvent({ ...envelope, cursor: cursorRaw })
-                } catch {
-                  // Ignore malformed cursor frame without crashing UI.
+                const cursor = BigInt(formatExactCursor(cursorRaw))
+                if (typeof envelope.cursor === 'string' || Number.isSafeInteger(envelope.cursor)) {
+                  if (formatExactCursor(envelope.cursor) !== cursorRaw) {
+                    throw new NofydError('事件流游标身份不一致', 0, 'unsupported_protocol', { last_cursor: lastCursor.toString() })
+                  }
                 }
+                if (cursor <= lastCursor) return
+                options.onEvent({ ...envelope, cursor: cursorRaw })
+                lastCursor = cursor
+                attempt = 0
               },
               controller.signal,
             )
@@ -1252,17 +1403,7 @@ export class NofydClient {
         if (!reconnect || fatal || controller.signal.aborted) break
         attempt += 1
         const delay = Math.min(10000, baseDelay * Math.min(6, attempt))
-        await new Promise<void>(resolve => {
-          const timer = setTimeout(resolve, delay)
-          controller.signal.addEventListener(
-            'abort',
-            () => {
-              clearTimeout(timer)
-              resolve()
-            },
-            { once: true },
-          )
-        })
+        await reconnectWait(delay, controller.signal)
       }
       options.onStatus?.('closed')
     }
@@ -1298,25 +1439,27 @@ export class NofydClient {
             signal: controller.signal,
           })
           if (!response.ok || !response.body) {
-            const err = new NofydError(`工作区变更流失败 (${response.status})`, response.status, `http_${response.status}`)
+            const payload = await response.json().catch(() => null) as ErrorEnvelopePayload | null
+            const err = new NofydError(payload?.error?.message || '工作区变更流失败 (' + response.status + ')',
+              response.status, payload?.error?.code || 'http_' + response.status, payload?.error?.details)
             options.onError?.(err)
             if (response.status === 401 || response.status === 403) fatal = true
           } else {
-            attempt = 0
             options.onStatus?.('open')
             await parseSseStream(
               response.body,
               frame => {
-                if (frame.event !== 'workspace') return
-                try {
-                  const data = JSON.parse(frame.data) as Partial<WorkspaceChangeEvent>
-                  options.onChange({
-                    sessions: Boolean(data.sessions),
-                    runs: Boolean(data.runs),
-                  })
-                } catch {
-                  // Ignore malformed frame.
+                if (frame.event === 'error') {
+                  const data = parseStreamJson(frame.data) as ErrorEnvelopePayload & { message?: string }
+                  throw new NofydError(data.error?.message || data.message || '工作区事件流出错', 0, data.error?.code || 'stream_error', data.error?.details)
                 }
+                if (frame.event !== 'workspace') return
+                const data = parseStreamJson(frame.data) as Partial<WorkspaceChangeEvent>
+                if (!data || typeof data.sessions !== 'boolean' || typeof data.runs !== 'boolean') {
+                  throw new NofydError('工作区事件流回执结构无效', 0, 'unsupported_protocol')
+                }
+                options.onChange({ sessions: data.sessions, runs: data.runs })
+                attempt = 0
               },
               controller.signal,
             )
@@ -1332,17 +1475,7 @@ export class NofydClient {
         if (!reconnect || fatal || controller.signal.aborted) break
         attempt += 1
         const delay = Math.min(12000, baseDelay * Math.min(6, attempt))
-        await new Promise<void>(resolve => {
-          const timer = setTimeout(resolve, delay)
-          controller.signal.addEventListener(
-            'abort',
-            () => {
-              clearTimeout(timer)
-              resolve()
-            },
-            { once: true },
-          )
-        })
+        await reconnectWait(delay, controller.signal)
       }
       options.onStatus?.('closed')
     }

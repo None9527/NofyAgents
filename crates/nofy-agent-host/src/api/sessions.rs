@@ -346,7 +346,9 @@ async fn send(
 
         let mut target_system = None;
         let mut _admitted_guard = None;
-        if let Some(view) = host.runtime_queries().session(&session_id).await? {
+        if prior_op.is_none()
+            && let Some(view) = host.runtime_queries().session(&session_id).await?
+        {
             let desired_release = match &view.session.pin_mode {
                 SessionPinMode::FollowActive => host
                     .control
@@ -386,7 +388,11 @@ async fn send(
             .await?;
         host.wake.notify_one();
         let mut out = project_session_receipt(receipt)?;
-        let turn_binding = binding_native(&host, &session_id, &run_id).await?;
+        let turn_binding = if out.get("phase").and_then(Value::as_str) == Some("rejected") {
+            Value::Null
+        } else {
+            binding_native(&host, &session_id, &run_id).await?
+        };
         if let Some(obj) = out.as_object_mut() {
             obj.insert("created".into(), json!(false));
             obj.insert("binding".into(), turn_binding);
@@ -404,8 +410,34 @@ async fn send(
             actual: None,
         }));
     }
-    let (system_name, release, program, compiled) =
-        releases::resolve_run_target(&host, input.system, input.release, input.program).await?;
+    let (system_name, release, program, compiled) = if prior_op.as_deref() == Some("session.start")
+    {
+        let stored = host
+            .runtime_queries()
+            .session_command_request(&session_id, &command_id)
+            .await?
+            .ok_or_else(|| {
+                HostError::Unavailable("original session command request missing".into())
+            })?;
+        let start: SessionStart = serde_json::from_value(stored).map_err(|_| {
+            HostError::Unavailable("original session command request malformed".into())
+        })?;
+        let frozen: ManagedRunRequest = serde_json::from_str(&start.request_json)
+            .map_err(|_| HostError::Unavailable("original session target malformed".into()))?;
+        if input.expected_revision.is_some_and(|rev| rev.value() != 0) {
+            return Err(HostError::Control(ControlError::CommandConflict));
+        }
+        (
+            input.system.unwrap_or(frozen.system),
+            input.release.unwrap_or(frozen.release),
+            input.program.unwrap_or(frozen.program),
+            None,
+        )
+    } else {
+        let (system, release, program, compiled) =
+            releases::resolve_run_target(&host, input.system, input.release, input.program).await?;
+        (system, release, program, Some(compiled))
+    };
     let run_id = match input.run_id {
         Some(id) => id,
         None => match &input.idempotency_key {
@@ -444,6 +476,8 @@ async fn send(
         }
         return Ok(Json(out));
     }
+    let compiled =
+        compiled.ok_or_else(|| HostError::Unavailable("missing prepared session target".into()))?;
     let _admitted = host
         .admit(extension::AdmissionTarget::Program(
             compiled.program(&program)?,
@@ -658,7 +692,6 @@ async fn branch(
         .thread_id
         .unwrap_or_else(|| format!("thread-{new_session_id}"));
 
-    let source_state = session_state(&host, &input.source_session_id).await?;
     let prior_receipt = if input.idempotency_key.is_some() {
         host.runtime_queries()
             .session_command_receipt(&new_session_id, &command_id)
@@ -667,10 +700,36 @@ async fn branch(
         None
     };
 
+    let prior_fork: Option<SessionFork> = if prior_receipt.is_some() {
+        let stored = host
+            .runtime_queries()
+            .session_command_request(&new_session_id, &command_id)
+            .await?
+            .ok_or_else(|| {
+                HostError::Unavailable("original fork command request missing".into())
+            })?;
+        Some(
+            serde_json::from_value(stored)
+                .map_err(|_| HostError::Control(ControlError::CommandConflict))?,
+        )
+    } else {
+        None
+    };
+    let source_state = if prior_fork.is_none() {
+        Some(session_state(&host, &input.source_session_id).await?)
+    } else {
+        None
+    };
+
     let expected_source_session_revision = match input.expected_revision {
         Some(rev) => {
             if prior_receipt.is_none() {
-                let actual = exact_u64(&source_state.session_revision)?;
+                let actual = exact_u64(
+                    &source_state
+                        .as_ref()
+                        .ok_or(HostError::NotFound)?
+                        .session_revision,
+                )?;
                 if rev.value() != actual {
                     return Err(HostError::Control(ControlError::Conflict {
                         expected: Some(rev.value()),
@@ -680,24 +739,32 @@ async fn branch(
             }
             rev.as_canonical_string()
         }
-        None => source_state.session_revision.clone(),
+        None => prior_fork
+            .as_ref()
+            .map(|f| f.source.expected_source_session_revision.clone())
+            .or_else(|| source_state.as_ref().map(|s| s.session_revision.clone()))
+            .ok_or(HostError::NotFound)?,
     };
 
     let source_run_id = match input.source_run_id {
         Some(id) => id,
-        None => match source_state.active_run_id.clone() {
-            Some(active) => active,
-            None => {
-                let turns = host
-                    .runtime_queries()
-                    .session_turns(&input.source_session_id, 0, 256)
-                    .await?;
-                turns
-                    .last()
-                    .map(|t| t.run_id.clone())
-                    .unwrap_or_else(|| source_state.root_run_id.clone())
+        None if prior_fork.is_some() => prior_fork.as_ref().unwrap().source.source_run_id.clone(),
+        None => {
+            let source_state = source_state.as_ref().ok_or(HostError::NotFound)?;
+            match source_state.active_run_id.clone() {
+                Some(active) => active,
+                None => {
+                    let turns = host
+                        .runtime_queries()
+                        .session_turns(&input.source_session_id, 0, 256)
+                        .await?;
+                    turns
+                        .last()
+                        .map(|t| t.run_id.clone())
+                        .unwrap_or_else(|| source_state.root_run_id.clone())
+                }
             }
-        },
+        }
     };
     let through_message = input
         .through_message
@@ -707,13 +774,21 @@ async fn branch(
         })
         .transpose()?;
 
-    let target_system = input.system.unwrap_or_else(|| source_state.system.clone());
-    let target_release = input
-        .release
-        .unwrap_or_else(|| source_state.release.clone());
-    let target_program = input
-        .program
-        .unwrap_or_else(|| source_state.program.clone());
+    let (system, release, program) = if let Some(fork) = &prior_fork {
+        let frozen: ManagedRunRequest = serde_json::from_str(&fork.start.request_json)
+            .map_err(|_| HostError::Unavailable("original fork target malformed".into()))?;
+        (frozen.system, frozen.release, frozen.program)
+    } else {
+        let source = source_state.as_ref().ok_or(HostError::NotFound)?;
+        (
+            source.system.clone(),
+            source.release.clone(),
+            source.program.clone(),
+        )
+    };
+    let target_system = input.system.unwrap_or(system);
+    let target_release = input.release.unwrap_or(release);
+    let target_program = input.program.unwrap_or(program);
     let message = parse_message(input.text, input.attachments)?;
 
     let root = ManagedRunRequest {

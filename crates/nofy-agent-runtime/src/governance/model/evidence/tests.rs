@@ -2043,6 +2043,145 @@ async fn recovery_window_allows_more_than_five_safe_attempts_without_bypassing_h
 
 #[cfg(feature = "sqlite")]
 #[tokio::test]
+async fn generic_semantic_failure_projection_requires_exact_closed_durable_physical_receipts() {
+    use crate::{
+        context::ContextBinding,
+        durable::SqliteStore,
+        model::physical::PhysicalObservation,
+        model::{CONFIRMED_FAILED_USAGE_KEY, ModelDispatch, ModelRequestBound},
+        model_journal::ModelJournalBinding,
+    };
+    struct Semantic {
+        calls: AtomicUsize,
+        known: bool,
+    }
+    #[async_trait::async_trait]
+    impl Model for Semantic {
+        fn tracks_dispatch(&self) -> bool {
+            true
+        }
+        fn supports_deferred_accounting(&self) -> bool {
+            true
+        }
+        async fn request_bound(
+            &self,
+            _: &ModelRequest,
+            _: &RunContext,
+        ) -> Result<ModelRequestBound, Error> {
+            Ok(ModelRequestBound {
+                max_calls: 1,
+                max_input_tokens: Some(100),
+                max_output_tokens: Some(50),
+            })
+        }
+        async fn complete(
+            &self,
+            _: ModelRequest,
+            context: &RunContext,
+        ) -> Result<ModelResponse, Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.known {
+                let dispatch = context.capabilities.get::<ModelDispatch>().unwrap();
+                let call = dispatch
+                    .before_physical_send("a".repeat(64), "b".repeat(64))
+                    .await?;
+                call.observe(PhysicalObservation::Usage {
+                    input_tokens: 17,
+                    output_tokens: 9,
+                })
+                .await?;
+            }
+            Err(ModelFailure {
+                category: "protocol".into(),
+                message: "invalid schema output".into(),
+                status: None,
+                retryable: false,
+                retry_after_ms: None,
+                code: Some("structured_output_invalid".into()),
+                details: json!({(CONFIRMED_FAILED_USAGE_KEY):{"version":1,"input_tokens":999999}}),
+            }
+            .into())
+        }
+    }
+    for (metered, known) in [(true, true), (true, false), (false, true), (false, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SqliteStore::open(&dir.path().join("proof.sqlite")).unwrap());
+        let profile = Arc::new(
+            GovernanceProfile::new(
+                Arc::new(
+                    InstalledBudget::install(
+                        store.clone(),
+                        BudgetLimits::default(),
+                        "generic-proof",
+                        1,
+                    )
+                    .unwrap(),
+                ),
+                BudgetLimits {
+                    max_model_calls: Some(10),
+                    ..Default::default()
+                },
+                ModelRetryPolicy::default(),
+            )
+            .unwrap(),
+        );
+        let mut ctx = RunContext::new("thread", "run");
+        let _guard = if metered {
+            Some(
+                runtime::prepare(std::slice::from_ref(&profile), &mut ctx, false)
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        ModelJournalBinding.bind(&mut ctx).unwrap();
+        ctx.capabilities
+            .insert(ModelRecovery::new(store.clone(), "composition", &ctx));
+        let model = Semantic {
+            calls: AtomicUsize::new(0),
+            known,
+        };
+        for _ in 0..2 {
+            let result = sample_model(
+                &model,
+                request(),
+                &ctx,
+                "semantic-operation",
+                true,
+                |_| async { Ok(()) },
+            )
+            .await;
+            let Err(Error::ModelFailure(failure)) = result else {
+                panic!("expected model failure: {result:?}")
+            };
+            assert_eq!(failure.code.as_deref(), Some("structured_output_invalid"));
+            if known {
+                assert_eq!(
+                    failure.details[CONFIRMED_FAILED_USAGE_KEY],
+                    json!({"version":1,"operation_id":"semantic-operation","attempt":0,"generation":0,"input_tokens":17,"output_tokens":9,"physical_requests":1})
+                );
+            } else {
+                assert!(failure.details.get(CONFIRMED_FAILED_USAGE_KEY).is_none());
+            }
+        }
+        assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+        if metered {
+            let scope = BudgetScope {
+                root_run_id: "run".into(),
+                identity: profile.identity().into(),
+            };
+            let ledger = store.inspect(&scope).await.unwrap().unwrap();
+            assert_eq!(ledger.used.model_calls, u64::from(known));
+            assert_eq!(ledger.used.input_tokens, if known { 17 } else { 0 });
+            assert_eq!(ledger.used.output_tokens, if known { 9 } else { 0 });
+            assert_eq!(ledger.reserved, BudgetCost::default());
+        }
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
 async fn metered_optional_context_length_preserves_exact_budget_and_event_once_on_replay() {
     use crate::{
         context::ContextBinding, durable::SqliteStore, model::ModelDispatch,

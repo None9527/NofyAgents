@@ -122,6 +122,13 @@ impl SessionQueries for SqliteStore {
     ) -> Result<Option<SessionReceipt>, Error> {
         SqliteStore::session_command_receipt(self, session, id).await
     }
+    async fn session_command_request(
+        &self,
+        session: &str,
+        id: &str,
+    ) -> Result<Option<Value>, Error> {
+        SqliteStore::session_command_request(self, session, id).await
+    }
     async fn session_tree(&self, session: &str) -> Result<Value, Error> {
         SqliteStore::session_tree(self, session).await
     }

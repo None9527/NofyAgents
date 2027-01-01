@@ -1152,7 +1152,11 @@ async fn stable_workflow_events_survive_lost_graph_ack_without_duplicate_cursor_
         RunSupervisor::new(store.clone())
             .execute_program(&root, RunInput::new("start"), context())
             .await,
-        Err(Error::Checkpoint(_))
+        Err(Error::Storage(ref fault))
+            if fault.kind == StorageFailureKind::Fault
+                && fault.phase == StoragePhase::Operation
+                && fault.backend == "sqlite"
+                && fault.native_code.as_deref() == Some("1811")
     ));
     assert_eq!(effects.load(Ordering::SeqCst), 1);
     let events = store.events("root", 0, 1000).await.unwrap();
@@ -2077,4 +2081,96 @@ async fn targeted_child_cancel_marks_only_target_cancelled_and_peer_waiting() {
         }),
         "peer-interrupted branch_b control node must be waiting, not cancelled: {children:?}"
     );
+}
+
+struct FailsOnceThenEcho(Arc<AtomicUsize>);
+#[async_trait::async_trait]
+impl Model for FailsOnceThenEcho {
+    async fn complete(&self, _: ModelRequest, _: &RunContext) -> Result<ModelResponse, Error> {
+        if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            Err(nofy_agent_runtime::model::ModelFailure {
+                category: "provider_auth".into(),
+                message: "rejected".into(),
+                status: Some(401),
+                retryable: false,
+                retry_after_ms: None,
+                code: Some("unauthorized".into()),
+                details: json!({}),
+            }
+            .into())
+        } else {
+            Ok(ModelResponse {
+                output: "ok".into(),
+                ..Default::default()
+            })
+        }
+    }
+}
+
+#[tokio::test]
+async fn explicit_workflow_rerun_requires_settled_model_failure_ticket() {
+    for metered in [false, true] {
+        let mut registry = ModuleRegistry::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let model = install(
+            &mut registry,
+            "failure-model",
+            ModuleInstance::Model(Arc::new(FailsOnceThenEcho(calls.clone()))),
+        );
+        let prompt = install(
+            &mut registry,
+            "prompt",
+            ModuleInstance::Prompt(Arc::new(StaticPrompt("system".into()))),
+        );
+        if metered {
+            let profile = Arc::new(
+                GovernanceProfile::new(
+                    Arc::new(
+                        InstalledBudget::install(
+                            Arc::new(InMemoryBudgetStore::default()),
+                            BudgetLimits::default(),
+                            "failure-budget",
+                            1,
+                        )
+                        .unwrap(),
+                    ),
+                    BudgetLimits::default(),
+                    ModelRetryPolicy::default(),
+                )
+                .unwrap(),
+            );
+            let budget = install(&mut registry, "budget", ModuleInstance::Governance(profile));
+            registry.require_governance(budget);
+        }
+        let mut worker = node(
+            "worker",
+            &[],
+            input(""),
+            json!({"kind":"agent","agent":r("worker")}),
+        );
+        worker["on_error"] = json!({"retries":1,"exhausted":"fail"});
+        let mut doc = document(vec![spec(
+            "main",
+            vec![worker],
+            output("worker", "/output"),
+        )]);
+        doc["agents"] = json!([{"reference":r("worker"),"definition":{"name":"worker","model":model,"prompt":prompt}}]);
+        let flow =
+            compiled(doc, &registry).with_checkpointer(Arc::new(InMemoryCheckpointer::default()));
+        let outcome = flow
+            .invoke(json!("task"), RunInput::default(), context())
+            .await
+            .unwrap();
+        if metered {
+            assert_eq!(result(outcome), json!("ok"));
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        } else {
+            let RunOutcome::Paused { reason, .. } = outcome else {
+                panic!("an unproven original failure must not authorize new node IO");
+            };
+            assert_eq!(reason["kind"], "workflow_node_reconciliation_required");
+            assert_eq!(reason["model_failure"]["status"], 401);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+    }
 }

@@ -255,7 +255,12 @@ where
                             Err(error) => Err(error),
                         },
                     };
+                    let result = result.and_then(|response| {
+                        response.validate_local_calls()?;
+                        Ok(response)
+                    });
                     let mut confirmed_usage = None;
+                    let mut confirmed_length = false;
                     if let Some(dispatch) = &dispatch {
                         let (sent, _) = dispatch.close_attempt()?;
                         if model.supports_deferred_accounting() {
@@ -321,10 +326,21 @@ where
                                 }
                                 return result;
                             }
+                            if result.is_err()
+                                && sent == receipts.len() as u64
+                                && physical.unknown == 0
+                                && physical.known_requests > 0
+                            {
+                                confirmed_usage = Some(ConfirmedFailureUsage {
+                                    input_tokens: physical.known_input,
+                                    output_tokens: physical.known_output,
+                                    physical_requests: physical.known_requests,
+                                });
+                            }
                             if observe_discard && let Err(Error::ModelFailure(failure)) = &result {
-                                confirmed_usage =
+                                confirmed_length =
                                     confirmed_local_length_usage(failure, sent, &receipts)?
-                                        .map(|(usage, _)| usage);
+                                        .is_some();
                             }
                         }
                     }
@@ -361,8 +377,10 @@ where
                             CachedModel::Failed {
                                 failure,
                                 retry_at_ms: 0,
-                                accounting: if confirmed_usage.is_some() {
+                                accounting: if confirmed_length {
                                     CONFIRMED_UNMETERED_LENGTH
+                                } else if confirmed_usage.is_some() {
+                                    "confirmed_failed_response"
                                 } else {
                                     "unmetered"
                                 }
@@ -393,6 +411,7 @@ where
             .await;
         return match cached {
             CachedModel::Completed { response } => {
+                response.validate_local_calls()?;
                 journal
                     .completed(context, operation, &fingerprint, generation)
                     .await?;
@@ -402,7 +421,7 @@ where
                     .await
             }
             CachedModel::Failed {
-                failure,
+                mut failure,
                 failure_usage,
                 partial_usage,
                 accounting,
@@ -463,6 +482,22 @@ where
                 if observe_discard && let Some(slot) = discard.as_deref_mut() {
                     *slot = confirmed;
                 }
+                let proof_journal = if journal.is_durable() {
+                    journal.physical_journal(ticket.clone()).ok()
+                } else {
+                    None
+                };
+                project_confirmed_failed_usage(
+                    &mut failure,
+                    &accounting,
+                    failure_usage,
+                    partial_usage,
+                    proof_journal,
+                    operation,
+                    attempt,
+                    generation,
+                )
+                .await;
                 Err(Error::ModelFailure(failure))
             }
             CachedModel::Stopped { reason, .. } if reason == "budget_exceeded" => {

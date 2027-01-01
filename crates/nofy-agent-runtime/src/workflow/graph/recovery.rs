@@ -93,7 +93,13 @@ impl Frame {
             .get(&self.state.reference)
             .ok_or_else(|| Error::Checkpoint("workflow recovery plan missing".into()))?;
         for node in &plan.spec().nodes {
-            let Some(NodeProgress::Failed { error, .. }) = self.state.nodes.get(&node.id) else {
+            let Some(NodeProgress::Failed {
+                error,
+                model_failure,
+                tool_failure,
+                ..
+            }) = self.state.nodes.get(&node.id)
+            else {
                 continue;
             };
             self.state.halted = match node.on_error.exhausted {
@@ -101,10 +107,13 @@ impl Frame {
                 FailureAction::Fail => Some(GraphHalt::Failed {
                     node: node.id.clone(),
                     error: error.clone(),
+                    model_failure: model_failure.clone(),
+                    tool_failure: tool_failure.clone(),
                 }),
                 FailureAction::Pause => Some(GraphHalt::Paused {
                     node: node.id.clone(),
-                    reason: json!({"kind":"workflow_node_failed","node":node.id,"error":error}),
+                    reason: json!({"kind":"workflow_node_failed","node":node.id,"error":error,
+                        "model_failure":model_failure,"tool_failure":tool_failure}),
                 }),
             };
             self.commit().await?;

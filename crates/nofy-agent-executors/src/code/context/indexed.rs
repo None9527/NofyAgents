@@ -473,11 +473,12 @@ fn finish(input: &Value) -> Result<Value, Error> {
     let mut metadata = json!({"mode":"active_projection","manual":field(plan, "manual"),"counter":"native-index-json-utf8-cjk-v2",
         "before_bytes":field(plan, "before_bytes"),"after_bytes":field(plan, "before_bytes"),
         "before_tokens":field(plan, "before_tokens"),"after_tokens":field(plan, "before_tokens")});
+    let unexpected_calls = field(response, "tool_calls")
+        .as_array()
+        .is_some_and(|v| !v.is_empty());
     let incomplete = summary.is_empty()
         || (field(plan, "historical_scope") == true && summary == "KEEP_ORIGINAL")
-        || field(response, "tool_calls")
-            .as_array()
-            .is_none_or(|v| !v.is_empty())
+        || field(response, "tool_calls").as_array().is_none()
         || !field(field(response, "info"), "refusal").is_null()
         || matches!(
             field(field(response, "info"), "stop_reason").as_str(),
@@ -491,6 +492,9 @@ fn finish(input: &Value) -> Result<Value, Error> {
         map.insert("reason".into(), json!(reason));
         Ok(json!({"retained_original":true,"metadata":metadata}))
     };
+    if unexpected_calls {
+        return retain(metadata, "unsolicited_tool_calls");
+    }
     if incomplete {
         return retain(metadata, "incomplete_summary");
     }

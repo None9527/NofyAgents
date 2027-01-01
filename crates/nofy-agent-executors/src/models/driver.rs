@@ -72,8 +72,18 @@ struct Finished {
     failure: Option<nofy_agent_runtime::model::ModelFailure>,
     retry_reason: Option<RetryReason>,
     #[serde(default)]
+    native_failure: Option<nofy_agent_runtime::model::ModelFailure>,
+    #[serde(default)]
+    observed_usage: Option<ObservedUsage>,
+    #[serde(default)]
     input_tokens: u64,
     #[serde(default)]
+    output_tokens: u64,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ObservedUsage {
+    input_tokens: u64,
     output_tokens: u64,
 }
 // Scope: one physical transport execution of this model adapter. A
@@ -821,6 +831,7 @@ async fn execute(
     )
     .map_err(|_| failure("request_contract"))?;
     let (mut input_tokens, mut output_tokens, mut frames, mut total_bytes) = (0, 0, 0u64, 0usize);
+    let mut confirmed_native_requests = 0u64;
     for calls in 1..=admission.max_requests {
         if let Some(messages) = exchange.project_messages.take() {
             if cached_wire_prefix.is_none() {
@@ -978,6 +989,9 @@ async fn execute(
                 crate::models::errors::HttpFailureOutcome::Next(value) => {
                     let result: Finished = serde_json::from_value(value)
                         .map_err(|_| failure("http_error_contract"))?;
+                    if result.native_failure.is_some() || result.observed_usage.is_some() {
+                        return Err(failure("http_error_contract"));
+                    }
                     match (
                         result.response,
                         result.next,
@@ -1097,12 +1111,62 @@ async fn execute(
             Mode::Sse => session.finish_stream().await?,
             Mode::Json => {
                 session
-                    .step(json!({"phase":"finish","state":exchange.state}))
+                    .step(json!({"phase":if program.native_codec.is_some_and(|codec| codec.has_native_control()) {"finish_observed"} else {"finish"},"state":exchange.state}))
                     .await?
             }
         };
         let result: Finished =
             serde_json::from_value(value).map_err(|_| failure("finish_contract"))?;
+        // A native-control usage observation is independent of semantic acceptance.
+        // It can never be asserted by a legacy script or arbitrary provider failure detail.
+        let native = program
+            .native_codec
+            .is_some_and(|codec| codec.has_native_control());
+        if !native && (result.native_failure.is_some() || result.observed_usage.is_some()) {
+            return Err(failure("finish_contract"));
+        }
+        let observed = result.observed_usage.as_ref();
+        if let Some(usage) = observed {
+            observe_usage(physical.as_ref(), usage.input_tokens, usage.output_tokens).await?;
+            if usage
+                .input_tokens
+                .checked_add(usage.output_tokens)
+                .is_some_and(|total| total > 0)
+            {
+                confirmed_native_requests = confirmed_native_requests
+                    .checked_add(1)
+                    .ok_or_else(|| failure("request_count"))?;
+            }
+        }
+        if let Some(mut error) = result.native_failure {
+            if result.response.is_some()
+                || result.next.is_some()
+                || result.failure.is_some()
+                || result.retry_reason.is_some()
+            {
+                return Err(failure("finish_contract"));
+            }
+            // An explicit (0,0) is not a proof of absent external billing.
+            // Keep the reported counts as diagnostics; the original unknown
+            // accounting rule remains conservative until authority reconciles it.
+            if let Some(usage) = observed {
+                error.details = json!({"provider_reported_usage":{"input_tokens":usage.input_tokens,"output_tokens":usage.output_tokens}});
+                if confirmed_native_requests == calls
+                    && let Some(dispatch) = dispatch
+                {
+                    tokens(&mut input_tokens, usage.input_tokens)?;
+                    tokens(&mut output_tokens, usage.output_tokens)?;
+                    dispatch.confirm_failed_response_usage(
+                        nofy_agent_runtime::model::ConfirmedFailureUsage {
+                            input_tokens,
+                            output_tokens,
+                            physical_requests: calls,
+                        },
+                    );
+                }
+            }
+            return Err(error.into());
+        }
         match (
             result.response,
             result.next,
@@ -1141,11 +1205,20 @@ async fn execute(
                 provider.insert("_model_runtime".into(), owned);
                 response.info.provider = Value::Object(provider);
                 encoded(&response, program.limits.max_state_bytes)?;
-                observe_usage(physical.as_ref(), physical_input, physical_output).await?;
+                if let Some(usage) = observed {
+                    if (usage.input_tokens, usage.output_tokens)
+                        != (physical_input, physical_output)
+                    {
+                        return Err(failure("ambiguous_usage"));
+                    }
+                } else {
+                    observe_usage(physical.as_ref(), physical_input, physical_output).await?;
+                }
                 // Record only after complete protocol validation and before
                 // any terminal channel delivery can be abandoned. Prior
                 // retries must all be positively classified, not presumed free.
-                if discarded.confirmed.len() as u64 + 1 == calls
+                if (discarded.confirmed.len() as u64 + 1 == calls
+                    || (native && confirmed_native_requests == calls))
                     && let Some(dispatch) = dispatch
                 {
                     dispatch.confirm_completed_response_usage(
@@ -1164,7 +1237,16 @@ async fn execute(
             (None, Some(next), None, retry_reason) => {
                 // A classified response is durable before any internal repair
                 // or hosted-tool continuation can begin.
-                observe_usage(physical.as_ref(), result.input_tokens, result.output_tokens).await?;
+                if let Some(usage) = observed {
+                    if (usage.input_tokens, usage.output_tokens)
+                        != (result.input_tokens, result.output_tokens)
+                    {
+                        return Err(failure("ambiguous_usage"));
+                    }
+                } else {
+                    observe_usage(physical.as_ref(), result.input_tokens, result.output_tokens)
+                        .await?;
+                }
                 tokens(&mut input_tokens, result.input_tokens)?;
                 tokens(&mut output_tokens, result.output_tokens)?;
                 if matches!(retry_reason, Some(RetryReason::CompletionLength)) {
@@ -1204,13 +1286,23 @@ async fn execute(
                 }
                 tokens(&mut input_tokens, result.input_tokens)?;
                 tokens(&mut output_tokens, result.output_tokens)?;
-                observe_usage(physical.as_ref(), result.input_tokens, result.output_tokens).await?;
+                if let Some(usage) = observed {
+                    if (usage.input_tokens, usage.output_tokens)
+                        != (result.input_tokens, result.output_tokens)
+                    {
+                        return Err(failure("ambiguous_usage"));
+                    }
+                } else {
+                    observe_usage(physical.as_ref(), result.input_tokens, result.output_tokens)
+                        .await?;
+                }
                 terminal.details = json!({"_model_runtime_failure_usage":{
                     "input_tokens":input_tokens,"output_tokens":output_tokens,
                     "physical_requests":calls}});
                 // Only every classified response together certifies the
                 // aggregate. HTTP fallback or missing usage is not zero.
-                if discarded.confirmed.len() as u64 + 1 == calls
+                if (discarded.confirmed.len() as u64 + 1 == calls
+                    || (native && confirmed_native_requests == calls))
                     && let Some(dispatch) = dispatch
                 {
                     dispatch.confirm_failed_response_usage(

@@ -18,6 +18,13 @@ impl SessionLifecycle for NetworkRuntimeCore {
     ) -> Result<(), Error> {
         NetworkRuntimeCore::persist_session_admission_proposal(self, original, proposal).await
     }
+    async fn persist_session_admission_fault(
+        &self,
+        original: SessionAdmissionIntent,
+        fault: SessionError,
+    ) -> Result<(), Error> {
+        NetworkRuntimeCore::persist_session_admission_fault(self, original, fault).await
+    }
     async fn finalize_session_admission(&self, run_id: &str) -> Result<Option<String>, Error> {
         NetworkRuntimeCore::finalize_session_admission(self, run_id).await
     }
@@ -168,6 +175,13 @@ impl SessionQueries for NetworkRuntimeCore {
         id: &str,
     ) -> Result<Option<SessionReceipt>, Error> {
         NetworkRuntimeCore::session_command_receipt(self, session, id).await
+    }
+    async fn session_command_request(
+        &self,
+        session: &str,
+        id: &str,
+    ) -> Result<Option<Value>, Error> {
+        NetworkRuntimeCore::session_command_request(self, session, id).await
     }
     async fn session_tree(&self, session: &str) -> Result<Value, Error> {
         NetworkRuntimeCore::session_tree(self, session).await

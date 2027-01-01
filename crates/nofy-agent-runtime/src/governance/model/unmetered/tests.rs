@@ -700,3 +700,106 @@ async fn optional_context_length_needs_durable_local_usage_and_replays_without_d
         );
     }
 }
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn optional_context_does_not_turn_http_status_or_cancel_into_confirmed_discard() {
+    use crate::model::{ModelDispatch, physical::PhysicalObservation};
+    struct StatusFailure {
+        calls: AtomicUsize,
+        status: u16,
+        cancel: bool,
+    }
+    #[async_trait::async_trait]
+    impl Model for StatusFailure {
+        fn tracks_dispatch(&self) -> bool {
+            true
+        }
+        fn supports_deferred_accounting(&self) -> bool {
+            true
+        }
+        fn supports_confirmed_length_discard(&self) -> bool {
+            true
+        }
+        async fn complete(
+            &self,
+            _: ModelRequest,
+            ctx: &RunContext,
+        ) -> Result<ModelResponse, Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let dispatch = ctx.capabilities.get::<ModelDispatch>().unwrap();
+            let claimed = dispatch
+                .before_physical_send("a".repeat(64), "b".repeat(64))
+                .await?;
+            if self.cancel {
+                // A claimed but unobserved cancellation is not NoEffect.
+                ctx.cancel.cancel();
+                return Err(Error::Cancelled);
+            }
+            claimed
+                .observe(PhysicalObservation::HttpStatus {
+                    status: self.status,
+                })
+                .await?;
+            Err(Error::ModelFailure(ModelFailure {
+                category: if self.status == 429 {
+                    "rate_limit"
+                } else {
+                    "http"
+                }
+                .into(),
+                message: "HTTP status is not independent usage or effect evidence".into(),
+                status: Some(self.status),
+                retryable: false,
+                retry_after_ms: (self.status == 429).then_some(1000),
+                code: Some(format!("http_{}", self.status)),
+                details: Value::Null,
+            }))
+        }
+    }
+    for (status, cancel) in [(429, false), (503, false), (503, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context-status.sqlite");
+        let model = StatusFailure {
+            calls: AtomicUsize::new(0),
+            status,
+            cancel,
+        };
+        let mut ctx = RunContext::new("thread", "optional-context");
+        ModelJournalBinding.bind(&mut ctx).unwrap();
+        ctx.capabilities.insert(ModelRecovery::new(
+            Arc::new(crate::durable::SqliteStore::open(&path).unwrap()),
+            "composition",
+            &ctx,
+        ));
+        let observer = Arc::new(ContextDiscardObservation::default());
+        ctx.capabilities.insert_arc(observer.clone());
+        let result = sample_context_model(
+            &model,
+            ModelRequest {
+                messages: vec![],
+                tools: vec![],
+                settings: json!({}),
+            },
+            &ctx,
+            "compact-status",
+            |_| async { Ok(()) },
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "{status} cancel={cancel}: no proof to waive failure"
+        );
+        if let Err(Error::ModelFailure(failure)) = &result {
+            assert_eq!(failure.status, Some(status));
+            assert!(!cancel);
+        } else {
+            assert!(
+                matches!(result, Err(Error::GovernancePaused(_) | Error::Cancelled)),
+                "{status}: unexpected compact failure category"
+            );
+        }
+        assert!(observer.take().unwrap().is_none());
+        assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+    }
+}

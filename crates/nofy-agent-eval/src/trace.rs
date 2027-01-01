@@ -60,6 +60,8 @@ pub struct ExtractedTrace {
     pub read_fallback_passed: Option<bool>,
     pub anomalies: Vec<String>,
     pub error_message: Option<String>,
+    pub upstream_fault: bool,
+    pub semantic_stall: bool,
 }
 
 impl ExtractedTrace {
@@ -482,6 +484,29 @@ fn observe_event(
         }
         RunEvent::Terminated { status, reason } if is_root => {
             trace.status = run_status_str(status).to_owned();
+            trace.upstream_fault = matches!(status, RunStatus::Failed | RunStatus::Paused)
+                && reason.as_ref().is_some_and(|reason| {
+                    reason
+                        .get("model_failure")
+                        .or_else(|| reason.get("transport_failure"))
+                        .is_some_and(upstream_request_fault)
+                });
+            trace.semantic_stall = *status == RunStatus::BudgetExceeded
+                && reason
+                    .as_ref()
+                    .and_then(|r| r.get("budget_stop"))
+                    .and_then(|r| {
+                        serde_json::from_value::<nofy_agent_runtime::governance::BudgetStopReason>(
+                            r.clone(),
+                        )
+                        .ok()
+                    })
+                    .is_some_and(|r| {
+                        matches!(
+                            &r,
+                            nofy_agent_runtime::governance::BudgetStopReason::RecipeStalled { .. }
+                        ) && r.is_valid_evidence()
+                    });
             if *status == RunStatus::Completed {
                 trace.error_message = None;
             } else if let Some(val) = reason
@@ -493,6 +518,20 @@ fn observe_event(
         }
         _ => {}
     }
+}
+
+// Do not classify model semantic failures (length, malformed JSON, empty
+// response, etc.) as an upstream request fault merely because the result
+// failed. Only structured transport/HTTP boundaries are evidence here.
+fn upstream_request_fault(value: &Value) -> bool {
+    value
+        .get("status")
+        .and_then(Value::as_u64)
+        .is_some_and(|s| (400..=599).contains(&s))
+        || matches!(
+            value.get("category").and_then(Value::as_str),
+            Some("authentication" | "rate_limit" | "http" | "transport" | "timeout")
+        )
 }
 
 enum FallbackUsageHandling {
@@ -682,7 +721,13 @@ pub fn score_case_execution(
         .unwrap_or("completed");
     if !timed_out && trace.status != expected_status {
         if failure_class.is_none() {
-            failure_class = Some(FailureClass::RunFailed);
+            failure_class = Some(if trace.upstream_fault {
+                FailureClass::UpstreamRequestFault
+            } else if trace.semantic_stall {
+                FailureClass::AgentSemanticStall
+            } else {
+                FailureClass::RunFailed
+            });
         }
         diffs.push(AssertionDiff {
             kind: "status".into(),
@@ -777,7 +822,8 @@ pub fn score_case_execution(
             .filter(|v| !v.isolation_unavailable && (v.exit_code.is_some() || v.signal.is_some()))
             .map(|v| v.passed && v.tampered_paths.is_empty())
     } else {
-        (!timed_out).then(|| !diffs.iter().any(|d| !tool_diff(d) && d.kind != "max_steps"))
+        (!timed_out && !trace.upstream_fault)
+            .then(|| !diffs.iter().any(|d| !tool_diff(d) && d.kind != "max_steps"))
     };
     let verifier_ok = verifier.as_ref().map_or(case.verifier.is_none(), |v| {
         v.passed && v.tampered_paths.is_empty() && !v.isolation_unavailable
@@ -813,6 +859,8 @@ pub fn score_case_execution(
             trace.status
         },
         passed,
+        upstream_fault: trace.upstream_fault,
+        semantic_stall: trace.semantic_stall,
         business_passed,
         tool_contract_passed,
         failure_class: if passed { None } else { failure_class },
@@ -986,6 +1034,7 @@ pub fn evaluate_ab_gate(
     let mut regressed = 0usize;
     let mut zero_regression_violations = 0usize;
     let mut still_failing = 0usize;
+    let mut incomparable = 0usize;
 
     let mut cand_metrics = AggregateMetrics::default();
     let mut base_metrics = AggregateMetrics::default();
@@ -1118,7 +1167,7 @@ pub fn evaluate_ab_gate(
         if cand.status == "refused" {
             refusal_count = refusal_count.saturating_add(1);
         }
-        if cand.status == "budget_exceeded" {
+        if cand.status == "budget_exceeded" && !cand.semantic_stall {
             budget_exceeded_count = budget_exceeded_count.saturating_add(1);
         }
 
@@ -1130,13 +1179,14 @@ pub fn evaluate_ab_gate(
             base_metrics.add(&b.metrics);
         }
 
-        let class = CaseClassification::from_pair(base.map(|b| b.passed), cand.passed);
+        let class = CaseClassification::from_results(base, cand);
         classifications.insert(case.id.clone(), class);
         match class {
             CaseClassification::Improved => improved = improved.saturating_add(1),
             CaseClassification::Preserved => preserved = preserved.saturating_add(1),
             CaseClassification::Regressed => regressed = regressed.saturating_add(1),
             CaseClassification::StillFailing => still_failing = still_failing.saturating_add(1),
+            CaseClassification::Incomparable => incomparable = incomparable.saturating_add(1),
         }
 
         if !cand.passed {
@@ -1178,13 +1228,23 @@ pub fn evaluate_ab_gate(
         }
     }
 
+    if incomparable > 0 {
+        breaches.push(format!(
+            "upstream_request_fault: {incomparable} case(s) cannot establish a quality comparison"
+        ));
+        primary_failure = pick_primary(primary_failure, FailureClass::UpstreamRequestFault);
+    }
     let cand_pass_rate = if total_cases == 0 {
         1.0
     } else {
         (candidate_passed as f64) / (total_cases as f64)
     };
     let (base_passed_opt, base_pass_rate_opt, delta_opt, base_metrics_opt, cost_ratios) =
-        if baseline_results.is_some() && candidate_complete && baseline_complete {
+        if baseline_results.is_some()
+            && candidate_complete
+            && baseline_complete
+            && incomparable == 0
+        {
             let base_rate = if total_cases == 0 {
                 1.0
             } else {
@@ -1249,6 +1309,7 @@ pub fn evaluate_ab_gate(
 
     // Pass-rate thresholds.
     if let Some(min_rate) = thresholds.min_pass_rate
+        && incomparable == 0
         && cand_pass_rate + f64::EPSILON < min_rate
     {
         breaches.push(format!(
@@ -1256,7 +1317,7 @@ pub fn evaluate_ab_gate(
         ));
         primary_failure = pick_primary(primary_failure, FailureClass::PassRateBelowThreshold);
     }
-    if thresholds.min_pass_rate_delta.is_some() && delta_opt.is_none() {
+    if incomparable == 0 && thresholds.min_pass_rate_delta.is_some() && delta_opt.is_none() {
         breaches.push("min_pass_rate_delta requires paired baseline results".into());
         primary_failure = pick_primary(primary_failure, FailureClass::RegressionDetected);
     }
@@ -1280,8 +1341,13 @@ pub fn evaluate_ab_gate(
         primary_failure = pick_primary(primary_failure, FailureClass::RegressionDetected);
     }
 
-    if let Some(min_savings) = thresholds.min_token_savings_if_equal_pass {
-        let paired = baseline_results.is_some() && baseline_complete && candidate_complete;
+    if let Some(min_savings) = thresholds.min_token_savings_if_equal_pass
+        && incomparable == 0
+    {
+        let paired = baseline_results.is_some()
+            && baseline_complete
+            && candidate_complete
+            && incomparable == 0;
         let improved_pass = paired && regressed == 0 && candidate_passed > baseline_passed;
         let equal_pass = paired && regressed == 0 && candidate_passed == baseline_passed;
         let measured = baseline_results.is_some_and(|base| {
@@ -1308,7 +1374,7 @@ pub fn evaluate_ab_gate(
 
     // Relative cost bounds.
     let cb = &thresholds.relative_cost_bounds;
-    {
+    if incomparable == 0 {
         let ratios = cost_ratios.clone().unwrap_or_default();
         check_ratio_bound(
             "token_ratio",
@@ -1409,6 +1475,7 @@ pub fn evaluate_ab_gate(
         regressed,
         zero_regression_violations,
         still_failing,
+        incomparable,
         baseline_cache_hit,
         candidate_metrics: cand_metrics,
         baseline_metrics: base_metrics_opt,
@@ -1613,6 +1680,177 @@ mod tests {
     }
 
     #[test]
+    fn root_terminal_attribution_uses_structured_fault_not_message() {
+        let mut trace = ExtractedTrace::default();
+        let scope = EventScope {
+            root_run_id: "root".into(),
+            run_id: "root".into(),
+            thread_id: "root".into(),
+            parent_run_id: None,
+            node_id: None,
+            agent: "agent".into(),
+        };
+        let mut event = EventEnvelope {
+            version: 1,
+            cursor: 1,
+            timestamp_ms: 0,
+            scope,
+            event: RunEvent::Terminated {
+                status: RunStatus::Failed,
+                reason: Some(json!({"error":"HTTP 503", "model_failure":{
+                    "category":"http","status":503,"code":"http"
+                }})),
+            },
+        };
+        let mut starts = 0;
+        let mut steps = 0;
+        let mut malformed = 0;
+        let mut pending = BTreeMap::new();
+        let mut apply = |event: &EventEnvelope, trace: &mut ExtractedTrace| {
+            observe_event(
+                event,
+                trace,
+                &mut starts,
+                &mut steps,
+                &mut malformed,
+                &mut pending,
+            )
+        };
+        apply(&event, &mut trace);
+        assert!(trace.upstream_fault);
+        event.cursor += 1;
+        event.event = RunEvent::Terminated {
+            status: RunStatus::Failed,
+            reason: Some(json!({"error":"HTTP 503 in model text","model_failure":{
+                "category":"protocol","code":"completion_length"
+            }})),
+        };
+        apply(&event, &mut trace);
+        assert!(!trace.upstream_fault);
+        event.event = RunEvent::Terminated {
+            status: RunStatus::Paused,
+            reason: Some(json!({"kind":"budget_uncertain","transport_failure":{
+                "category":"transport","code":"timeout"
+            }})),
+        };
+        apply(&event, &mut trace);
+        assert!(trace.upstream_fault);
+        event.event = RunEvent::Terminated {
+            status: RunStatus::BudgetExceeded,
+            reason: Some(json!({"budget_stop":{"kind":"recipe_stalled","cause":{
+                "kind":"repeated_action","tool":"read_file","attempts":12
+            }}})),
+        };
+        apply(&event, &mut trace);
+        assert!(trace.semantic_stall);
+        assert!(!trace.upstream_fault);
+        event.event = RunEvent::Terminated {
+            status: RunStatus::BudgetExceeded,
+            reason: Some(
+                json!({"budget_stop":{"kind":"agent_step_limit","steps":12,"max_steps":12}}),
+            ),
+        };
+        apply(&event, &mut trace);
+        assert!(!trace.semantic_stall);
+        event.event = RunEvent::Terminated {
+            status: RunStatus::Completed,
+            reason: None,
+        };
+        apply(&event, &mut trace);
+        assert!(!trace.upstream_fault);
+    }
+
+    #[test]
+    fn upstream_fault_is_not_model_weakness_in_paired_gate() {
+        assert!(upstream_request_fault(
+            &json!({"category":"rate_limit","status":429})
+        ));
+        assert!(upstream_request_fault(
+            &json!({"category":"http","status":503})
+        ));
+        assert!(upstream_request_fault(&json!({"category":"transport"})));
+        assert!(!upstream_request_fault(
+            &json!({"category":"protocol","code":"completion_length"})
+        ));
+        assert!(!upstream_request_fault(
+            &json!({"category":"model_protocol","code":"empty_response"})
+        ));
+        let case = EvalCaseSpec {
+            id: "case".into(),
+            tags: vec![],
+            input: None,
+            parameters: None,
+            workspace: None,
+            assertions: Default::default(),
+            verifier: None,
+            timeout_ms: None,
+            approval_policy: None,
+        };
+        let score = |status: &str, upstream_fault: bool, name: &str| {
+            score_case_execution(
+                &case,
+                name.into(),
+                ExtractedTrace {
+                    status: status.into(),
+                    upstream_fault,
+                    ..Default::default()
+                },
+                None,
+                false,
+            )
+        };
+        let candidate = score("completed", false, "candidate");
+        let baseline = score("failed", true, "baseline");
+        assert_eq!(baseline.business_passed, None);
+        assert_eq!(
+            baseline.failure_class,
+            Some(FailureClass::UpstreamRequestFault)
+        );
+        let candidates = BTreeMap::from([("case".into(), candidate)]);
+        let baselines = BTreeMap::from([("case".into(), baseline)]);
+        let subject = EvalSubject {
+            system: "sys".into(),
+            program: "main".into(),
+            candidate_release: "a".repeat(64),
+            baseline_release: Some("b".repeat(64)),
+            changed_modules: vec![],
+        };
+        let threshold = EvalThresholds {
+            min_pass_rate: Some(1.0),
+            min_pass_rate_delta: Some(0.0),
+            ..Default::default()
+        };
+        let (diag, classes) = evaluate_ab_gate(
+            "upstream".into(),
+            EvalStage::Completed,
+            subject,
+            &[case],
+            &candidates,
+            Some(&baselines),
+            false,
+            &threshold,
+        )
+        .unwrap();
+        assert_eq!(diag.verdict, EvalVerdict::Rejected);
+        assert_eq!(classes["case"], CaseClassification::Incomparable);
+        assert_eq!(diag.ab_summary.incomparable, 1);
+        assert_eq!(
+            diag.primary_failure_class,
+            Some(FailureClass::UpstreamRequestFault)
+        );
+        assert_eq!(diag.ab_summary.improved, 0);
+        assert_eq!(diag.ab_summary.pass_rate_delta, None);
+        assert_eq!(diag.ab_summary.cost_ratios, None);
+        let mut actual_quality_failure = baselines["case"].clone();
+        actual_quality_failure.upstream_fault = false;
+        actual_quality_failure.failure_class = Some(FailureClass::AssertionFailed);
+        assert_eq!(
+            CaseClassification::from_results(Some(&actual_quality_failure), &candidates["case"]),
+            CaseClassification::Improved
+        );
+    }
+
+    #[test]
     fn ab_gate_rejects_cost_ratio_breach_and_classifies_pairs() {
         let cases = vec![EvalCaseSpec {
             id: "c1".into(),
@@ -1654,6 +1892,8 @@ mod tests {
                 tool_contract_passed: None,
                 status: "completed".into(),
                 passed: true,
+                upstream_fault: false,
+                semantic_stall: false,
                 failure_class: None,
                 metrics: AggregateMetrics {
                     confirmed_input_tokens: 100,
@@ -1700,6 +1940,8 @@ mod tests {
                 tool_contract_passed: None,
                 status: "completed".into(),
                 passed: true,
+                upstream_fault: false,
+                semantic_stall: false,
                 failure_class: None,
                 metrics: AggregateMetrics {
                     confirmed_input_tokens: 400,
