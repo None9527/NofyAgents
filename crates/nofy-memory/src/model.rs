@@ -9,10 +9,11 @@ use std::collections::HashSet;
 use std::path::{Component, Path};
 
 use chrono::{DateTime, Utc};
-use git2::{Repository, Sort};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
+
+use crate::git_meta::GitRepo;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ModelError {
@@ -128,16 +129,16 @@ impl ProjectId {
     /// so clones and worktrees agree. Repositories without an origin use the
     /// shared Git common directory. Non-Git projects use their canonical path.
     pub fn resolve(path: &Path) -> Result<Self, ModelError> {
-        let fingerprint = match Repository::discover(path) {
-            Ok(repository) => repository_fingerprint(&repository)?,
-            Err(error) if error.code() == git2::ErrorCode::NotFound => {
+        let fingerprint = match GitRepo::discover(path) {
+            Ok(Some(repository)) => repository_fingerprint(&repository)?,
+            Ok(None) => {
                 let canonical = dunce::canonicalize(path).map_err(|io_error| {
                     ModelError::ProjectIdentityResolution(format!("{}: {io_error}", path.display()))
                 })?;
                 format!("path:{}", canonical.to_string_lossy())
             }
             Err(error) => {
-                return Err(ModelError::ProjectIdentityResolution(error.to_string()));
+                return Err(ModelError::ProjectIdentityResolution(error));
             }
         };
         Self::from_repository_fingerprint(&fingerprint)
@@ -505,51 +506,27 @@ fn ensure_non_empty(field: &'static str, value: &str) -> Result<(), ModelError> 
     Ok(())
 }
 
-fn repository_fingerprint(repository: &Repository) -> Result<String, ModelError> {
+fn repository_fingerprint(repository: &GitRepo) -> Result<String, ModelError> {
     if let Some(remote) = repository
-        .find_remote("origin")
-        .ok()
-        .and_then(|remote| remote.url().and_then(normalize_remote_url))
+        .origin_url()
+        .as_deref()
+        .and_then(normalize_remote_url)
     {
-        let roots = repository_root_commits(repository)?;
+        let roots = repository
+            .root_commits()
+            .map_err(ModelError::ProjectIdentityResolution)?;
         if !roots.is_empty() {
             return Ok(format!("git:{remote}@{}", roots.join(",")));
         }
     }
 
-    let common_dir = dunce::canonicalize(repository.commondir()).map_err(|error| {
+    let common_dir = dunce::canonicalize(repository.common_dir()).map_err(|error| {
         ModelError::ProjectIdentityResolution(format!(
             "{}: {error}",
-            repository.commondir().display()
+            repository.common_dir().display()
         ))
     })?;
     Ok(format!("git-common:{}", common_dir.to_string_lossy()))
-}
-
-fn repository_root_commits(repository: &Repository) -> Result<Vec<String>, ModelError> {
-    let mut walk = match repository.revwalk() {
-        Ok(walk) => walk,
-        Err(error) => return Err(ModelError::ProjectIdentityResolution(error.to_string())),
-    };
-    if walk.push_head().is_err() {
-        return Ok(Vec::new());
-    }
-    walk.set_sorting(Sort::TOPOLOGICAL)
-        .map_err(|error| ModelError::ProjectIdentityResolution(error.to_string()))?;
-
-    let mut roots = Vec::new();
-    for oid in walk {
-        let oid = oid.map_err(|error| ModelError::ProjectIdentityResolution(error.to_string()))?;
-        let commit = repository
-            .find_commit(oid)
-            .map_err(|error| ModelError::ProjectIdentityResolution(error.to_string()))?;
-        if commit.parent_count() == 0 {
-            roots.push(oid.to_string());
-        }
-    }
-    roots.sort_unstable();
-    roots.dedup();
-    Ok(roots)
 }
 
 fn normalize_remote_url(url: &str) -> Option<String> {

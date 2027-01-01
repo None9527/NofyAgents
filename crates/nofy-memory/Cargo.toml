@@ -30,9 +30,7 @@ async-trait = { workspace = true }
 blake3 = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 dunce = { workspace = true }
-git2 = { version = "0.20", default-features = false, features = [
-    "vendored-libgit2",
-] }
+flate2 = { workspace = true }
 # rusqlite 0.37 + bundled = self-contained SQLite (>= 3.50.2) with FTS5.
 rusqlite = { version = "0.37", features = ["bundled", "backup"] }
 serde_json = { workspace = true }

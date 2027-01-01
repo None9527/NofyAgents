@@ -1782,15 +1782,15 @@ fn require_expected_hash(target: &MemoryTarget, actual: &ContentHash) -> MemoryS
 }
 
 fn current_git_context(workspace: &Path) -> UnifiedSearchContext {
-    let Ok(repository) = git2::Repository::discover(workspace) else {
+    let Ok(Some(repository)) = crate::git_meta::GitRepo::discover(workspace) else {
         return UnifiedSearchContext::default();
     };
-    let Ok(head) = repository.head() else {
+    let Some(head) = repository.head() else {
         return UnifiedSearchContext::default();
     };
     UnifiedSearchContext {
-        git_ref: head.name().map(str::to_owned),
-        anchor_commit: head.target().map(|commit| commit.to_string()),
+        git_ref: Some(head.git_ref),
+        anchor_commit: Some(head.commit),
     }
 }
 
@@ -2254,5 +2254,67 @@ mod tests {
         assert_eq!(inventory.stats.capture_jobs, 1);
         let snapshot_dir = tmp.path().join("exported-snapshot");
         crate::transport::copy_snapshot(&config.root, &snapshot_dir, &inventory).unwrap();
+    }
+
+    #[test]
+    fn current_git_context_resolves_loose_packed_detached_worktree_unborn_and_non_git() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Non-git directory
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(current_git_context(&plain), UnifiedSearchContext::default());
+
+        // Normal repo with loose ref
+        let repo = tmp.path().join("repo");
+        let git_dir = repo.join(".git");
+        std::fs::create_dir_all(git_dir.join("objects")).unwrap();
+        std::fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        let commit_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let commit_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        // Unborn branch before ref exists
+        assert_eq!(current_git_context(&repo), UnifiedSearchContext::default());
+
+        // Loose branch ref
+        std::fs::write(git_dir.join("refs/heads/main"), format!("{commit_a}\n")).unwrap();
+        assert_eq!(
+            current_git_context(&repo),
+            UnifiedSearchContext {
+                git_ref: Some("refs/heads/main".to_owned()),
+                anchor_commit: Some(commit_a.to_owned()),
+            }
+        );
+
+        // Packed ref fallback (remove loose ref)
+        std::fs::remove_file(git_dir.join("refs/heads/main")).unwrap();
+        std::fs::write(
+            git_dir.join("packed-refs"),
+            format!("# pack-refs with: peeled fully-peeled\n{commit_b} refs/heads/main\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            current_git_context(&repo),
+            UnifiedSearchContext {
+                git_ref: Some("refs/heads/main".to_owned()),
+                anchor_commit: Some(commit_b.to_owned()),
+            }
+        );
+
+        // Linked worktree with detached HEAD
+        let wt_meta = git_dir.join("worktrees/wt");
+        std::fs::create_dir_all(&wt_meta).unwrap();
+        std::fs::write(wt_meta.join("commondir"), "../..\n").unwrap();
+        std::fs::write(wt_meta.join("HEAD"), format!("{commit_a}\n")).unwrap();
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: ../repo/.git/worktrees/wt\n").unwrap();
+        assert_eq!(
+            current_git_context(&wt),
+            UnifiedSearchContext {
+                git_ref: Some("HEAD".to_owned()),
+                anchor_commit: Some(commit_a.to_owned()),
+            }
+        );
     }
 }

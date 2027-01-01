@@ -1,10 +1,71 @@
+use std::io::Write;
+use std::path::Path;
+
 use chrono::Utc;
+use flate2::{Compression, write::ZlibEncoder};
 use nofy_memory::model::{
     CaptureRollout, ContentHash, MemoryScope, Observation, ObservationId, ObservationKind,
     ObservationStatus, ObservationView, ProjectId, ProjectValidity, Provenance, Topic, TopicId,
     TopicOrigin, TopicPath,
 };
 use uuid::Uuid;
+
+fn write_loose_commit(objects_dir: &Path, oid: &str, parents: &[&str], message: &str) {
+    let mut body = String::from("tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n");
+    for parent in parents {
+        body.push_str(&format!("parent {parent}\n"));
+    }
+    body.push_str("author Nofy Test <test@nofy.invalid> 1700000000 +0000\n");
+    body.push_str("committer Nofy Test <test@nofy.invalid> 1700000000 +0000\n\n");
+    body.push_str(message);
+    body.push('\n');
+    let raw = format!("commit {}\0{body}", body.len());
+    let obj_path = objects_dir.join(&oid[..2]).join(&oid[2..]);
+    std::fs::create_dir_all(obj_path.parent().unwrap()).unwrap();
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(raw.as_bytes()).unwrap();
+    std::fs::write(obj_path, encoder.finish().unwrap()).unwrap();
+}
+
+fn init_git_fixture(repo_dir: &Path, origin_url: Option<&str>, root_oid: &str, tip_oid: &str) {
+    let git_dir = repo_dir.join(".git");
+    std::fs::create_dir_all(git_dir.join("objects")).unwrap();
+    std::fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+    write_loose_commit(&git_dir.join("objects"), root_oid, &[], "initial");
+    if tip_oid != root_oid {
+        write_loose_commit(&git_dir.join("objects"), tip_oid, &[root_oid], "tip");
+    }
+    std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(git_dir.join("refs/heads/main"), format!("{tip_oid}\n")).unwrap();
+    if let Some(url) = origin_url {
+        std::fs::write(
+            git_dir.join("config"),
+            format!("[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = {url}\n"),
+        )
+        .unwrap();
+    } else {
+        std::fs::write(
+            git_dir.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n",
+        )
+        .unwrap();
+    }
+}
+
+fn attach_worktree(repo_dir: &Path, worktree_name: &str, worktree_dir: &Path, head_content: &str) {
+    let wt_meta = repo_dir.join(".git/worktrees").join(worktree_name);
+    std::fs::create_dir_all(&wt_meta).unwrap();
+    std::fs::write(wt_meta.join("commondir"), "../..\n").unwrap();
+    std::fs::write(wt_meta.join("HEAD"), head_content).unwrap();
+
+    std::fs::create_dir_all(worktree_dir).unwrap();
+    let repo_name = repo_dir.file_name().unwrap().to_string_lossy();
+    std::fs::write(
+        worktree_dir.join(".git"),
+        format!("gitdir: ../{repo_name}/.git/worktrees/{worktree_name}\n"),
+    )
+    .unwrap();
+}
 
 fn provenance() -> Provenance {
     Provenance {
@@ -58,30 +119,138 @@ fn linked_worktree_shares_project_identity() {
     let fixture = tempfile::tempdir().unwrap();
     let repository_path = fixture.path().join("repository");
     let worktree_path = fixture.path().join("linked");
-    let repository = git2::Repository::init(&repository_path).unwrap();
+    let root_oid = "1111111111111111111111111111111111111111";
 
-    std::fs::write(repository_path.join("README.md"), "fixture").unwrap();
-    let mut index = repository.index().unwrap();
-    index.add_path(std::path::Path::new("README.md")).unwrap();
-    let tree_id = index.write_tree().unwrap();
-    let tree = repository.find_tree(tree_id).unwrap();
-    let signature = git2::Signature::now("Nofy Test", "test@nofy.invalid").unwrap();
-    let commit_id = repository
-        .commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])
-        .unwrap();
-    let commit = repository.find_commit(commit_id).unwrap();
-    let branch = repository.branch("linked", &commit, false).unwrap();
-    let reference = branch.into_reference();
-    let mut options = git2::WorktreeAddOptions::new();
-    options.reference(Some(&reference));
-    repository
-        .worktree("linked", &worktree_path, Some(&options))
-        .unwrap();
+    // Without origin: both main checkout and worktree resolve via git-common:<commondir>
+    init_git_fixture(&repository_path, None, root_oid, root_oid);
+    std::fs::write(
+        repository_path.join(".git/refs/heads/linked"),
+        format!("{root_oid}\n"),
+    )
+    .unwrap();
+    attach_worktree(
+        &repository_path,
+        "linked",
+        &worktree_path,
+        "ref: refs/heads/linked\n",
+    );
+
+    let main_no_origin = ProjectId::resolve(&repository_path).unwrap();
+    let wt_no_origin = ProjectId::resolve(&worktree_path).unwrap();
+    assert_eq!(main_no_origin, wt_no_origin);
+
+    // With origin: both main checkout, nested subdir, and worktree resolve via git:<remote>@<root>
+    let expected_with_origin = ProjectId::from_repository_fingerprint(&format!(
+        "git:https://example.com/acme/demo@{root_oid}"
+    ))
+    .unwrap();
+    std::fs::write(
+        repository_path.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://example.com/acme/demo.git/\n",
+    )
+    .unwrap();
+    let nested = repository_path.join("src/nested");
+    std::fs::create_dir_all(&nested).unwrap();
 
     assert_eq!(
         ProjectId::resolve(&repository_path).unwrap(),
-        ProjectId::resolve(&worktree_path).unwrap()
+        expected_with_origin
     );
+    assert_eq!(ProjectId::resolve(&nested).unwrap(), expected_with_origin);
+    assert_eq!(
+        ProjectId::resolve(&worktree_path).unwrap(),
+        expected_with_origin
+    );
+    assert_ne!(main_no_origin, expected_with_origin);
+}
+
+#[test]
+fn project_id_resolves_packed_refs_detached_head_clones_and_bare_repos() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root_oid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let tip_oid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    // Two separate clones of the same origin + root commit must produce identical ProjectId
+    let clone_a = fixture.path().join("clone-a");
+    let clone_b = fixture.path().join("clone-b");
+    init_git_fixture(
+        &clone_a,
+        Some("https://example.com/acme/project.git"),
+        root_oid,
+        tip_oid,
+    );
+    init_git_fixture(
+        &clone_b,
+        Some("https://example.com/acme/project.git/"),
+        root_oid,
+        tip_oid,
+    );
+
+    // Move clone-a's main branch into packed-refs only
+    std::fs::remove_file(clone_a.join(".git/refs/heads/main")).unwrap();
+    std::fs::write(
+        clone_a.join(".git/packed-refs"),
+        format!("# pack-refs with: peeled\n{tip_oid} refs/heads/main\n"),
+    )
+    .unwrap();
+
+    // Put clone-b into detached HEAD
+    std::fs::write(clone_b.join(".git/HEAD"), format!("{tip_oid}\n")).unwrap();
+
+    let id_a = ProjectId::resolve(&clone_a).unwrap();
+    let id_b = ProjectId::resolve(&clone_b).unwrap();
+    let expected = ProjectId::from_repository_fingerprint(&format!(
+        "git:https://example.com/acme/project@{root_oid}"
+    ))
+    .unwrap();
+    assert_eq!(id_a, expected);
+    assert_eq!(id_b, expected);
+
+    // Bare repository with same origin and root commit
+    let bare = fixture.path().join("project.git");
+    std::fs::create_dir_all(bare.join("objects")).unwrap();
+    std::fs::create_dir_all(bare.join("refs/heads")).unwrap();
+    write_loose_commit(&bare.join("objects"), root_oid, &[], "root");
+    std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(bare.join("refs/heads/main"), format!("{root_oid}\n")).unwrap();
+    std::fs::write(
+        bare.join("config"),
+        "[remote \"origin\"]\n\turl = https://example.com/acme/project.git\n",
+    )
+    .unwrap();
+    assert_eq!(ProjectId::resolve(&bare).unwrap(), expected);
+}
+
+#[test]
+fn unborn_branch_falls_back_to_git_common_identity() {
+    let fixture = tempfile::tempdir().unwrap();
+    let repo_dir = fixture.path().join("unborn");
+    let git_dir = repo_dir.join(".git");
+    std::fs::create_dir_all(git_dir.join("objects")).unwrap();
+    std::fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+    std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(
+        git_dir.join("config"),
+        "[remote \"origin\"]\n\turl = https://example.com/acme/unborn.git\n",
+    )
+    .unwrap();
+
+    let expected = ProjectId::from_repository_fingerprint(&format!(
+        "git-common:{}",
+        dunce::canonicalize(&git_dir).unwrap().to_string_lossy()
+    ))
+    .unwrap();
+    assert_eq!(ProjectId::resolve(&repo_dir).unwrap(), expected);
+}
+
+#[test]
+fn workspace_repository_resolves_consistently_across_nested_directories() {
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src_dir = crate_dir.join("src");
+    let id_crate = ProjectId::resolve(crate_dir).unwrap();
+    let id_src = ProjectId::resolve(&src_dir).unwrap();
+    assert_eq!(id_crate, id_src);
+    assert!(!id_crate.as_uuid().is_nil());
 }
 
 #[test]

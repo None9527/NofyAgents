@@ -9,6 +9,7 @@ pub mod chunker;
 pub mod config;
 pub mod consolidation;
 pub mod embedding;
+pub(crate) mod git_meta;
 pub mod index;
 pub mod layout;
 #[cfg(feature = "agent-runtime")]
