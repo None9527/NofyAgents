@@ -4,7 +4,7 @@
 
 ## 已可使用
 
-- **19 个 Rust 包五层单向 DAG**与 **3 个单一二进制**：常驻微内核守护进程 `nofyd`（`nofy-server`）、独立 Linux 沙箱与持久 PTY 守护进程 `nofy-proc-daemon`（`nofy-sandbox`），以及内嵌 stdio / Streamable HTTP MCP 桥的统一 CLI `nofy`（`nofy-cli`）；工作区强制 fail-stop `panic = "abort"`。
+- **20 个 Rust 包五层单向 DAG**与 **3 个单一二进制**：常驻微内核守护进程 `nofyd`（`nofy-server`）、独立 Linux 沙箱与持久 PTY 守护进程 `nofy-proc-daemon`（`nofy-sandbox`），以及内嵌 stdio / Streamable HTTP MCP 桥的统一 CLI `nofy`（`nofy-cli`）；工作区强制 fail-stop `panic = "abort"`。
 - **单一 Code-First 系统调用面（`nofy.kernel` 修订 `1.0`）**：
   - **43 项 SDK 操作**、**41 个 MCP 工具**（另 2 项 CLI-only 凭据写入：`credential.put`、`credential.delete`，密钥正文永不进入 MCP 载荷）、**2 条 SSE 流**（`run.stream`、`workspace.changes`）、**45 条挂载路由**（另含基础设施探针 `/healthz`）、**21 个标准错误码**（HTTP 状态码与 CLI 退出码双向闭合），以及 **53 个受护工具 `input_schema`**（禁止 `required + nullable` 参数）；
   - 正交位掩码 `--toolset run|build|eval|ops|full` 控制 MCP 工具税（实测 `run`：`13` 工具 / `9,139 B`，`build`：`18` 工具 / `8,380 B`，`full`：`41` 工具 / `23,355 B`），统一响应信封单次发布于 `nofy://schemas/envelope`，支持 `nofy contract export` 离线导出；
@@ -36,7 +36,7 @@
 
 ## 当前边界
 
-- **开发者预览（Seed 定位）**：当前预览不包含已发布的前端 Web/桌面控制台，主要通过 CLI、MCP（stdio / Streamable HTTP）、HTTP/SSE API 与嵌入式 Rust SDK 使用；`nofyd dev-proxy` 仅作开发态反向代理，工作区本地 `web/` 不纳入本预览发布。
+- **开发者预览（Seed 定位）**：当前预览不包含已发布的前端 Web/桌面控制台，主要通过 CLI、MCP（stdio / Streamable HTTP）、HTTP/SSE API 与嵌入式 Rust SDK 使用；`nofyd dev-proxy` 仅作开发态反向代理，工作区中的前端实验目录不纳入本预览发布。
 - **Linux 优先隔离**：派生进程工具在 Linux 上默认通过 `resource.process_namespace_limits`（user/PID/mount/network namespace + Landlock + seccomp）隔离，**无需 cgroup v2**；cgroup v2 委派仅用于可选的 `resource.process_tree_limits` 整树聚合配额后端。跨平台底座（`nofy-fs`、`nofy-isolation` 等）覆盖 Linux/macOS/Windows 控制面，但 macOS/Windows 的原生工作进程隔离与持久 PTY 尚未实现，按 fail-closed 明确拒绝（见[平台矩阵](architecture/platforms.md)）。
 - **单机常驻微内核**：定位为基于 SQLite WAL 的单机高可靠常驻守护进程，不提供多节点分布式集群调度或多租户权限隔离（访问令牌作用域覆盖整个实例）。
 - **有限内置预设**：`presets/main-agent` 是当前唯一登记的默认参考用户态；pi、Codex、OpenCode 等完整行为复现预设尚未发布。源码归档只交付声明与普通依赖清单，运行环境（Python、GCC、外部库等）与模型服务由使用者自行准备。

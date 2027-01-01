@@ -15,7 +15,7 @@ nofy-protocol = { workspace = true }
 nofy-agent-host = { path = "../nofy-agent-host" }
 nofy-agent-eval = { path = "../nofy-agent-eval" }
 nofy-agent-runtime = { path = "../nofy-agent-runtime", features = ["sqlite", "workflow", "control-file"] }
-nofy-memory = { path = "../nofy-memory", features = ["agent-runtime"] }
+nofy-memory = { path = "../nofy-memory", features = ["agent-runtime"], optional = true }
 nofy-agent-project = { path = "../nofy-agent-project" }
 nofy-sandbox = { path = "../nofy-sandbox" }
 nofy-tool = { workspace = true }
@@ -56,5 +56,8 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 workspace = true
 
 [features]
+default = ["memory", "rhai-extensions"]
+memory = ["dep:nofy-memory"]
+rhai-extensions = ["nofy-agent-host/rhai-extensions"]
 network-eval-storage = ["nofy-agent-eval/network-storage"]
 network-runtime-storage = ["nofy-agent-host/network-runtime-storage"]

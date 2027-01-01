@@ -1113,9 +1113,7 @@ async fn execute(
             serde_json::from_value(value).map_err(|_| failure("finish_contract"))?;
         // A native-control usage observation is independent of semantic acceptance.
         // It can never be asserted by a legacy script or arbitrary provider failure detail.
-        let native = program
-            .native_codec
-            .is_some_and(|codec| codec.has_native_control());
+        let native = program.has_native_control();
         if !native && (result.native_failure.is_some() || result.observed_usage.is_some()) {
             return Err(failure("finish_contract"));
         }

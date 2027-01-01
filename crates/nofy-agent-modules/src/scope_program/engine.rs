@@ -1,7 +1,7 @@
 use super::{Program, invalid};
-use nofy_agent_runtime::{
-    Error, RunContext,
-    rhai_guard::{self, MAX_CALL_LEVELS, MAX_EVAL_MEMORY_BYTES, MAX_JSON_NODES, MemoryGuard},
+use nofy_agent_runtime::{Error, RunContext};
+use nofy_rhai_guard::{
+    self as rhai_guard, MAX_CALL_LEVELS, MAX_EVAL_MEMORY_BYTES, MAX_JSON_NODES, MemoryGuard,
 };
 use rhai::{Dynamic, Engine, EvalAltResult, OptimizationLevel};
 use serde_json::Value;

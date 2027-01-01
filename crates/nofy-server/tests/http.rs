@@ -50,18 +50,23 @@ mod loader {
         );
     }
 }
+#[cfg(feature = "memory")]
 #[path = "http/memory.rs"]
 mod memory;
+#[cfg(feature = "rhai-extensions")]
 #[path = "http/module_publish.rs"]
 mod module_publish;
+#[cfg(feature = "rhai-extensions")]
 #[path = "http/native_capabilities.rs"]
 mod native_capabilities;
 #[path = "http/process.rs"]
 mod process;
 #[path = "http/runtime_history.rs"]
 mod runtime_history;
+#[cfg(all(feature = "memory", feature = "rhai-extensions"))]
 #[path = "http/semantic.rs"]
 mod semantic;
+#[cfg(feature = "memory")]
 #[path = "http/transfers.rs"]
 mod transfers;
 #[path = "http/work_workflow.rs"]
@@ -203,6 +208,7 @@ async fn host(path: &std::path::Path, reads: Arc<AtomicUsize>) -> KernelHost {
         .unwrap()
 }
 
+#[cfg(feature = "rhai-extensions")]
 fn worker_probe() -> &'static nofy_isolation::Probe {
     static PROBE: std::sync::OnceLock<nofy_isolation::Probe> = std::sync::OnceLock::new();
     PROBE.get_or_init(|| {
@@ -234,6 +240,7 @@ fn worker_probe() -> &'static nofy_isolation::Probe {
     })
 }
 
+#[cfg(feature = "rhai-extensions")]
 const WORKER_NEEDS: [nofy_isolation::Capability; 6] = [
     nofy_isolation::Capability::Filesystem,
     nofy_isolation::Capability::NetworkDeny,
@@ -243,6 +250,7 @@ const WORKER_NEEDS: [nofy_isolation::Capability; 6] = [
     nofy_isolation::Capability::MemoryLimit,
 ];
 
+#[cfg(feature = "rhai-extensions")]
 fn workers_confined() -> bool {
     nofy_test_support::capability::require_capability(worker_probe(), &WORKER_NEEDS)
 }

@@ -1,5 +1,5 @@
 //! Scope-program serialization policy preserving legacy finite-f64 compatibility.
-use nofy_agent_runtime::rhai_guard::json::{self, Conversion, ConversionError};
+use nofy_rhai_guard::json::{self, Conversion, ConversionError};
 use rhai::{Dynamic, EvalAltResult};
 use serde_json::Value;
 type Result<T> = std::result::Result<T, Box<EvalAltResult>>;

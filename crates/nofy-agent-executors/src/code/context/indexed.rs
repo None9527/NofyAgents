@@ -551,12 +551,14 @@ pub(super) fn evaluate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "rhai")]
     use crate::code::Request;
 
     fn params() -> Value {
         json!({"context_window":4096,"threshold_percent":75,"manual_prefix":"/compact",
             "summary_prompt":"Summarize facts","model_settings":{"max_output_tokens":4096}})
     }
+    #[cfg(feature = "rhai")]
     fn previous(mut input: Value, parameters: &Value) -> Value {
         input["parameters"] = parameters.clone();
         input["indexed_projection"] = json!(true);
@@ -595,6 +597,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "rhai")]
     #[test]
     fn indexed_native_selection_matches_frozen_script_for_gaps_ties_rejections_and_epochs() {
         let p = params();
@@ -630,6 +633,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "rhai")]
     #[test]
     fn indexed_native_scope_finish_preserves_original_and_exact_tool_identity() {
         let p = params();

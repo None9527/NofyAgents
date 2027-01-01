@@ -58,9 +58,13 @@ pub struct Loader {
     reference_work: Arc<tokio::sync::Semaphore>,
     prompt_work: Arc<tokio::sync::Semaphore>,
     prompt_started: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(feature = "rhai-extensions")]
     scope_work: Arc<tokio::sync::Semaphore>,
+    #[cfg(feature = "rhai-extensions")]
     scope_started: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(feature = "rhai-extensions")]
     code_work: Arc<tokio::sync::Semaphore>,
+    #[cfg(feature = "rhai-extensions")]
     code_started: Arc<std::sync::atomic::AtomicU64>,
     models: Arc<models::Pool>,
     source_credentials: tokio::sync::watch::Sender<
@@ -117,9 +121,13 @@ impl Loader {
             reference_work: Arc::new(tokio::sync::Semaphore::new(2)),
             prompt_work: Arc::new(tokio::sync::Semaphore::new(2)),
             prompt_started: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(feature = "rhai-extensions")]
             scope_work: Arc::new(tokio::sync::Semaphore::new(2)),
+            #[cfg(feature = "rhai-extensions")]
             scope_started: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(feature = "rhai-extensions")]
             code_work: Arc::new(tokio::sync::Semaphore::new(2)),
+            #[cfg(feature = "rhai-extensions")]
             code_started: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             models: Arc::new(models::Pool::new(acquisition_stop.child_token())),
             source_credentials: tokio::sync::watch::channel(None).0,
@@ -212,15 +220,19 @@ impl Loader {
         &self,
         registry: &mut nofy_agent_runtime::registry::ModuleRegistry,
     ) -> Result<()> {
-        registry.register_factory(Arc::new(nofy_agent_executors::code::RhaiToolFactory::new(
-            Arc::new(self.clone()),
-        )))?;
-        registry.register_factory(Arc::new(
-            nofy_agent_executors::code::RhaiToolFactory::verified(Arc::new(self.clone())),
-        ))?;
+        #[cfg(feature = "rhai-extensions")]
+        {
+            registry.register_factory(Arc::new(
+                nofy_agent_executors::code::RhaiToolFactory::new(Arc::new(self.clone())),
+            ))?;
+            registry.register_factory(Arc::new(
+                nofy_agent_executors::code::RhaiToolFactory::verified(Arc::new(self.clone())),
+            ))?;
+        }
         registry.register_factory(Arc::new(
             nofy_agent_executors::code::ContextPolicyFactory::new(Arc::new(self.clone())),
         ))?;
+        #[cfg(feature = "rhai-extensions")]
         registry.register_factory(Arc::new(
             nofy_agent_executors::code::SessionPolicyFactory::new(Arc::new(self.clone())),
         ))?;
@@ -228,6 +240,7 @@ impl Loader {
             nofy_agent_executors::models::declarative::ProtocolFactory::new(Arc::new(self.clone())),
         ))?;
         registry.register_factory(Arc::new(prompts::PromptFactory(self.clone())))?;
+        #[cfg(feature = "rhai-extensions")]
         registry.register_factory(Arc::new(nofy_agent_modules::scope_program::Factory::new(
             Arc::new(self.clone()),
         )?))?;

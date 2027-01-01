@@ -1,8 +1,9 @@
 //! Standard server assembly helper composing all Layer 4 extensions onto `KernelHost`.
 
+#[cfg(feature = "memory")]
+use crate::extensions::MemoryExtension;
 use crate::extensions::{
-    AuthoringExtension, EvolutionProfile, KernelSdkExtension, MemoryExtension,
-    SessionTitleExtension,
+    AuthoringExtension, EvolutionProfile, KernelSdkExtension, SessionTitleExtension,
 };
 use nofy_agent_eval::{CaseHostProvider, EvalGateExtension, EvalPersistence, EvalStore};
 use nofy_agent_host::{
@@ -149,6 +150,7 @@ impl ServerBuilder {
         .await
         .map_err(|e| HostError::Unavailable(e.to_string()))??;
 
+        #[cfg(feature = "memory")]
         let (memory_ext, authoring_ext, eval_gate_ext, project_store, module_store, templates) = {
             let root = canonical_state.clone();
             let preset_dir = self.options.preset_dir.clone();
@@ -191,6 +193,46 @@ impl ServerBuilder {
             .await
             .map_err(|e| HostError::Unavailable(e.to_string()))??
         };
+        #[cfg(not(feature = "memory"))]
+        let (authoring_ext, eval_gate_ext, project_store, module_store, templates) = {
+            let root = canonical_state.clone();
+            let preset_dir = self.options.preset_dir.clone();
+            let module_dirs = self.options.module_dirs.clone();
+            let eval_backend = self.options.eval_backend.clone();
+            tokio::task::spawn_blocking(
+                move || -> Result<(
+                    AuthoringExtension,
+                    EvalGateExtension,
+                    ProjectStore,
+                    ModuleStore,
+                    Option<TemplateRegistry>,
+                )> {
+                    let mut authoring = AuthoringExtension::open(&root)?;
+                    if let Some(dir) = preset_dir {
+                        authoring = authoring.with_templates(&dir)?;
+                    }
+                    for (repo, dir) in module_dirs {
+                        authoring = authoring.with_module_directory(&repo, &dir)?;
+                    }
+                    let eval_gate = match eval_backend {
+                        Some(backend) => EvalGateExtension::with_store(EvalStore::with_backend(&root, backend).map_err(nofy_agent_eval::EvalError::into_host_error)?),
+                        None => EvalGateExtension::open(&root)?,
+                    };
+                    let project_store = authoring.project_store().clone();
+                    let module_store = authoring.module_store().clone();
+                    let templates = authoring.templates().cloned();
+                    Ok((
+                        authoring,
+                        eval_gate,
+                        project_store,
+                        module_store,
+                        templates,
+                    ))
+                },
+            )
+            .await
+            .map_err(|e| HostError::Unavailable(e.to_string()))??
+        };
 
         let eval_gate_ext = match self.options.case_host_provider {
             Some(provider) => eval_gate_ext.with_case_host_provider(provider),
@@ -218,8 +260,11 @@ impl ServerBuilder {
         if let Some(helper) = self.options.loader_helper {
             builder = builder.with_loader_helper(helper);
         }
+        #[cfg(feature = "memory")]
+        {
+            builder = builder.with_extension(memory_ext);
+        }
         builder = builder
-            .with_extension(memory_ext)
             .with_extension(authoring_ext)
             .with_extension(eval_gate_ext)
             .with_extension(kernel_sdk_ext);
@@ -246,6 +291,7 @@ pub(crate) fn project_error(error: nofy_agent_project::Error) -> HostError {
 }
 
 /// Convenience helper for mapping `ManagedMemoryError` into [`HostError`].
+#[cfg(feature = "memory")]
 pub(crate) fn memory_error(error: nofy_memory::managed::ManagedMemoryError) -> HostError {
     use nofy_agent_runtime::control::ControlError;
     use nofy_memory::managed::ManagedMemoryError;

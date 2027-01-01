@@ -1,6 +1,8 @@
-//! Bounded in-process model protocol evaluator shared by all protocol bindings.
-//! A concurrency slot is held only during an active Rhai evaluation step, never
-//! while waiting for an upstream HTTP provider or Hook.
+//! Bounded in-process evaluator pool for custom scripted (Rhai) model
+//! protocols. Native pure-Rust codecs execute directly in-process without
+//! acquiring scripted pool slots. A concurrency slot is held only during an
+//! active Rhai evaluation step, never while waiting for an upstream HTTP
+//! provider or Hook.
 use super::*;
 use nofy_agent_executors::models::{
     declarative::Protocol,

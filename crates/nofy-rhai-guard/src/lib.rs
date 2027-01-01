@@ -15,6 +15,7 @@
 //! - Streaming `serde::de::DeserializeSeed` bounded JSON parser that rejects oversized
 //!   node counts, nesting depth, and accumulated bytes before allocating a full DOM.
 pub mod ast_cache;
+pub mod bounded_json;
 pub mod json;
 
 pub use crate::bounded_json::{

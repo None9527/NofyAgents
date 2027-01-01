@@ -25,6 +25,7 @@ cargo test --locked \
   -p nofy-protocol \
   -p nofy-tool \
   -p nofy-fs \
+  -p nofy-rhai-guard \
   -p nofy-test-support \
   -p nofy-agent-project \
   -p nofy-agent-client \
@@ -36,6 +37,10 @@ cargo test --locked \
   -p nofy-tty-utils \
   -p nofy-sqlite-journal \
   -p nofy-cli
+# Verify optional Rhai extension feature parity on executors and modules in addition
+# to the zero-Rhai defaults verified above.
+cargo test --locked -p nofy-agent-modules --features rhai
+cargo test --locked -p nofy-agent-executors --features rhai
 cargo test --locked -p nofy-agent-runtime --all-features --lib \
   --test sessions --test policy_floor --test child_cancel --test child_retry --test workflow_graph
 cargo test --locked -p nofy-memory --all-features --lib --test consolidation_recovery --test unified_search
@@ -46,7 +51,7 @@ cargo test --locked -p nofy-agent-host --lib
 # workflow ancestor charge as real exhaustion, not temporary capacity.
 # Verify the exact integration case ran; Cargo can otherwise exit 0 on no match.
 host_budget_test=budget::single_file_budget_is_portable_and_shared_workflow_limits_survive_resume
-host_budget_result="$(cargo test --locked -p nofy-agent-host --test http "$host_budget_test" -- --exact)"
+host_budget_result="$(cargo test --locked -p nofy-agent-host --features rhai-extensions --test http "$host_budget_test" -- --exact)"
 printf '%s\n' "$host_budget_result"
 grep -Fx "test $host_budget_test ... ok" <<<"$host_budget_result" >/dev/null
 source "$repository_root/scripts/release-assertions.sh"
@@ -67,6 +72,9 @@ edit_result="$(cargo test --locked -p nofy-server --test http "$edit_test" -- --
 printf '%s\n' "$edit_result"
 grep -Fx "test $edit_test ... ok" <<<"$edit_result" >/dev/null
 cargo test --locked -p nofy-agent-eval
+# Verify true zero-Rhai, zero-Memory minimal `nofyd` build & core native suites.
+cargo build --locked -p nofy-server --no-default-features
+cargo test --locked -p nofy-server --no-default-features --lib --test main_agent --test dev_proxy
 cargo test --locked -p nofy-server --lib --bins --test crash_reconciliation --test dev_proxy --test http_security --test kernel_sdk --test main_agent --test ops_lifecycle
 python3 -m unittest discover -s scripts/tests
 # L1-L4 frozen benchmark deterministic replay + real sandbox verifier + baseline regression gate.

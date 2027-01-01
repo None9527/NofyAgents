@@ -6,6 +6,7 @@ pub mod media_view;
 pub mod prompt;
 pub mod resource_status;
 pub mod rules;
+#[cfg(feature = "rhai")]
 pub mod scope_program;
 pub mod skills;
 

@@ -6,8 +6,8 @@ license.workspace = true
 description = "Explicit HTTP, MCP, process, code, and model protocol adapters for configurable agents"
 
 [features]
-default = ["rhai"]
-rhai = ["dep:rhai", "nofy-agent-runtime/rhai-guard"]
+default = []
+rhai = ["dep:rhai", "dep:nofy-rhai-guard"]
 
 [dependencies]
 nofy-agent-runtime = { path = "../nofy-agent-runtime" }
@@ -19,6 +19,7 @@ httpdate = "=1.0.3"
 tower = { version = "0.5", features = ["util"] }
 reqwest = { workspace = true }
 rhai = { workspace = true, optional = true }
+nofy-rhai-guard = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

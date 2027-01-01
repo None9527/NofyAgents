@@ -1,12 +1,17 @@
 //! Bounded in-process scope program evaluator for tool views and call admissions.
 use super::*;
+#[cfg(feature = "rhai-extensions")]
 use nofy_agent_modules::scope_program::{Executor, Operation, Program, Reply};
+#[cfg(feature = "rhai-extensions")]
 use nofy_agent_runtime::{Error, RunContext};
 use serde::Serialize;
+#[cfg(feature = "rhai-extensions")]
 use std::time::Duration;
 
 pub const PROTOCOL: &str = "nofy.scope-program-evaluate/v1";
+#[cfg(feature = "rhai-extensions")]
 const SLOTS: usize = 2;
+#[cfg(feature = "rhai-extensions")]
 const OUTER_TIMEOUT_GRACE: Duration = Duration::from_millis(500);
 
 #[derive(Serialize)]
@@ -21,29 +26,47 @@ pub struct ScopeStatus {
 
 impl Loader {
     pub fn scope_status(&self) -> ScopeStatus {
-        ScopeStatus {
-            protocol: PROTOCOL,
-            slots: SLOTS,
-            in_flight: SLOTS - self.scope_work.available_permits(),
-            started: self
-                .scope_started
-                .load(std::sync::atomic::Ordering::Relaxed),
-            helper_bound: self.helper_ready(),
-            stopping: self.acquisition_stop.is_cancelled(),
+        #[cfg(feature = "rhai-extensions")]
+        {
+            ScopeStatus {
+                protocol: PROTOCOL,
+                slots: SLOTS,
+                in_flight: SLOTS - self.scope_work.available_permits(),
+                started: self
+                    .scope_started
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                helper_bound: self.helper_ready(),
+                stopping: self.acquisition_stop.is_cancelled(),
+            }
+        }
+        #[cfg(not(feature = "rhai-extensions"))]
+        {
+            ScopeStatus {
+                protocol: PROTOCOL,
+                slots: 0,
+                in_flight: 0,
+                started: 0,
+                helper_bound: self.helper_ready(),
+                stopping: self.acquisition_stop.is_cancelled(),
+            }
         }
     }
 
     pub(crate) async fn drain_scope_workers(&self) -> Result<()> {
-        let _idle = self
-            .scope_work
-            .clone()
-            .acquire_many_owned(SLOTS as u32)
-            .await
-            .map_err(storage::unavailable)?;
+        #[cfg(feature = "rhai-extensions")]
+        {
+            let _idle = self
+                .scope_work
+                .clone()
+                .acquire_many_owned(SLOTS as u32)
+                .await
+                .map_err(storage::unavailable)?;
+        }
         Ok(())
     }
 }
 
+#[cfg(feature = "rhai-extensions")]
 #[async_trait::async_trait]
 impl Executor for Loader {
     fn identity(&self) -> &str {

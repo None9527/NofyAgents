@@ -2429,6 +2429,9 @@ async fn confirmed_length_discard_recovers_as_new_semantic_operation() {
         ("chat_completions", "unknown"),
         ("chat_completions", "healthy"),
     ] {
+        if !cfg!(feature = "rhai") && scenario == "custom" {
+            continue;
+        }
         let partial = || {
             wire_tool_call(
                 protocol,

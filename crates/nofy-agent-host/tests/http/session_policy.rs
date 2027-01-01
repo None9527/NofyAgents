@@ -180,6 +180,7 @@ async fn declared_rules_and_session_http_controls_share_exact_replay_and_quiesce
     assert!(p.get("runtime_store_json").is_none());
 }
 
+#[cfg(feature = "rhai-extensions")]
 #[tokio::test]
 async fn programmed_session_factory_runs_in_real_loader_and_keeps_frozen_source_after_reopen() {
     let calls = Arc::new(Mutex::new(vec![]));
@@ -227,6 +228,7 @@ async fn programmed_session_factory_runs_in_real_loader_and_keeps_frozen_source_
     assert_eq!(state["display_name"], "source session");
 }
 
+#[cfg(feature = "rhai-extensions")]
 #[tokio::test]
 async fn malformed_policy_output_rejects_start_without_dispatch_and_can_be_queried_without_instance()
  {
@@ -276,6 +278,7 @@ async fn malformed_policy_output_rejects_start_without_dispatch_and_can_be_queri
     assert_eq!(readback["error"], failed["error"]);
 }
 
+#[cfg(feature = "rhai-extensions")]
 #[tokio::test]
 async fn rejected_turn_releases_fifo_from_its_receipt() {
     let calls = Arc::new(Mutex::new(vec![]));

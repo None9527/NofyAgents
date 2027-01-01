@@ -189,18 +189,15 @@ async fn reference_drift_and_physical_drift_reject_without_deletion_or_revision_
                     },
                     {
                         "reference": {"id": "noop", "version": "1"},
-                        "factory": "tool.rhai",
-                        "config": {
-                            "contract": {"name": "noop", "input_schema": {"type": "object"}},
-                            "source": "#{ok: true}"
-                        }
+                        "factory": "tool.skills",
+                        "config": {"skills": []}
                     }
                 ],
                 "programs": {
                     "run": {
                         "kind": "tool",
                         "definition": {"name": "run", "tool_packs": [{"id": "noop", "version": "1"}]},
-                        "call": {"id": "c1", "name": "noop", "arguments": {}}
+                        "call": {"id": "c1", "name": "skill", "arguments": {"name": "noop"}}
                     }
                 }
             }))

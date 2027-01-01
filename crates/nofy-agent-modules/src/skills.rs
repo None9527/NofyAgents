@@ -588,20 +588,33 @@ impl ModuleFactory for SkillsFactory {
             serde_json::from_value(frozen_value).map_err(|e| Error::Composition(e.to_string()))?;
         frozen.validate()?;
         if self.kind == ModuleKind::ToolPack {
+            #[cfg(feature = "rhai")]
             let mut execution_dependencies = dependencies.clone();
+            #[cfg(not(feature = "rhai"))]
+            let execution_dependencies = dependencies.clone();
             let scope_compiler: Arc<dyn SkillScopeCompiler> = if let Some(scope) = scope {
-                let Some(ModuleInstance::Resource(resource)) = dependencies.get(&scope) else {
+                #[cfg(feature = "rhai")]
+                {
+                    let Some(ModuleInstance::Resource(resource)) = dependencies.get(&scope) else {
+                        return Err(Error::Composition(
+                            "skills require their declared scope resource".into(),
+                        ));
+                    };
+                    let compiler = resource
+                        .get::<crate::scope_program::Compiler>()
+                        .ok_or_else(|| {
+                            Error::Composition("skill scope resource has another type".into())
+                        })?;
+                    execution_dependencies.remove(&scope);
+                    compiler
+                }
+                #[cfg(not(feature = "rhai"))]
+                {
+                    let _ = scope;
                     return Err(Error::Composition(
-                        "skills require their declared scope resource".into(),
+                        "skill scope resource requires enabling the rhai feature".into(),
                     ));
-                };
-                let compiler = resource
-                    .get::<crate::scope_program::Compiler>()
-                    .ok_or_else(|| {
-                        Error::Composition("skill scope resource has another type".into())
-                    })?;
-                execution_dependencies.remove(&scope);
-                compiler
+                }
             } else {
                 self.scope_compiler.clone()
             };

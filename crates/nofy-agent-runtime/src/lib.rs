@@ -43,8 +43,6 @@ mod reconciliation;
 pub mod registry;
 #[cfg(any(feature = "sqlite", feature = "network-storage"))]
 pub mod retention_contract;
-#[cfg(feature = "rhai-guard")]
-pub mod rhai_guard;
 pub mod runtime_contract;
 mod schema;
 pub mod session_policy;

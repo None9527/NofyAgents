@@ -247,7 +247,7 @@ async fn three_external_protocols_stream_and_replay_signed_unsigned_history_thro
             .unwrap();
         // Request state stays in the Rust session while the provider waits;
         // evaluator slots are released during upstream HTTP wait.
-        isolation::until(|| {
+        until(|| {
             captured.lock().unwrap().len() == 1 && kernel.loader().model_status().in_flight == 0
         })
         .await;
@@ -309,7 +309,9 @@ async fn three_external_protocols_stream_and_replay_signed_unsigned_history_thro
             assert!(text.contains("sealed"), "{profile}");
         }
         let loader = kernel.loader().clone();
-        assert!(loader.model_status().started >= 2);
+        // Native codecs execute directly in-process without touching the
+        // bounded scripted Rhai evaluator pool.
+        assert_eq!(loader.model_status().started, 0);
         assert_eq!(loader.model_status().in_flight, 0);
         assert!(loader.model_status().worker_pids.is_empty());
         kernel.shutdown();
@@ -428,8 +430,234 @@ async fn native_codec_reduces_long_sse_stream_through_same_host_boundary() {
         "2,500-frame isolated SSE stream took too long: {elapsed:?}"
     );
     let loader = kernel.loader().clone();
-    assert!(loader.model_status().started >= 1);
+    // Native codecs execute directly in-process without touching the bounded
+    // scripted Rhai evaluator pool.
+    assert_eq!(loader.model_status().started, 0);
     assert_eq!(loader.model_status().in_flight, 0);
     assert!(loader.model_status().worker_pids.is_empty());
+    kernel.shutdown();
+}
+
+#[cfg(feature = "rhai-extensions")]
+#[tokio::test]
+async fn concurrent_native_streams_bypass_saturated_scripted_rhai_pool() {
+    use nofy_agent_executors::models::{
+        declarative::{Protocol, ProtocolLimits},
+        execution::Executor,
+    };
+
+    const CONCURRENT_STREAMS: usize = 6;
+    const CHUNKS_PER_STREAM: usize = 16;
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(CONCURRENT_STREAMS));
+    let provider_barrier = barrier.clone();
+    let provider = serve(Router::new().route(
+        "/v1/chat/completions",
+        route_post(move |Json(body): Json<Value>| {
+            let barrier = provider_barrier.clone();
+            async move {
+                // Prove all 6 native streams reach upstream concurrently while
+                // both SLOTS=2 scripted Rhai slots remain saturated.
+                barrier.wait().await;
+                let tag = body["messages"]
+                    .as_array()
+                    .and_then(|msgs| msgs.last())
+                    .and_then(|msg| msg["content"].as_str())
+                    .unwrap_or("missing")
+                    .to_owned();
+                let stream_idx = tag
+                    .strip_prefix("stream-")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let mut events = Vec::with_capacity(CHUNKS_PER_STREAM + 3);
+                for chunk_idx in 0..CHUNKS_PER_STREAM {
+                    let piece = format!("{tag}:{chunk_idx}|");
+                    let payload = json!({
+                        "id": format!("native-{tag}"),
+                        "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": null}]
+                    });
+                    events.push(Ok::<_, Infallible>(
+                        axum::response::sse::Event::default()
+                            .event("message")
+                            .data(payload.to_string()),
+                    ));
+                }
+                events.push(Ok::<_, Infallible>(
+                    axum::response::sse::Event::default()
+                        .event("message")
+                        .data(
+                            json!({"id":format!("native-{tag}"),"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})
+                                .to_string(),
+                        ),
+                ));
+                events.push(Ok::<_, Infallible>(
+                    axum::response::sse::Event::default()
+                        .event("message")
+                        .data(
+                            json!({
+                                "id": format!("native-{tag}"),
+                                "choices": [],
+                                "usage": {"prompt_tokens": 10 + stream_idx, "completion_tokens": 5 + stream_idx}
+                            })
+                            .to_string(),
+                        ),
+                ));
+                events.push(Ok::<_, Infallible>(
+                    axum::response::sse::Event::default()
+                        .event("message")
+                        .data("[DONE]"),
+                ));
+                Sse::new(futures::stream::iter(events)).into_response()
+            }
+        }),
+    ))
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let kernel = host(dir.path(), Arc::new(AtomicUsize::new(0))).await;
+    let loader = kernel.loader().clone();
+
+    let scripted = |source: &str| {
+        Arc::new(Protocol {
+            source: source.into(),
+            capabilities: Default::default(),
+            native_codec: None,
+            native_epoch: false,
+            request_message_projection: false,
+            media_navigation: false,
+            native_wire_input: false,
+            stream_retained_keys: vec![],
+            limits: ProtocolLimits {
+                max_operations: 100_000_000,
+                max_step_operations: 10_000_000,
+                step_timeout_ms: 10_000,
+                ..Default::default()
+            },
+        })
+    };
+
+    // Saturate all SLOTS=2 scripted Rhai slots so any scripted evaluation blocks.
+    let cancel_scripted = CancellationToken::new();
+    let blocker_1 = {
+        let loader = loader.clone();
+        let cancel = cancel_scripted.clone();
+        let program = scripted("loop { let x = \"a\".contains(\"b\"); }");
+        tokio::spawn(async move { loader.evaluate(program, json!({}), 0, 1024, cancel).await })
+    };
+    let blocker_2 = {
+        let loader = loader.clone();
+        let cancel = cancel_scripted.clone();
+        let program = scripted("loop { let x = \"a\".contains(\"b\"); }");
+        tokio::spawn(async move { loader.evaluate(program, json!({}), 0, 1024, cancel).await })
+    };
+    isolation::until(|| loader.model_status().in_flight == 2).await;
+    assert_eq!(loader.model_status().started, 2);
+
+    let artifact = protocol_artifact();
+    let manifest = protocol_manifest();
+    let protocol_cfg = manifest["profiles"]["chat_completions"]["protocol"].clone();
+    let r = |id: &str| json!({"id":id,"version":"1"});
+    let source = json!({
+        "schema_version": 1,
+        "name": "native-concurrent-bypass",
+        "modules": [
+            {"reference": r("code"), "factory": "resource.artifact", "config": {"bundle": artifact}},
+            {"reference": r("protocol"), "factory": "resource.model_protocol", "config": protocol_cfg, "dependencies": {"artifact": r("code")}},
+            {"reference": r("connection"), "factory": "resource.model_connection", "config": {"base_url": format!("{}/v1/", provider.url), "allow_insecure_http": true, "max_concurrency": 8, "models": ["test-model"]}},
+            {"reference": r("model"), "factory": "model.programmed", "config": {"model": "test-model"}, "dependencies": {"protocol": r("protocol"), "connection": r("connection")}},
+            {"reference": r("prompt"), "factory": "prompt.static", "config": {"text": "test"}}
+        ],
+        "programs": {"chat": {"kind": "agent", "definition": {"name": "chat", "model": r("model"), "prompt": r("prompt")}}}
+    });
+    let prepared = kernel
+        .control()
+        .prepare(serde_json::from_value(source).unwrap())
+        .unwrap();
+    let resolved = prepared
+        .registry()
+        .resolve(&[ModuleRef::new("model", "1")])
+        .unwrap();
+    let ModuleInstance::Model(model) = &resolved.instances[&ModuleRef::new("model", "1")] else {
+        panic!("model");
+    };
+
+    // Run 6 concurrent native streams + admit + history while SLOTS=2 is 100% held.
+    let tasks = (0..CONCURRENT_STREAMS).map(|idx| {
+        let model = model.clone();
+        async move {
+            let tag = format!("stream-{idx}");
+            let req = ModelRequest {
+                messages: vec![Message::User {
+                    content: tag.clone(),
+                }],
+                tools: vec![],
+                settings: json!({"stream": true}),
+            };
+            model.validate_live_history(&req.messages).await.unwrap();
+            let bound = model
+                .request_bound(&req, &RunContext::default())
+                .await
+                .unwrap();
+            assert!(bound.max_calls >= 1);
+            let mut stream = model.stream(req, &RunContext::default()).await.unwrap();
+            let mut delta_text = String::new();
+            let mut completed = None;
+            while let Some(chunk) = stream.next().await {
+                match chunk.unwrap() {
+                    ModelChunk::Delta(ModelDelta::Text { text }) => delta_text.push_str(&text),
+                    ModelChunk::Delta(_) => {}
+                    ModelChunk::Completed(response) => completed = Some(response),
+                }
+            }
+            let expected: String = (0..CHUNKS_PER_STREAM)
+                .map(|chunk_idx| format!("{tag}:{chunk_idx}|"))
+                .collect();
+            let response = completed.expect("completed native stream");
+            assert_eq!(delta_text, expected);
+            assert_eq!(response.output, expected);
+            assert_eq!(
+                (response.input_tokens, response.output_tokens),
+                (10 + idx as u64, 5 + idx as u64)
+            );
+            model
+                .validate_live_history(&response.messages)
+                .await
+                .unwrap();
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), futures::future::join_all(tasks))
+        .await
+        .expect("6 concurrent native streams must not contend on saturated SLOTS=2 scripted pool");
+
+    // Scripted pool status must reflect only the 2 blocking Rhai evaluations.
+    let status = loader.model_status();
+    assert_eq!(status.started, 2);
+    assert_eq!(status.in_flight, 2);
+
+    // Releasing the scripted blockers confirms custom Rhai still uses SLOTS=2.
+    cancel_scripted.cancel();
+    assert!(matches!(
+        blocker_1.await.unwrap(),
+        Err(nofy_agent_runtime::Error::Cancelled)
+    ));
+    assert!(matches!(
+        blocker_2.await.unwrap(),
+        Err(nofy_agent_runtime::Error::Cancelled)
+    ));
+    isolation::until(|| loader.model_status().in_flight == 0).await;
+
+    let custom = loader
+        .evaluate(
+            scripted("args.value + 1"),
+            json!({"value": 41}),
+            0,
+            4096,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(custom.value, 42);
+    assert_eq!(loader.model_status().started, 3);
+    assert_eq!(loader.model_status().in_flight, 0);
     kernel.shutdown();
 }

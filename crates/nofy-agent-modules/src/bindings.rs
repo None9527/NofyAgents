@@ -2,7 +2,27 @@
 use nofy_agent_runtime::{Error, context::ContextBinding, registry::*};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
+
+pub(crate) fn validate_cwd(cwd: &Path) -> Result<(), Error> {
+    let text = cwd
+        .to_str()
+        .ok_or_else(|| Error::Composition("scope cwd requires UTF-8".into()))?;
+    if !cwd.is_absolute()
+        || text.len() > 4096
+        || text.chars().any(char::is_control)
+        || cwd.components().any(|p| matches!(p, Component::ParentDir))
+    {
+        return Err(Error::Composition(
+            "scope cwd must be absolute, bounded and without traversal".into(),
+        ));
+    }
+    Ok(())
+}
 
 pub struct DeclaredCwdFactory;
 #[derive(Deserialize)]
@@ -52,7 +72,7 @@ impl ModuleFactory for DeclaredCwdFactory {
         )?;
         let config: Config = serde_json::from_value(config.clone())
             .map_err(|_| Error::Composition("invalid declared cwd".into()))?;
-        crate::scope_program::validate_cwd(&config.cwd)?;
+        validate_cwd(&config.cwd)?;
         Ok(ModuleInstance::Binding(Arc::new(Binding(config.cwd))))
     }
 }

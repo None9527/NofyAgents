@@ -11,10 +11,10 @@ use tokio_util::sync::CancellationToken;
 #[cfg(feature = "rhai")]
 use crate::models::encoded;
 #[cfg(feature = "rhai")]
-use nofy_agent_runtime::{
-    model::ModelFailure,
-    rhai_guard::{self, MAX_CALL_LEVELS, MAX_JSON_NODES, MAX_SINGLE_STRING_BYTES, MemoryGuard},
-    system::content_digest,
+use nofy_agent_runtime::{model::ModelFailure, system::content_digest};
+#[cfg(feature = "rhai")]
+use nofy_rhai_guard::{
+    self as rhai_guard, MAX_CALL_LEVELS, MAX_JSON_NODES, MAX_SINGLE_STRING_BYTES, MemoryGuard,
 };
 #[cfg(feature = "rhai")]
 use rhai::{Dynamic, Engine, OptimizationLevel};
@@ -244,9 +244,10 @@ fn engine_with_resident(
     engine.register_fn(
         "json_parse_detailed",
         move |text: &str| -> Result<Dynamic, Box<rhai::EvalAltResult>> {
-            let outcome = match crate::models::json_resilience::parse_detailed_guarded(
+            let outcome = match rhai_guard::parse_bounded_json(
                 text,
                 max_json_bytes,
+                MAX_JSON_NODES,
                 Some(detailed_guard.as_ref()),
             ) {
                 Ok(value) => json!({"ok": true, "value": value}),
@@ -275,9 +276,10 @@ fn engine_with_resident(
     engine.register_fn(
         "json_split_concatenated",
         move |text: &str| -> Result<Dynamic, Box<rhai::EvalAltResult>> {
-            let items = crate::models::json_resilience::split_concatenated_guarded(
+            let items = rhai_guard::parse_bounded_json_objects(
                 text,
                 max_json_bytes,
+                MAX_JSON_NODES,
                 16,
                 Some(split_guard.as_ref()),
             );
@@ -419,11 +421,11 @@ impl Protocol {
             }
         }
     }
-    fn has_native_control(&self) -> bool {
+    pub(crate) fn has_native_control(&self) -> bool {
         self.native_codec
             .is_some_and(|codec| codec.has_native_control())
     }
-    fn validate_declaration(&self) -> Result<(), Error> {
+    pub(crate) fn validate_declaration(&self) -> Result<(), Error> {
         if self.native_codec.is_some_and(|codec| codec.retired())
             || crate::models::native::retired_official_source(&self.source)
         {
@@ -479,6 +481,134 @@ impl Protocol {
             nofy_agent_runtime::settings::validate_json_schema(schema)?;
         }
         Ok(())
+    }
+    pub(crate) fn evaluate_native(
+        &self,
+        input: Value,
+        spent: u64,
+        cap: usize,
+        cancel: CancellationToken,
+    ) -> Result<crate::models::execution::Evaluation, Error> {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if spent > self.limits.max_operations || cap == 0 || cap > 32 * 1024 * 1024 {
+            return Err(failure("evaluation_limits"));
+        }
+        let Some(codec) = self.native_codec.filter(|codec| codec.has_native_control()) else {
+            return Err(failure("native_control_unavailable"));
+        };
+        if !self.source.is_empty() || !self.request_message_projection {
+            self.validate_declaration()?;
+        }
+        if input.get("phase").and_then(Value::as_str) == Some("event") {
+            count_encoded(&input, cap)?;
+            let mut input = input;
+            let fields = input
+                .as_object_mut()
+                .ok_or_else(|| failure("event_contract"))?;
+            let state = fields
+                .remove("state")
+                .ok_or_else(|| failure("event_contract"))?;
+            let frame = fields
+                .remove("frame")
+                .ok_or_else(|| failure("event_contract"))?;
+            let mut stream = self.begin_native_stream(state, cap)?;
+            let mut result = self.push_native_event(&mut stream, frame, spent, cap, cancel)?;
+            result
+                .value
+                .as_object_mut()
+                .ok_or_else(|| failure("event_contract"))?
+                .insert("state".into(), stream.into_state());
+            count_encoded(&result.value, cap)?;
+            return Ok(result);
+        }
+        let input_bytes = count_encoded_size(&input, cap)?;
+        let work = 1u64.saturating_add(input_bytes.div_ceil(16) as u64);
+        let next_spent = spent
+            .checked_add(work)
+            .filter(|n| *n <= self.limits.max_operations)
+            .filter(|_| work <= self.limits.max_step_operations)
+            .ok_or_else(|| failure("operation_limit"))?;
+        let value = match input.get("phase").and_then(Value::as_str) {
+            Some("history") => codec.history(&input)?,
+            Some("request_messages") => codec.render(&input, cap)?,
+            _ => codec.control(&input, cap)?,
+        };
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        count_encoded(&value, cap)?;
+        Ok(crate::models::execution::Evaluation {
+            value,
+            spent: next_spent,
+        })
+    }
+    pub(crate) fn begin_native_stream(
+        &self,
+        state: Value,
+        cap: usize,
+    ) -> Result<crate::models::native::NativeStream, Error> {
+        if cap == 0 || cap > 32 * 1024 * 1024 {
+            return Err(failure("evaluation_limits"));
+        }
+        let Some(codec) = self.native_codec.filter(|codec| codec.has_native_control()) else {
+            return Err(failure("native_control_unavailable"));
+        };
+        if !self.source.is_empty() || !self.request_message_projection {
+            self.validate_declaration()?;
+        }
+        let state_cap = self.limits.max_state_bytes.min(cap);
+        crate::models::native::NativeStream::new(codec, state, state_cap)
+    }
+    pub(crate) fn push_native_event(
+        &self,
+        native: &mut crate::models::native::NativeStream,
+        frame: Value,
+        spent: u64,
+        cap: usize,
+        cancel: CancellationToken,
+    ) -> Result<crate::models::execution::Evaluation, Error> {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if spent > self.limits.max_operations || cap == 0 || cap > 32 * 1024 * 1024 {
+            return Err(failure("evaluation_limits"));
+        }
+        let frame_cap = self.limits.max_frame_bytes.min(cap);
+        let frame_bytes = count_encoded_size(&frame, frame_cap)?;
+        let work = 1u64.saturating_add(frame_bytes.div_ceil(16) as u64);
+        let next_spent = spent
+            .checked_add(work)
+            .filter(|n| *n <= self.limits.max_operations)
+            .filter(|_| work <= self.limits.max_step_operations)
+            .ok_or_else(|| failure("operation_limit"))?;
+        let value = native.push(&frame, frame_cap)?;
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        count_encoded(&value, frame_cap)?;
+        Ok(crate::models::execution::Evaluation {
+            value,
+            spent: next_spent,
+        })
+    }
+    pub(crate) fn finish_native_stream(
+        &self,
+        native: crate::models::native::NativeStream,
+        spent: u64,
+        cap: usize,
+        cancel: CancellationToken,
+    ) -> Result<crate::models::execution::Evaluation, Error> {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if spent > self.limits.max_operations || cap == 0 || cap > 32 * 1024 * 1024 {
+            return Err(failure("evaluation_limits"));
+        }
+        let state = native.into_state();
+        count_encoded(&state, self.limits.max_state_bytes)?;
+        self.evaluate_native(json!({"phase":"finish","state":state}), spent, cap, cancel)
     }
     #[cfg(feature = "rhai")]
     fn compile(&self) -> Result<Rc<rhai::AST>, Error> {
@@ -701,71 +831,20 @@ impl Compiled {
         cap: usize,
         cancel: CancellationToken,
     ) -> Result<crate::models::execution::Evaluation, Error> {
+        if self.program.has_native_control() {
+            return self.program.evaluate_native(input, spent, cap, cancel);
+        }
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
         if spent > self.program.limits.max_operations || cap == 0 || cap > 32 * 1024 * 1024 {
             return Err(failure("evaluation_limits"));
         }
-        if self.program.native_codec.is_some()
-            && input.get("phase").and_then(Value::as_str) == Some("event")
-        {
-            count_encoded(&input, cap)?;
-            let mut input = input;
-            let fields = input
-                .as_object_mut()
-                .ok_or_else(|| failure("event_contract"))?;
-            let state = fields
-                .remove("state")
-                .ok_or_else(|| failure("event_contract"))?;
-            let frame = fields
-                .remove("frame")
-                .ok_or_else(|| failure("event_contract"))?;
-            let state = self.begin_stream(state, cap)?;
-            let (state, mut result) = self.push_event(state, frame, spent, cap, cancel)?;
-            let state = match state {
-                ResidentStreamState::Native(state) => state,
-                #[cfg(feature = "rhai")]
-                ResidentStreamState::Rhai(_) => return Err(failure("event_contract")),
-            };
-            result
-                .value
-                .as_object_mut()
-                .ok_or_else(|| failure("event_contract"))?
-                .insert("state".into(), state.into_state());
-            count_encoded(&result.value, cap)?;
-            return Ok(result);
-        }
-        if let Some(codec) = self.program.native_codec
-            && (codec.has_native_control()
-                || matches!(
-                    input.get("phase").and_then(Value::as_str),
-                    Some("history" | "request_messages")
-                ))
-        {
-            let input_bytes = count_encoded_size(&input, cap)?;
-            let work = 1u64.saturating_add(input_bytes.div_ceil(16) as u64);
-            let next_spent = spent
-                .checked_add(work)
-                .filter(|n| *n <= self.program.limits.max_operations)
-                .filter(|_| work <= self.program.limits.max_step_operations)
-                .ok_or_else(|| failure("operation_limit"))?;
-            let value = match input.get("phase").and_then(Value::as_str) {
-                Some("history") => codec.history(&input)?,
-                Some("request_messages") => codec.render(&input, cap)?,
-                _ => codec.control(&input, cap)?,
-            };
-            if cancel.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            count_encoded(&value, cap)?;
-            return Ok(crate::models::execution::Evaluation {
-                value,
-                spent: next_spent,
-            });
-        }
         #[cfg(not(feature = "rhai"))]
-        return Err(failure("script_executor_unavailable"));
+        {
+            let _ = input;
+            Err(failure("script_executor_unavailable"))
+        }
         #[cfg(feature = "rhai")]
         {
             let spent = Arc::new(AtomicU64::new(spent));
@@ -785,19 +864,22 @@ impl Compiled {
         state: Value,
         cap: usize,
     ) -> Result<ResidentStreamState, Error> {
+        if self.program.has_native_control() {
+            return Ok(ResidentStreamState::Native(
+                self.program.begin_native_stream(state, cap)?,
+            ));
+        }
         if cap == 0 || cap > 32 * 1024 * 1024 {
             return Err(failure("evaluation_limits"));
         }
-        let state_cap = self.program.limits.max_state_bytes.min(cap);
-        if let Some(codec) = self.program.native_codec {
-            return Ok(ResidentStreamState::Native(
-                crate::models::native::NativeStream::new(codec, state, state_cap)?,
-            ));
-        }
         #[cfg(not(feature = "rhai"))]
-        return Err(failure("script_executor_unavailable"));
+        {
+            let _ = state;
+            Err(failure("script_executor_unavailable"))
+        }
         #[cfg(feature = "rhai")]
         {
+            let state_cap = self.program.limits.max_state_bytes.min(cap);
             let mut state = state;
             count_encoded(&state, state_cap)?;
             let mut retained = serde_json::Map::new();
@@ -864,37 +946,24 @@ impl Compiled {
         cap: usize,
         cancel: CancellationToken,
     ) -> Result<(ResidentStreamState, crate::models::execution::Evaluation), Error> {
-        if cancel.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        if spent > self.program.limits.max_operations || cap == 0 || cap > 32 * 1024 * 1024 {
-            return Err(failure("evaluation_limits"));
-        }
-        let frame_cap = self.program.limits.max_frame_bytes.min(cap);
-        let frame_bytes = count_encoded_size(&frame, frame_cap)?;
         match state {
             ResidentStreamState::Native(mut native) => {
-                let work = 1u64.saturating_add(frame_bytes.div_ceil(16) as u64);
-                let next_spent = spent
-                    .checked_add(work)
-                    .filter(|n| *n <= self.program.limits.max_operations)
-                    .filter(|_| work <= self.program.limits.max_step_operations)
-                    .ok_or_else(|| failure("operation_limit"))?;
-                let value = native.push(&frame, frame_cap)?;
-                if cancel.is_cancelled() {
-                    return Err(Error::Cancelled);
-                }
-                count_encoded(&value, frame_cap)?;
-                Ok((
-                    ResidentStreamState::Native(native),
-                    crate::models::execution::Evaluation {
-                        value,
-                        spent: next_spent,
-                    },
-                ))
+                let evaluation =
+                    self.program
+                        .push_native_event(&mut native, frame, spent, cap, cancel)?;
+                Ok((ResidentStreamState::Native(native), evaluation))
             }
             #[cfg(feature = "rhai")]
             ResidentStreamState::Rhai(state) => {
+                if cancel.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                if spent > self.program.limits.max_operations || cap == 0 || cap > 32 * 1024 * 1024
+                {
+                    return Err(failure("evaluation_limits"));
+                }
+                let frame_cap = self.program.limits.max_frame_bytes.min(cap);
+                let _ = count_encoded_size(&frame, frame_cap)?;
                 let frame_dynamic = crate::models::json::dynamic(&frame, frame_cap)
                     .map_err(|error| map_json_error(&error, "input"))?;
                 let mut args = rhai::Map::new();
@@ -991,20 +1060,19 @@ impl Compiled {
         cap: usize,
         cancel: CancellationToken,
     ) -> Result<crate::models::execution::Evaluation, Error> {
-        if cancel.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        if spent > self.program.limits.max_operations || cap == 0 || cap > 32 * 1024 * 1024 {
-            return Err(failure("evaluation_limits"));
-        }
         match state {
-            ResidentStreamState::Native(native) => {
-                let state = native.into_state();
-                count_encoded(&state, self.program.limits.max_state_bytes)?;
-                self.evaluate(json!({"phase":"finish","state":state}), spent, cap, cancel)
-            }
+            ResidentStreamState::Native(native) => self
+                .program
+                .finish_native_stream(native, spent, cap, cancel),
             #[cfg(feature = "rhai")]
             ResidentStreamState::Rhai(state) => {
+                if cancel.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                if spent > self.program.limits.max_operations || cap == 0 || cap > 32 * 1024 * 1024
+                {
+                    return Err(failure("evaluation_limits"));
+                }
                 let RhaiStreamState {
                     active, retained, ..
                 } = state;
@@ -1646,5 +1714,240 @@ mod tests {
                 "{label}: {failure:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod native_fast_path_tests {
+    use super::*;
+    use crate::models::{
+        execution::{Binding, Evaluation, Executor, Session, StreamExecutor, Trusted},
+        native::NativeCodec,
+    };
+    use nofy_agent_runtime::ModelRequest;
+
+    struct PanicExecutor;
+
+    #[async_trait::async_trait]
+    impl Executor for PanicExecutor {
+        async fn evaluate(
+            &self,
+            _program: Arc<Protocol>,
+            _input: Value,
+            _spent: u64,
+            _cap: usize,
+            _cancel: CancellationToken,
+        ) -> Result<Evaluation, Error> {
+            panic!("native-control protocol must never invoke scripted Executor::evaluate");
+        }
+
+        async fn begin_stream(
+            &self,
+            _program: Arc<Protocol>,
+            _state: Value,
+            _cap: usize,
+            _cancel: CancellationToken,
+        ) -> Result<Box<dyn StreamExecutor>, Error> {
+            panic!("native-control protocol must never invoke scripted Executor::begin_stream");
+        }
+    }
+
+    fn native_protocol(codec: NativeCodec, limits: Limits) -> Protocol {
+        Protocol {
+            source: String::new(),
+            native_codec: Some(codec),
+            capabilities: Default::default(),
+            native_epoch: matches!(codec, NativeCodec::ChatCompletionsV2),
+            request_message_projection: true,
+            media_navigation: false,
+            native_wire_input: false,
+            stream_retained_keys: vec!["request".into(), "trail".into()],
+            limits,
+        }
+    }
+
+    fn sample_frames(codec: NativeCodec) -> Vec<Value> {
+        let frame = |data: Value| json!({"event": data["type"], "data": data.to_string()});
+        match codec {
+            NativeCodec::ChatCompletionsV2 => [
+                json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"direct native"},"finish_reason":null}]}).to_string(),
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":3}}).to_string(),
+                "[DONE]".to_owned(),
+            ]
+            .into_iter()
+            .map(|data| json!({"event":"message","data":data}))
+            .collect(),
+            NativeCodec::ResponsesV2 => vec![
+                frame(json!({"type":"response.created","response":{"id":"r1"}})),
+                frame(json!({"type":"response.output_text.delta","delta":"direct native"})),
+                frame(json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"direct native"}]}})),
+                frame(json!({"type":"response.completed","response":{"id":"r1","status":"completed","usage":{"input_tokens":4,"output_tokens":3}}})),
+            ],
+            NativeCodec::MessagesV3 => vec![
+                frame(json!({"type":"message_start","message":{"role":"assistant","content":[],"usage":{"input_tokens":4}}})),
+                frame(json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})),
+                frame(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"direct native"}})),
+                frame(json!({"type":"content_block_stop","index":0})),
+                frame(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}})),
+                frame(json!({"type":"message_stop"})),
+            ],
+            _ => unreachable!("test only constructs active native codecs"),
+        }
+    }
+
+    #[tokio::test]
+    async fn binding_and_session_execute_all_native_codecs_without_touching_executor() {
+        let poison: Arc<dyn Executor> = Arc::new(PanicExecutor);
+        for codec in [
+            NativeCodec::ChatCompletionsV2,
+            NativeCodec::ResponsesV2,
+            NativeCodec::MessagesV3,
+        ] {
+            let program = Arc::new(native_protocol(codec, Limits::default()));
+            program.validate().unwrap();
+            let binding = Binding {
+                program: program.clone(),
+                executor: poison.clone(),
+            };
+            let request = ModelRequest {
+                messages: vec![nofy_agent_runtime::Message::User {
+                    content: "hello".into(),
+                }],
+                tools: vec![],
+                settings: json!({}),
+            };
+            let admission = binding
+                .admit(&request, "test-model", None, CancellationToken::new())
+                .await
+                .unwrap();
+            assert!(admission.max_requests >= 1);
+            binding.history(&request.messages).await.unwrap();
+
+            let cancel = CancellationToken::new();
+            let session = Session::start(program, poison.clone(), cancel.clone());
+            let exchange = session
+                .step(json!({
+                    "phase": "request",
+                    "model": "test-model",
+                    "request": {"messages": [], "tools": [], "settings": {}},
+                    "admission": admission,
+                    "request_message_projection": true
+                }))
+                .await
+                .unwrap();
+            session
+                .begin_stream(exchange["state"].clone())
+                .await
+                .unwrap();
+            for frame in sample_frames(codec) {
+                session.push_event(frame).await.unwrap();
+            }
+            let finished = session.finish_stream().await.unwrap();
+            assert_eq!(finished["response"]["output"], "direct native", "{codec:?}");
+            assert_eq!(finished["response"]["input_tokens"], 4, "{codec:?}");
+            assert_eq!(finished["response"]["output_tokens"], 3, "{codec:?}");
+            session.close().await;
+            assert!(cancel.is_cancelled());
+        }
+    }
+
+    #[tokio::test]
+    async fn native_session_enforces_cancellation_operation_limits_and_closed_semantics() {
+        let poison: Arc<dyn Executor> = Arc::new(PanicExecutor);
+
+        // 1. Cancellation closes native session identically to scripted session.
+        let program = Arc::new(native_protocol(
+            NativeCodec::ChatCompletionsV2,
+            Limits::default(),
+        ));
+        let cancel = CancellationToken::new();
+        let session = Session::start(program.clone(), poison.clone(), cancel.clone());
+        cancel.cancel();
+        assert!(matches!(session.ensure_active(), Err(Error::Cancelled)));
+        assert!(matches!(
+            session
+                .step(json!({"phase": "history", "messages": []}))
+                .await,
+            Err(Error::Cancelled)
+        ));
+        let closed_err = session
+            .step(json!({"phase": "history", "messages": []}))
+            .await
+            .unwrap_err();
+        assert!(
+            closed_err.to_string().contains("worker_closed"),
+            "{closed_err}"
+        );
+
+        // 2. Cumulative operation accounting across steps fails closed on max_operations.
+        let tight = Arc::new(native_protocol(
+            NativeCodec::ChatCompletionsV2,
+            Limits {
+                max_operations: 500,
+                max_step_operations: 500,
+                ..Default::default()
+            },
+        ));
+        let session = Session::start(tight, poison.clone(), CancellationToken::new());
+        let mut succeeded = 0usize;
+        let mut hit_limit = false;
+        let large_msg = "x".repeat(1024);
+        for _ in 0..32 {
+            match session
+                .step(json!({
+                    "phase": "history",
+                    "messages": [{"role": "user", "content": large_msg}]
+                }))
+                .await
+            {
+                Ok(value) => {
+                    assert_eq!(value, Value::Bool(true));
+                    succeeded += 1;
+                }
+                Err(error) => {
+                    assert!(
+                        error.to_string().contains("operation_limit"),
+                        "expected operation_limit, got {error}"
+                    );
+                    hit_limit = true;
+                    break;
+                }
+            }
+        }
+        assert!(succeeded > 0, "at least one step should fit in 500 ops");
+        assert!(hit_limit, "cumulative native accounting must hit limit");
+        let after_err = session
+            .step(json!({"phase": "history", "messages": []}))
+            .await
+            .unwrap_err();
+        assert!(
+            after_err.to_string().contains("worker_closed"),
+            "{after_err}"
+        );
+
+        // 3. Invalid native declaration (non-empty source or missing projection) fails closed.
+        let bad_source = Arc::new(Protocol {
+            source: "true".into(),
+            ..native_protocol(NativeCodec::ChatCompletionsV2, Limits::default())
+        });
+        assert!(
+            Trusted
+                .evaluate(
+                    bad_source.clone(),
+                    json!({"phase": "history", "messages": []}),
+                    0,
+                    4096,
+                    CancellationToken::new(),
+                )
+                .await
+                .is_err()
+        );
+        let bad_session = Session::start(bad_source, poison, CancellationToken::new());
+        assert!(
+            bad_session
+                .step(json!({"phase": "history", "messages": []}))
+                .await
+                .is_err()
+        );
     }
 }

@@ -5,10 +5,12 @@ use nofy_agent_executors::code::{Executor, Request};
 use nofy_tool::runtime::ToolError;
 use serde::Serialize;
 use serde_json::Value;
+#[cfg(feature = "rhai-extensions")]
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 pub const PROTOCOL: &str = "nofy.code-program-evaluate/v1";
+#[cfg(feature = "rhai-extensions")]
 const SLOTS: usize = 2;
 
 #[derive(Serialize)]
@@ -21,42 +23,63 @@ pub struct CodeStatus {
     pub stopping: bool,
 }
 
+#[cfg(feature = "rhai-extensions")]
 fn failed() -> ToolError {
     ToolError::custom("script_task", "in-process script evaluator failed")
 }
+#[cfg(feature = "rhai-extensions")]
 fn stopped() -> ToolError {
     ToolError::custom(
         "cancelled",
         "script method cancelled or host is shutting down",
     )
 }
+#[cfg(feature = "rhai-extensions")]
 fn timed_out() -> ToolError {
     ToolError::custom("timeout", "script method timed out")
 }
 
 impl Loader {
     pub fn code_status(&self) -> CodeStatus {
-        CodeStatus {
-            protocol: PROTOCOL,
-            slots: SLOTS,
-            in_flight: SLOTS - self.code_work.available_permits(),
-            started: self.code_started.load(std::sync::atomic::Ordering::Relaxed),
-            helper_bound: self.helper_ready(),
-            stopping: self.acquisition_stop.is_cancelled(),
+        #[cfg(feature = "rhai-extensions")]
+        {
+            CodeStatus {
+                protocol: PROTOCOL,
+                slots: SLOTS,
+                in_flight: SLOTS - self.code_work.available_permits(),
+                started: self.code_started.load(std::sync::atomic::Ordering::Relaxed),
+                helper_bound: self.helper_ready(),
+                stopping: self.acquisition_stop.is_cancelled(),
+            }
+        }
+        #[cfg(not(feature = "rhai-extensions"))]
+        {
+            CodeStatus {
+                protocol: PROTOCOL,
+                slots: 0,
+                in_flight: 0,
+                started: 0,
+                helper_bound: self.helper_ready(),
+                stopping: self.acquisition_stop.is_cancelled(),
+            }
         }
     }
 
     pub(crate) async fn drain_code_workers(&self) -> Result<()> {
-        let _idle = self
-            .code_work
-            .clone()
-            .acquire_many_owned(SLOTS as u32)
-            .await
-            .map_err(storage::unavailable)?;
+        #[cfg(feature = "rhai-extensions")]
+        {
+            let _idle = self
+                .code_work
+                .clone()
+                .acquire_many_owned(SLOTS as u32)
+                .await
+                .map_err(storage::unavailable)?;
+        }
         Ok(())
     }
 }
 
+#[cfg(feature = "rhai-extensions")]
 #[async_trait::async_trait]
 impl Executor for Loader {
     async fn evaluate(
@@ -121,5 +144,20 @@ impl Executor for Loader {
         })
         .await
         .map_err(|_| failed())?
+    }
+}
+
+#[cfg(not(feature = "rhai-extensions"))]
+#[async_trait::async_trait]
+impl Executor for Loader {
+    async fn evaluate(
+        &self,
+        _request: Request,
+        _cancel: CancellationToken,
+    ) -> std::result::Result<Value, ToolError> {
+        Err(ToolError::custom(
+            "script_unavailable",
+            "script execution requires enabling the rhai-extensions feature",
+        ))
     }
 }

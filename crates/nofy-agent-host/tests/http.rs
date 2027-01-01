@@ -30,10 +30,12 @@ const PUBLISH: &str = "fixture-publisher-token-000000000000000001";
 mod abandonment;
 #[path = "http/approval.rs"]
 mod approval;
+#[cfg(feature = "rhai-extensions")]
 #[path = "http/budget.rs"]
 mod budget;
 #[path = "http/client_protocol.rs"]
 mod client_protocol;
+#[cfg(feature = "rhai-extensions")]
 #[path = "http/code.rs"]
 mod code;
 #[path = "http/credentials.rs"]
@@ -42,6 +44,7 @@ mod credentials;
 mod deadline;
 #[path = "http/declarative.rs"]
 mod declarative;
+#[cfg(feature = "rhai-extensions")]
 #[path = "http/event.rs"]
 mod event;
 #[path = "http/hook_recovery.rs"]
@@ -62,14 +65,17 @@ mod media_ingress;
 mod model_program;
 #[path = "http/model_reconciliation.rs"]
 mod model_reconciliation;
+#[cfg(feature = "rhai-extensions")]
 #[path = "http/parameters.rs"]
 mod parameters;
+#[cfg(feature = "rhai-extensions")]
 #[path = "http/permissions.rs"]
 mod permissions;
 #[path = "http/reconciliation.rs"]
 mod reconciliation;
 #[path = "http/root_reconciliation.rs"]
 mod root_reconciliation;
+#[cfg(feature = "rhai-extensions")]
 #[path = "http/run_status.rs"]
 mod run_status;
 #[path = "http/runtime_backends.rs"]
@@ -78,6 +84,7 @@ mod runtime_backends;
 mod session_policy;
 #[path = "http/sessions.rs"]
 mod sessions;
+#[cfg(feature = "rhai-extensions")]
 #[path = "http/workflow.rs"]
 mod workflow;
 struct Credentials(Arc<AtomicUsize>);

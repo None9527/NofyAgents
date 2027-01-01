@@ -1,3 +1,4 @@
+#![cfg(feature = "rhai")]
 use axum::{
     Json, Router,
     body::{Body, Bytes},

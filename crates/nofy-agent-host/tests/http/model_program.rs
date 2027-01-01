@@ -1,9 +1,21 @@
 use super::*;
+#[cfg(feature = "rhai-extensions")]
 #[path = "model_program/isolation.rs"]
 mod isolation;
 #[path = "model_program/streams.rs"]
 mod streams;
 
+async fn until(mut ready: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !ready() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "rhai-extensions")]
 const SOURCE: &str = r#"
 if args.phase == "admit" {return #{max_requests:1};}
 if args.phase == "http_error" {return ();}
@@ -150,6 +162,10 @@ async fn managed_preview_accepts_new_examples_and_rejects_removed_factories_with
     let host = host(dir.path(), reads.clone()).await;
     let server = serve(host.router()).await;
     for (name, text) in model_examples() {
+        if !cfg!(feature = "rhai-extensions") && matches!(name, "workflow" | "journal" | "recovery")
+        {
+            continue;
+        }
         let source: Value = serde_json::from_str(text).unwrap();
         let (status, result) = request(
             &server,
@@ -241,6 +257,7 @@ async fn external_three_protocol_modules_run_through_one_resident_host_without_s
     worker.await.unwrap();
 }
 
+#[cfg(feature = "rhai-extensions")]
 #[tokio::test]
 async fn protocol_source_is_managed_in_the_system_document_and_changes_without_kernel_restart() {
     let calls = Arc::new(Mutex::new(Vec::<(axum::http::HeaderMap, Value)>::new()));
@@ -319,6 +336,7 @@ async fn protocol_source_is_managed_in_the_system_document_and_changes_without_k
     worker.await.unwrap();
 }
 
+#[cfg(feature = "rhai-extensions")]
 #[tokio::test]
 async fn custom_terminal_disposition_survives_host_reopen_and_idempotent_submission() {
     use nofy_agent_runtime::events::{RunEvent, RunStatus};

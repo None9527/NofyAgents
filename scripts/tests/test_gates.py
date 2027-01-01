@@ -808,7 +808,12 @@ class FrameworkBoundariesGateTests(unittest.TestCase):
             "nofy-agent-eval",
             framework_boundaries.ALLOWED_INTERNAL_CLOSURE["nofy-agent-host"],
         )
-        self.assertEqual(len(members), 19)
+        self.assertEqual(len(members), 20)
+        self.assertIn("nofy-rhai-guard", members)
+        self.assertEqual(
+            framework_boundaries.ALLOWED_INTERNAL_CLOSURE["nofy-rhai-guard"],
+            {"nofy-rhai-guard"},
+        )
         self.assertIn("nofy-task-experience", members)
         self.assertNotIn("nofy-agent-mcp", members)
         self.assertNotIn(

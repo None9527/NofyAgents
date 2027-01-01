@@ -20,7 +20,7 @@ Enforces 6 structural gates:
 6. Active entry-doc contract consistency & link gate: scans `README.md`,
    `README.zh-CN.md`, `docs/release-notes.md`, `docs/getting-started*.md`, and
    `docs/manual/*.md` to forbid retired commands/identifiers, enforce live
-   contract numbers (`nofy.kernel`, 43, 41, 18) in core entry docs, and enforce
+   contract numbers (`nofy.kernel`, 43, 41, 20) in core entry docs, and enforce
    zero broken relative Markdown links.
 """
 from __future__ import annotations
@@ -48,7 +48,7 @@ EXPECTED_SDK_OPS = 43
 EXPECTED_MCP_TOOLS = 41
 EXPECTED_SSE_STREAMS = 2
 EXPECTED_ERROR_CODES = 21
-EXPECTED_WORKSPACE_CRATES = 18
+EXPECTED_WORKSPACE_CRATES = 20
 
 ACTIVE_ENTRY_DOCS: tuple[str, ...] = (
     "README.md",

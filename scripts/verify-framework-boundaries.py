@@ -10,7 +10,8 @@ Enforces three architectural invariants across the Nofy workspace:
    - `nofy-protocol` is zero-IO (`serde`, `serde_json`, `schemars` + proc-macro support only).
    - `nofy-agent-host` forbids direct `{git2, libgit2-sys, minijinja, rmcp, landlock, libc, clap}`
      and transitive `{git2, libgit2-sys, rmcp, clap}`.
-   - `nofy-agent-runtime` forbids transitive `{axum, reqwest, git2, libgit2-sys, minijinja, rmcp, landlock}`.
+   - `nofy-agent-runtime` forbids transitive `{axum, reqwest, git2, libgit2-sys, minijinja, rmcp, landlock, rhai, nofy-rhai-guard}`.
+   - Default-feature `nofy-agent-executors`, `nofy-agent-modules`, and `nofy-agent-host` forbid transitive `{rhai, nofy-rhai-guard}`; `--no-default-features` `nofy-server` forbids transitive `{rhai, nofy-rhai-guard, nofy-memory}`.
    - `nofy-sandbox` forbids transitive `{rusqlite, libsqlite3-sys, reqwest, axum}`.
    - `nofy-memory` forbids transitive `{axum, nofy-agent-host}`.
 3. Anti-monolith source & packaging bans:
@@ -47,6 +48,7 @@ ALLOWED_INTERNAL_CLOSURE: dict[str, set[str]] = {
     "nofy-isolation": {"nofy-isolation"},
     "nofy-sqlite-journal": {"nofy-sqlite-journal"},
     "nofy-tty-utils": {"nofy-tty-utils"},
+    "nofy-rhai-guard": {"nofy-rhai-guard"},
     # Test-only support (banned from all other crates' normal/build closures)
     "nofy-test-support": {"nofy-test-support", "nofy-isolation"},
     # Layer 1: runtime & sandbox
@@ -54,8 +56,21 @@ ALLOWED_INTERNAL_CLOSURE: dict[str, set[str]] = {
     "nofy-agent-runtime": {"nofy-agent-runtime", "nofy-fs", "nofy-sqlite-journal", "nofy-tool"},
     # Layer 2: modules, executors, memory, authoring project, client, MCP
     "nofy-task-experience": {"nofy-task-experience", "nofy-agent-runtime", "nofy-fs", "nofy-tool"},
-    "nofy-agent-modules": {"nofy-agent-modules", "nofy-task-experience", "nofy-agent-runtime", "nofy-fs", "nofy-tool"},
-    "nofy-agent-executors": {"nofy-agent-executors", "nofy-agent-runtime", "nofy-fs", "nofy-tool"},
+    "nofy-agent-modules": {
+        "nofy-agent-modules",
+        "nofy-task-experience",
+        "nofy-agent-runtime",
+        "nofy-rhai-guard",
+        "nofy-fs",
+        "nofy-tool",
+    },
+    "nofy-agent-executors": {
+        "nofy-agent-executors",
+        "nofy-agent-runtime",
+        "nofy-rhai-guard",
+        "nofy-fs",
+        "nofy-tool",
+    },
     "nofy-memory": {
         "nofy-memory",
         "nofy-task-experience",
@@ -75,6 +90,7 @@ ALLOWED_INTERNAL_CLOSURE: dict[str, set[str]] = {
         "nofy-agent-modules",
         "nofy-task-experience",
         "nofy-agent-executors",
+        "nofy-rhai-guard",
         "nofy-protocol",
         "nofy-tool",
         "nofy-fs",
@@ -91,6 +107,7 @@ ALLOWED_INTERNAL_CLOSURE: dict[str, set[str]] = {
         "nofy-agent-modules",
         "nofy-task-experience",
         "nofy-agent-executors",
+        "nofy-rhai-guard",
         "nofy-protocol",
         "nofy-tool",
         "nofy-fs",
@@ -107,6 +124,7 @@ ALLOWED_INTERNAL_CLOSURE: dict[str, set[str]] = {
         "nofy-agent-modules",
         "nofy-task-experience",
         "nofy-agent-executors",
+        "nofy-rhai-guard",
         "nofy-protocol",
         "nofy-tool",
         "nofy-fs",
@@ -201,7 +219,16 @@ RUNTIME_FORBIDDEN_TRANSITIVE = {
     "minijinja",
     "rmcp",
     "landlock",
+    "rhai",
+    "nofy-rhai-guard",
 }
+DEFAULT_ZERO_RHAI_CRATES = (
+    "nofy-agent-executors",
+    "nofy-agent-modules",
+    "nofy-agent-host",
+)
+RHAI_DEP_NAMES = {"rhai", "nofy-rhai-guard"}
+MINIMAL_SERVER_FORBIDDEN_TRANSITIVE = {"rhai", "nofy-rhai-guard", "nofy-memory"}
 SANDBOX_FORBIDDEN_TRANSITIVE = {
     "rusqlite",
     "libsqlite3-sys",
@@ -692,6 +719,24 @@ def check_workspace_closures(root: pathlib.Path) -> tuple[list[str], list[str]]:
             if bad_trans:
                 problems.append(
                     f"nofy-agent-modules forbidden dependency: {', '.join(bad_trans)}"
+                )
+
+        if pkg in DEFAULT_ZERO_RHAI_CRATES:
+            default_trans = cargo_tree_names(root, pkg, edges="normal,build", all_features=False)
+            leaked_rhai = sorted(default_trans & RHAI_DEP_NAMES)
+            if leaked_rhai:
+                problems.append(
+                    f"{pkg} (default) must be zero-Rhai, found: {', '.join(leaked_rhai)}"
+                )
+
+        if pkg == "nofy-server":
+            minimal_trans = cargo_tree_names(
+                root, pkg, edges="normal,build", no_default_features=True
+            )
+            bad_minimal = sorted(minimal_trans & MINIMAL_SERVER_FORBIDDEN_TRANSITIVE)
+            if bad_minimal:
+                problems.append(
+                    f"nofy-server (--no-default-features) forbidden dependency: {', '.join(bad_minimal)}"
                 )
 
     # Full workspace check (including dev-deps) for retired crates.

@@ -1,5 +1,5 @@
-use nofy_agent_runtime::rhai_guard::{
-    self, MAX_EVAL_MEMORY_BYTES, MAX_SINGLE_STRING_BYTES, MemoryGuard,
+use nofy_rhai_guard::{
+    self as rhai_guard, MAX_EVAL_MEMORY_BYTES, MAX_SINGLE_STRING_BYTES, MemoryGuard,
 };
 use nofy_tool::runtime::ToolError;
 use rhai::{Dynamic, Engine, EvalAltResult, OptimizationLevel, Position};

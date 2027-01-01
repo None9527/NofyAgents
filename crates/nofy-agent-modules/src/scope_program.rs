@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -75,21 +75,6 @@ pub struct Program {
     parameters: Value,
     limits: Limits,
 }
-pub(crate) fn validate_cwd(cwd: &Path) -> Result<(), Error> {
-    let text = cwd
-        .to_str()
-        .ok_or_else(|| invalid("scope cwd requires UTF-8"))?;
-    if !cwd.is_absolute()
-        || text.len() > 4096
-        || text.chars().any(char::is_control)
-        || cwd.components().any(|p| matches!(p, Component::ParentDir))
-    {
-        return Err(invalid(
-            "scope cwd must be absolute, bounded and without traversal",
-        ));
-    }
-    Ok(())
-}
 fn bounded(value: &impl Serialize, max: usize) -> Result<(), Error> {
     struct Count {
         bytes: usize,
@@ -139,7 +124,7 @@ impl Program {
     }
     pub fn validate(&self) -> Result<(), Error> {
         self.limits.validate()?;
-        validate_cwd(&self.cwd)?;
+        crate::bindings::validate_cwd(&self.cwd)?;
         if self.source.is_empty() || self.source.len() > 65536 || self.artifact_digest.is_empty() {
             return Err(invalid("invalid resolved scope source"));
         }

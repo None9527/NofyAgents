@@ -149,6 +149,56 @@ impl StreamExecutor for TrustedStream {
     }
 }
 
+struct NativeStreamExecutor {
+    program: Arc<Protocol>,
+    stream: std::sync::Mutex<Option<crate::models::native::NativeStream>>,
+}
+
+#[async_trait::async_trait]
+impl StreamExecutor for NativeStreamExecutor {
+    async fn push_event(
+        &self,
+        frame: Value,
+        spent: u64,
+        cap: usize,
+        cancel: CancellationToken,
+    ) -> Result<Evaluation, Error> {
+        let mut guard = self.stream.lock().map_err(|_| failure("worker_closed"))?;
+        let Some(stream) = guard.as_mut() else {
+            return Err(failure("worker_closed"));
+        };
+        let result = self
+            .program
+            .push_native_event(stream, frame, spent, cap, cancel);
+        if result.is_err() {
+            *guard = None;
+        }
+        result
+    }
+
+    async fn finish(
+        &self,
+        spent: u64,
+        cap: usize,
+        cancel: CancellationToken,
+    ) -> Result<Evaluation, Error> {
+        let stream = self
+            .stream
+            .lock()
+            .map_err(|_| failure("worker_closed"))?
+            .take()
+            .ok_or_else(|| failure("worker_closed"))?;
+        self.program
+            .finish_native_stream(stream, spent, cap, cancel)
+    }
+
+    async fn abort(&self) {
+        if let Ok(mut guard) = self.stream.lock() {
+            *guard = None;
+        }
+    }
+}
+
 /// No OS confinement. Only explicitly trusted SDK programs may select this.
 pub struct Trusted;
 
@@ -162,6 +212,10 @@ impl Executor for Trusted {
         cap: usize,
         cancel: CancellationToken,
     ) -> Result<Evaluation, Error> {
+        if program.has_native_control() {
+            program.validate_declaration()?;
+            return program.evaluate_native(input, spent, cap, cancel);
+        }
         let cancel = cancel.child_token();
         let _on_drop = cancel.clone().drop_guard();
         let worker_cancel = cancel.clone();
@@ -182,6 +236,14 @@ impl Executor for Trusted {
     ) -> Result<Box<dyn StreamExecutor>, Error> {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
+        }
+        if program.has_native_control() {
+            program.validate_declaration()?;
+            let stream = program.begin_native_stream(state, cap)?;
+            return Ok(Box::new(NativeStreamExecutor {
+                program,
+                stream: std::sync::Mutex::new(Some(stream)),
+            }));
         }
         let (tx, mut rx) = mpsc::channel::<TrustedStreamCommand>(1);
         let (ready_tx, ready_rx) = oneshot::channel::<Result<(), Error>>();
@@ -271,6 +333,17 @@ impl Binding {
         cancel: CancellationToken,
     ) -> Result<Value, Error> {
         let cap = self.program.limits.max_input_bytes;
+        if self.program.has_native_control() {
+            // Native codecs are source-free pure Rust validated at binding
+            // build time. Evaluate directly in-process without touching the
+            // bounded scripted executor pool; `evaluate_native` already
+            // enforces `cap` and `max_operations`.
+            let reply = self.program.evaluate_native(input, 0, cap, cancel)?;
+            if reply.spent > self.program.limits.max_operations {
+                return Err(failure("operation_accounting"));
+            }
+            return Ok(reply.value);
+        }
         let reply = self
             .executor
             .evaluate(self.program.clone(), input, 0, cap, cancel)
@@ -405,9 +478,184 @@ enum SessionCommand {
     AbortStream(oneshot::Sender<()>),
 }
 
-pub(crate) struct Session {
+struct NativeSessionState {
+    validated: bool,
+    spent: u64,
+    closed: bool,
+    active_stream: Option<crate::models::native::NativeStream>,
+}
+
+struct NativeSession {
+    program: Arc<Protocol>,
+    cap: usize,
+    state: std::sync::Mutex<NativeSessionState>,
+}
+
+impl NativeSession {
+    fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, NativeSessionState>, Error> {
+        self.state.lock().map_err(|_| failure("worker_closed"))
+    }
+
+    fn step(&self, input: Value, cancel: &CancellationToken) -> Result<Value, Error> {
+        let mut state = self.lock_state()?;
+        if state.closed {
+            return Err(failure("worker_closed"));
+        }
+        if cancel.is_cancelled() {
+            state.closed = true;
+            state.active_stream = None;
+            return Err(Error::Cancelled);
+        }
+        let result = (|| {
+            if !state.validated {
+                self.program.validate_declaration()?;
+                state.validated = true;
+            }
+            let reply =
+                self.program
+                    .evaluate_native(input, state.spent, self.cap, cancel.clone())?;
+            if reply.spent < state.spent || reply.spent > self.program.limits.max_operations {
+                return Err(failure("operation_accounting"));
+            }
+            state.spent = reply.spent;
+            Ok(reply.value)
+        })();
+        if result.is_err() {
+            state.closed = true;
+            state.active_stream = None;
+        }
+        result
+    }
+
+    fn begin_stream(&self, initial_state: Value, cancel: &CancellationToken) -> Result<(), Error> {
+        let mut state = self.lock_state()?;
+        if state.closed {
+            return Err(failure("worker_closed"));
+        }
+        if cancel.is_cancelled() {
+            state.closed = true;
+            state.active_stream = None;
+            return Err(Error::Cancelled);
+        }
+        state.active_stream = None;
+        let result = (|| {
+            if !state.validated {
+                self.program.validate_declaration()?;
+                state.validated = true;
+            }
+            self.program.begin_native_stream(initial_state, self.cap)
+        })();
+        match result {
+            Ok(stream) => {
+                state.active_stream = Some(stream);
+                Ok(())
+            }
+            Err(error) => {
+                state.closed = true;
+                Err(error)
+            }
+        }
+    }
+
+    fn push_event(&self, frame: Value, cancel: &CancellationToken) -> Result<Value, Error> {
+        let mut state = self.lock_state()?;
+        if state.closed {
+            return Err(failure("worker_closed"));
+        }
+        if cancel.is_cancelled() {
+            state.closed = true;
+            state.active_stream = None;
+            return Err(Error::Cancelled);
+        }
+        let spent = state.spent;
+        let Some(stream) = state.active_stream.as_mut() else {
+            state.closed = true;
+            return Err(failure("stream_missing"));
+        };
+        let result = self
+            .program
+            .push_native_event(stream, frame, spent, self.cap, cancel.clone())
+            .and_then(|reply| {
+                if reply.spent < spent || reply.spent > self.program.limits.max_operations {
+                    return Err(failure("operation_accounting"));
+                }
+                Ok(reply)
+            });
+        match result {
+            Ok(reply) => {
+                state.spent = reply.spent;
+                Ok(reply.value)
+            }
+            Err(error) => {
+                state.closed = true;
+                state.active_stream = None;
+                Err(error)
+            }
+        }
+    }
+
+    fn finish_stream(&self, cancel: &CancellationToken) -> Result<Value, Error> {
+        let mut state = self.lock_state()?;
+        if state.closed {
+            return Err(failure("worker_closed"));
+        }
+        if cancel.is_cancelled() {
+            state.closed = true;
+            state.active_stream = None;
+            return Err(Error::Cancelled);
+        }
+        let Some(stream) = state.active_stream.take() else {
+            state.closed = true;
+            return Err(failure("stream_missing"));
+        };
+        let spent = state.spent;
+        let result = self
+            .program
+            .finish_native_stream(stream, spent, self.cap, cancel.clone())
+            .and_then(|reply| {
+                if reply.spent < spent || reply.spent > self.program.limits.max_operations {
+                    return Err(failure("operation_accounting"));
+                }
+                Ok(reply)
+            });
+        match result {
+            Ok(reply) => {
+                state.spent = reply.spent;
+                Ok(reply.value)
+            }
+            Err(error) => {
+                state.closed = true;
+                Err(error)
+            }
+        }
+    }
+
+    fn abort_stream(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.active_stream = None;
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+            state.active_stream = None;
+        }
+    }
+}
+
+struct ScriptedSession {
     tx: mpsc::Sender<SessionCommand>,
     worker: tokio::task::JoinHandle<()>,
+}
+
+enum SessionInner {
+    Native(NativeSession),
+    Scripted(ScriptedSession),
+}
+
+pub(crate) struct Session {
+    inner: SessionInner,
     cancel: CancellationToken,
     _on_drop: tokio_util::sync::DropGuard,
 }
@@ -418,107 +666,37 @@ impl Session {
         executor: Arc<dyn Executor>,
         cancel: CancellationToken,
     ) -> Self {
-        let (tx, mut rx) = mpsc::channel::<SessionCommand>(1);
-        let stop = cancel.clone();
-        let worker = tokio::spawn(async move {
-            let mut spent = 0;
-            let cap = program
-                .limits
-                .max_input_bytes
-                .max(program.limits.max_state_bytes)
-                * 2;
-            let mut active_stream: Option<Box<dyn StreamExecutor>> = None;
-            while let Some(command) = rx.recv().await {
-                match command {
-                    SessionCommand::Step(input, reply) => {
-                        if stop.is_cancelled() {
-                            let _ = reply.send(Err(Error::Cancelled));
-                            break;
-                        }
-                        let result = executor
-                            .evaluate(program.clone(), input, spent, cap, stop.clone())
-                            .await
-                            .and_then(|result| {
-                                if result.spent < spent
-                                    || result.spent > program.limits.max_operations
-                                {
-                                    return Err(failure("operation_accounting"));
-                                }
-                                count_encoded(&result.value, cap)?;
-                                spent = result.spent;
-                                Ok(result.value)
-                            });
-                        let failed = result.is_err();
-                        let _ = reply.send(result);
-                        if failed {
-                            break;
-                        }
-                    }
-                    SessionCommand::BeginStream(state, reply) => {
-                        if stop.is_cancelled() {
-                            let _ = reply.send(Err(Error::Cancelled));
-                            break;
-                        }
-                        if let Some(previous) = active_stream.take() {
-                            previous.abort().await;
-                        }
-                        match executor
-                            .begin_stream(program.clone(), state, cap, stop.clone())
-                            .await
-                        {
-                            Ok(stream) => {
-                                active_stream = Some(stream);
-                                let _ = reply.send(Ok(()));
-                            }
-                            Err(error) => {
-                                let _ = reply.send(Err(error));
+        let cap = program
+            .limits
+            .max_input_bytes
+            .max(program.limits.max_state_bytes)
+            .saturating_mul(2);
+        let inner = if program.has_native_control() {
+            SessionInner::Native(NativeSession {
+                program,
+                cap,
+                state: std::sync::Mutex::new(NativeSessionState {
+                    validated: false,
+                    spent: 0,
+                    closed: false,
+                    active_stream: None,
+                }),
+            })
+        } else {
+            let (tx, mut rx) = mpsc::channel::<SessionCommand>(1);
+            let stop = cancel.clone();
+            let worker = tokio::spawn(async move {
+                let mut spent = 0;
+                let mut active_stream: Option<Box<dyn StreamExecutor>> = None;
+                while let Some(command) = rx.recv().await {
+                    match command {
+                        SessionCommand::Step(input, reply) => {
+                            if stop.is_cancelled() {
+                                let _ = reply.send(Err(Error::Cancelled));
                                 break;
                             }
-                        }
-                    }
-                    SessionCommand::PushEvent(frame, reply) => {
-                        if stop.is_cancelled() {
-                            let _ = reply.send(Err(Error::Cancelled));
-                            break;
-                        }
-                        let Some(stream) = active_stream.as_ref() else {
-                            let _ = reply.send(Err(failure("stream_missing")));
-                            break;
-                        };
-                        let result = stream
-                            .push_event(frame, spent, cap, stop.clone())
-                            .await
-                            .and_then(|result| {
-                                if result.spent < spent
-                                    || result.spent > program.limits.max_operations
-                                {
-                                    return Err(failure("operation_accounting"));
-                                }
-                                count_encoded(&result.value, cap)?;
-                                spent = result.spent;
-                                Ok(result.value)
-                            });
-                        let failed = result.is_err();
-                        let _ = reply.send(result);
-                        if failed {
-                            if let Some(stream) = active_stream.take() {
-                                stream.abort().await;
-                            }
-                            break;
-                        }
-                    }
-                    SessionCommand::FinishStream(reply) => {
-                        if stop.is_cancelled() {
-                            let _ = reply.send(Err(Error::Cancelled));
-                            break;
-                        }
-                        let Some(stream) = active_stream.take() else {
-                            let _ = reply.send(Err(failure("stream_missing")));
-                            break;
-                        };
-                        let result =
-                            stream
-                                .finish(spent, cap, stop.clone())
+                            let result = executor
+                                .evaluate(program.clone(), input, spent, cap, stop.clone())
                                 .await
                                 .and_then(|result| {
                                     if result.spent < spent
@@ -530,27 +708,110 @@ impl Session {
                                     spent = result.spent;
                                     Ok(result.value)
                                 });
-                        let failed = result.is_err();
-                        let _ = reply.send(result);
-                        if failed {
-                            break;
+                            let failed = result.is_err();
+                            let _ = reply.send(result);
+                            if failed {
+                                break;
+                            }
                         }
-                    }
-                    SessionCommand::AbortStream(reply) => {
-                        if let Some(stream) = active_stream.take() {
-                            stream.abort().await;
+                        SessionCommand::BeginStream(state, reply) => {
+                            if stop.is_cancelled() {
+                                let _ = reply.send(Err(Error::Cancelled));
+                                break;
+                            }
+                            if let Some(previous) = active_stream.take() {
+                                previous.abort().await;
+                            }
+                            match executor
+                                .begin_stream(program.clone(), state, cap, stop.clone())
+                                .await
+                            {
+                                Ok(stream) => {
+                                    active_stream = Some(stream);
+                                    let _ = reply.send(Ok(()));
+                                }
+                                Err(error) => {
+                                    let _ = reply.send(Err(error));
+                                    break;
+                                }
+                            }
                         }
-                        let _ = reply.send(());
+                        SessionCommand::PushEvent(frame, reply) => {
+                            if stop.is_cancelled() {
+                                let _ = reply.send(Err(Error::Cancelled));
+                                break;
+                            }
+                            let Some(stream) = active_stream.as_ref() else {
+                                let _ = reply.send(Err(failure("stream_missing")));
+                                break;
+                            };
+                            let result = stream
+                                .push_event(frame, spent, cap, stop.clone())
+                                .await
+                                .and_then(|result| {
+                                    if result.spent < spent
+                                        || result.spent > program.limits.max_operations
+                                    {
+                                        return Err(failure("operation_accounting"));
+                                    }
+                                    count_encoded(&result.value, cap)?;
+                                    spent = result.spent;
+                                    Ok(result.value)
+                                });
+                            let failed = result.is_err();
+                            let _ = reply.send(result);
+                            if failed {
+                                if let Some(stream) = active_stream.take() {
+                                    stream.abort().await;
+                                }
+                                break;
+                            }
+                        }
+                        SessionCommand::FinishStream(reply) => {
+                            if stop.is_cancelled() {
+                                let _ = reply.send(Err(Error::Cancelled));
+                                break;
+                            }
+                            let Some(stream) = active_stream.take() else {
+                                let _ = reply.send(Err(failure("stream_missing")));
+                                break;
+                            };
+                            let result =
+                                stream
+                                    .finish(spent, cap, stop.clone())
+                                    .await
+                                    .and_then(|result| {
+                                        if result.spent < spent
+                                            || result.spent > program.limits.max_operations
+                                        {
+                                            return Err(failure("operation_accounting"));
+                                        }
+                                        count_encoded(&result.value, cap)?;
+                                        spent = result.spent;
+                                        Ok(result.value)
+                                    });
+                            let failed = result.is_err();
+                            let _ = reply.send(result);
+                            if failed {
+                                break;
+                            }
+                        }
+                        SessionCommand::AbortStream(reply) => {
+                            if let Some(stream) = active_stream.take() {
+                                stream.abort().await;
+                            }
+                            let _ = reply.send(());
+                        }
                     }
                 }
-            }
-            if let Some(stream) = active_stream.take() {
-                stream.abort().await;
-            }
-        });
+                if let Some(stream) = active_stream.take() {
+                    stream.abort().await;
+                }
+            });
+            SessionInner::Scripted(ScriptedSession { tx, worker })
+        };
         Self {
-            tx,
-            worker,
+            inner,
             _on_drop: cancel.clone().drop_guard(),
             cancel,
         }
@@ -565,51 +826,90 @@ impl Session {
     }
 
     pub(crate) async fn step(&self, input: Value) -> Result<Value, Error> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(SessionCommand::Step(input, tx))
-            .await
-            .map_err(|_| failure("worker_closed"))?;
-        rx.await.map_err(|_| failure("worker_closed"))?
+        match &self.inner {
+            SessionInner::Native(native) => native.step(input, &self.cancel),
+            SessionInner::Scripted(scripted) => {
+                let (tx, rx) = oneshot::channel();
+                scripted
+                    .tx
+                    .send(SessionCommand::Step(input, tx))
+                    .await
+                    .map_err(|_| failure("worker_closed"))?;
+                rx.await.map_err(|_| failure("worker_closed"))?
+            }
+        }
     }
 
     pub(crate) async fn begin_stream(&self, state: Value) -> Result<(), Error> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(SessionCommand::BeginStream(state, tx))
-            .await
-            .map_err(|_| failure("worker_closed"))?;
-        rx.await.map_err(|_| failure("worker_closed"))?
+        match &self.inner {
+            SessionInner::Native(native) => native.begin_stream(state, &self.cancel),
+            SessionInner::Scripted(scripted) => {
+                let (tx, rx) = oneshot::channel();
+                scripted
+                    .tx
+                    .send(SessionCommand::BeginStream(state, tx))
+                    .await
+                    .map_err(|_| failure("worker_closed"))?;
+                rx.await.map_err(|_| failure("worker_closed"))?
+            }
+        }
     }
 
     pub(crate) async fn push_event(&self, frame: Value) -> Result<Value, Error> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(SessionCommand::PushEvent(frame, tx))
-            .await
-            .map_err(|_| failure("worker_closed"))?;
-        rx.await.map_err(|_| failure("worker_closed"))?
+        match &self.inner {
+            SessionInner::Native(native) => native.push_event(frame, &self.cancel),
+            SessionInner::Scripted(scripted) => {
+                let (tx, rx) = oneshot::channel();
+                scripted
+                    .tx
+                    .send(SessionCommand::PushEvent(frame, tx))
+                    .await
+                    .map_err(|_| failure("worker_closed"))?;
+                rx.await.map_err(|_| failure("worker_closed"))?
+            }
+        }
     }
 
     pub(crate) async fn finish_stream(&self) -> Result<Value, Error> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(SessionCommand::FinishStream(tx))
-            .await
-            .map_err(|_| failure("worker_closed"))?;
-        rx.await.map_err(|_| failure("worker_closed"))?
+        match &self.inner {
+            SessionInner::Native(native) => native.finish_stream(&self.cancel),
+            SessionInner::Scripted(scripted) => {
+                let (tx, rx) = oneshot::channel();
+                scripted
+                    .tx
+                    .send(SessionCommand::FinishStream(tx))
+                    .await
+                    .map_err(|_| failure("worker_closed"))?;
+                rx.await.map_err(|_| failure("worker_closed"))?
+            }
+        }
     }
 
     pub(crate) async fn abort_stream(&self) {
-        let (tx, rx) = oneshot::channel();
-        if self.tx.send(SessionCommand::AbortStream(tx)).await.is_ok() {
-            let _ = rx.await;
+        match &self.inner {
+            SessionInner::Native(native) => native.abort_stream(),
+            SessionInner::Scripted(scripted) => {
+                let (tx, rx) = oneshot::channel();
+                if scripted
+                    .tx
+                    .send(SessionCommand::AbortStream(tx))
+                    .await
+                    .is_ok()
+                {
+                    let _ = rx.await;
+                }
+            }
         }
     }
 
     pub(crate) async fn close(self) {
         self.cancel.cancel();
-        drop(self.tx);
-        let _ = self.worker.await;
+        match self.inner {
+            SessionInner::Native(native) => native.close(),
+            SessionInner::Scripted(scripted) => {
+                drop(scripted.tx);
+                let _ = scripted.worker.await;
+            }
+        }
     }
 }

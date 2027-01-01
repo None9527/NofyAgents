@@ -1,3 +1,4 @@
+#![cfg(feature = "rhai")]
 use nofy_agent_modules::{
     scope_program::*,
     skills::{SkillScopeCompiler, SkillsFactory},

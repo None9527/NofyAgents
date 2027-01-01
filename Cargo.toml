@@ -18,6 +18,7 @@ members = [
     "crates/nofy-fs",
     "crates/nofy-isolation",
     "crates/nofy-memory",
+    "crates/nofy-rhai-guard",
     "crates/nofy-sandbox",
     "crates/nofy-sqlite-journal",
     "crates/nofy-test-support",
@@ -65,6 +66,7 @@ uuid = { version = "1", features = ["serde", "v4", "v5", "v7"] }
 windows = { version = "0.61", features = ["Win32_Security", "Win32_Foundation", "Win32_System_Threading", "Win32_System_JobObjects"] }
 nofy-protocol = { path = "crates/nofy-protocol" }
 nofy-fs = { path = "crates/nofy-fs" }
+nofy-rhai-guard = { path = "crates/nofy-rhai-guard" }
 nofy-test-support = { path = "crates/nofy-test-support" }
 nofy-sqlite-journal = { path = "crates/nofy-sqlite-journal" }
 nofy-tool = { path = "crates/nofy-tool" }

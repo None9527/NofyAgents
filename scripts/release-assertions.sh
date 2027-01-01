@@ -7,7 +7,7 @@ run_http_tests() {
   shift
   local -a options=()
   if [[ "$filter" != *::* ]]; then options=(--exact); fi
-  result="$(cargo test --locked -p nofy-agent-host --test http "$filter" -- "${options[@]}")" || {
+  result="$(cargo test --locked -p nofy-agent-host --features rhai-extensions --test http "$filter" -- "${options[@]}")" || {
     printf '%s\n' "$result" >&2
     return 1
   }

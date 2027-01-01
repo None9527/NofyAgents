@@ -1,5 +1,5 @@
 //! Model-protocol serialization policy; conversion and budgets are shared.
-use nofy_agent_runtime::rhai_guard::json::{self, Conversion};
+use nofy_rhai_guard::json::{self, Conversion};
 use rhai::{Dynamic, EvalAltResult};
 use serde_json::Value;
 type Result<T> = std::result::Result<T, Box<EvalAltResult>>;

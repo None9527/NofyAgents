@@ -8,7 +8,7 @@ description = "Pure Layer 3 microkernel library over the shared Nofy runtime"
 [dependencies]
 nofy-protocol = { workspace = true }
 nofy-agent-modules = { path = "../nofy-agent-modules" }
-nofy-agent-executors = { path = "../nofy-agent-executors", features = ["rhai"] }
+nofy-agent-executors = { path = "../nofy-agent-executors" }
 nofy-agent-runtime = { path = "../nofy-agent-runtime", features = ["sqlite", "workflow", "control-file"] }
 nofy-tool = { workspace = true }
 nofy-tty-utils = { workspace = true }
@@ -48,6 +48,8 @@ image = { version = "=0.25.10", default-features = false, features = ["png"] }
 nofy-test-support = { workspace = true }
 
 [features]
+default = []
+rhai-extensions = ["nofy-agent-executors/rhai", "nofy-agent-modules/rhai"]
 network-runtime-storage = ["nofy-agent-runtime/network-storage"]
 
 [lints]
