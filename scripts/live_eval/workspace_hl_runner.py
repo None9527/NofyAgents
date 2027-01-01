@@ -11,6 +11,7 @@ Reuses Nofy's existing `live_eval` primitives with ZERO new kernel abstractions:
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -21,6 +22,7 @@ import selectors
 import shlex
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -62,6 +64,7 @@ from .workspace_hl_workload import (
     PROTOCOL_VERSION,
     assert_disjoint_train_and_holdout,
     build_workload,
+    build_final_holdout,
     canonical_json,
     sha256_text,
     train_files_for_wave,
@@ -72,6 +75,116 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 LOCAL_GATEWAY_TOKEN_ENV = "NOFY_EVAL_GATEWAY_TOKEN"
 UPSTREAM_ENV_KEYS = ("NOFY_RSI_LIVE_BASE_URL", "NOFY_RSI_LIVE_API_KEY", "NOFY_RSI_LIVE_MODEL")
 OFFLINE_MODEL_NAME = "offline-hl-scripted"
+
+
+def _gateway_attempt_evidence(gateway: LocalCampaignGateway, before: dict, after: dict) -> list[dict]:
+    """Read only receipt metadata, not provider bodies, prompts or credentials."""
+    path = gateway.state_dir / "authority" / "dispatch.sqlite3"
+    with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        rows = db.execute(
+            "SELECT a.id,a.status,a.http_status,a.input_tokens,a.output_tokens,d.detail,s.shape "
+            "FROM attempt a LEFT JOIN rejection_diagnostic d ON d.attempt_id=a.id "
+            "LEFT JOIN request_shape_v1 s ON s.attempt_id=a.id ORDER BY a.id LIMIT ? OFFSET ?",
+            (max(0,after["admitted_attempts"]-before["admitted_attempts"]), before["admitted_attempts"]),
+        ).fetchall()
+    out = []
+    for idx,status,http_status,in_tokens,out_tokens,detail,shape in rows:
+        diag=json.loads(detail or "{}")
+        wire=json.loads(shape or "{}")
+        out.append({
+            "attempt_id":idx,"status":status,"http_status":http_status,
+            "input_tokens":in_tokens,"output_tokens":out_tokens,
+            "diagnostic_kind":diag.get("kind"),
+            "downstream_delivery_incomplete":diag.get("downstream_delivery_incomplete"),
+            "wire_controls":wire.get("wire_controls",{}),
+            "finish_reasons":(wire.get("response") or {}).get("finish_reasons",[]),
+            "retry_after":(wire.get("response") or {}).get("retry_after"),
+        })
+    return out
+
+
+def classify_turn(checks: dict, attempts: list[dict], *, terminal_kind: str | None,
+                  observer_timeout: bool, status: str | None) -> dict[str, Any]:
+    """Independent evidence axes. A provider failure is not a kernel diagnosis."""
+    unsettled = any(a.get("status") in ("unknown","usage_unknown","admitted") for a in attempts)
+    rejected = any(a.get("status") == "rejected" for a in attempts)
+    http_codes = sorted({a["http_status"] for a in attempts if type(a.get("http_status")) is int})
+    downstream = any(a.get("downstream_delivery_incomplete") is True for a in attempts)
+    all_complete = bool(attempts) and all(a.get("status") == "completed" for a in attempts)
+    runtime_mismatches = [k for k in ("ledger","confirmed_usage","physical_dispatch") if checks.get(k) is not True]
+    # Only on a complete independent upstream receipt and no delivery anomaly can
+    # a mismatch be localized to the runtime/observation boundary. Never call this
+    # a diagnosed kernel bug without a deterministic reproduction.
+    runtime = ("invariant_mismatch" if runtime_mismatches and all_complete and not downstream
+               else "unresolved" if runtime_mismatches or unsettled or downstream
+               or checks.get("settled_gateway") is not True or not attempts else "consistent")
+    if unsettled or downstream:
+        origin = "transport_or_usage_unconfirmed"
+    elif rejected:
+        origin = "provider_http_rejection"  # 4xx may be request contract, not volatility
+    elif runtime == "invariant_mismatch":
+        origin = "runtime_observation_mismatch"
+    elif observer_timeout:
+        origin = "observer_deadline_unattributed"
+    elif terminal_kind == "model_semantic_stalled" and all_complete:
+        origin = "model_semantic_stall_settled"
+    elif checks.get("terminal") is True and runtime == "consistent":
+        origin = "completed"
+    elif terminal_kind in ("approval","human","human_input"):
+        origin = "operator_gate"
+    else:
+        origin = "unattributed_terminal_or_harness_failure"
+    return {
+        "classification":origin,"runtime_evidence":runtime,
+        "runtime_mismatches":runtime_mismatches,"upstream_http_statuses":http_codes,
+        "upstream_unsettled":unsettled,"upstream_rejected":rejected,"downstream_incomplete":downstream,
+        "terminal_kind":terminal_kind,"status":status,"observer_timeout":observer_timeout,
+        "provider_sampling_effective":"unknown",
+    }
+
+
+def _audit_workload(workload: dict, final: dict) -> dict:
+    return {**workload, "hidden_files":{**workload["hidden_files"],**final["files"]},
+            "hidden_services":(*workload["hidden_services"],*final["services"]),
+            "waves":[*workload["waves"],final["wave"]]}
+
+
+def _verify_final_holdout(oracle, gateway, final, candidate, train, prior_bytes):
+    before = gateway.summary()
+    verdict = oracle.verify("final-blind-retention", candidate_files=candidate,
+                            hidden_files=final["files"], train_files=train,
+                            wave=final["wave"], prior_wave_bytes=prior_bytes)
+    after = gateway.summary()
+    calls = after["admitted_attempts"]-before["admitted_attempts"]
+    tokens = (after["confirmed_input_tokens"]+after["confirmed_output_tokens"]
+              -before["confirmed_input_tokens"]-before["confirmed_output_tokens"])
+    # No final held-out verdict or diagnostic is returned to the model.
+    return {"passed":verdict["passed"],"native_complete":verdict["native_complete"],
+            "heldout_llm_calls":calls,"heldout_llm_tokens":tokens,
+            "passed_checks":verdict["actual"]["passed_checks"],"total_checks":verdict["actual"]["total_checks"],
+            "snapshot_sha256": {k:sha256_text(v) for k,v in candidate.items()},
+            "independent":verdict}
+
+
+def _closure_gate(calibration: dict, rows: list[dict], final: dict,
+                  leakage: dict, cleanup: dict, gateway: dict) -> dict[str, bool]:
+    states = gateway.get("states") or {}
+    return {
+        "calibrated": calibration.get("calibrated") is True,
+        "zero_gold_leakage": leakage.get("zero_gold_leakage") is True,
+        "zero_oracle_model_use": bool(rows) and all(
+            r.get("heldout_llm_calls") == 0 and r.get("heldout_llm_tokens") == 0
+            for r in [*rows,final]),
+        "independent_final_holdout": final.get("native_complete") is True and final.get("passed") is True,
+        "clean_release": all(
+            isinstance(cleanup.get(k),dict) and cleanup[k].get("remaining_orphans") == 0
+            and cleanup[k].get("zombies") == 0 and not cleanup[k].get("retained_for_operator")
+            for k in ("executor","oracle")),
+        "settled_gateway": bool(gateway) and type(gateway.get("admitted_attempts")) is int
+        and gateway["admitted_attempts"] == sum(states.values())
+        and all(k in ("completed","rejected") for k in states),
+    }
+
 
 
 def _stage_wave_train_fixtures(
@@ -112,8 +225,12 @@ def _run_truthful_leakage_audit(
     if workspace_dir is not None and workspace_dir.is_dir():
         try:
             ws_files |= snapshot_candidate_workspace(workspace_dir)
-        except Exception:  # noqa: BLE001
-            pass
+            integrity = verify_source_integrity(workspace_dir, {
+                rel:sha256_text(content) for rel,content in active_train_files.items()})
+            if not integrity["ok"]:
+                return {"zero_gold_leakage": False, "violation": "public fixture inventory/integrity invalid"}
+        except Exception as exc:  # noqa: BLE001
+            return {"zero_gold_leakage": False, "violation": "workspace audit unavailable: " + type(exc).__name__}
     try:
         return assert_no_gold_leakage(
             workload,
@@ -918,6 +1035,16 @@ class RealNofyHostExecutor:
             "physical_dispatch": physical_dispatch_matches(stats, before, after),
             "settled_gateway": not any(after["states"].get(k, 0) for k in ("unknown", "usage_unknown", "admitted")),
         }
+        terminal_kind = None
+        for raw in events:
+            ev = raw.get("event") or raw
+            scope = raw.get("scope") or {}
+            if ev.get("type") == "terminated" and scope.get("run_id") == scope.get("root_run_id") == run_id:
+                reason = ev.get("reason")
+                terminal_kind = reason.get("kind") if isinstance(reason, dict) else reason
+        attempts = _gateway_attempt_evidence(self.gateway, before, after)
+        attribution = classify_turn(checks, attempts, terminal_kind=terminal_kind,
+                                    observer_timeout=timed_out, status=result.get("status"))
         attached_starts = sum(
             1
             for raw in events
@@ -926,6 +1053,9 @@ class RealNofyHostExecutor:
         )
         return {
             "turn_id": turn_id,
+            "attribution": attribution,
+            "provider_attempts": attempts,
+            "first_tool_call_observed": bool(stats["tool_calls"]),
             "session_id": self.session_id,
             "run_id": run_id,
             "checks": checks,
@@ -1078,6 +1208,11 @@ def run_offline_closed_loop(
     """
     workload = build_workload()
     assert_disjoint_train_and_holdout(workload)
+    final_seed = secrets.token_hex(16)
+    final_holdout = build_final_holdout(workload, final_seed)
+    audit_workload = _audit_workload(workload,final_holdout)
+    assert_disjoint_train_and_holdout(audit_workload)
+    final_verdict: dict[str, Any] = {}
     out = state_dir.resolve()
     out.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(out, 0o700)
@@ -1098,7 +1233,7 @@ def run_offline_closed_loop(
 
     prompts_sent: list[str] = []
     feedbacks_sent: list[dict[str, Any]] = []
-    probe_sources: list[str] = [build_blinded_probe_program(w) for w in workload["waves"]]
+    probe_sources: list[str] = [build_blinded_probe_program(w) for w in audit_workload["waves"]]
     wave_rows: list[dict[str, Any]] = []
     cleanup: dict[str, Any] = {}
     calibration_report: dict[str, Any] = {}
@@ -1114,6 +1249,8 @@ def run_offline_closed_loop(
         "preset_version": main_agent_preset_version(),
         "train_provenance": workload["train_provenance"],
         "hidden_provenance": workload["hidden_provenance"],
+            "final_holdout_seed": final_seed,
+            "final_holdout_provenance": final_holdout["provenance"],
         "waves": [w["id"] for w in workload["waves"]],
         "paid_requests": 0,
     }
@@ -1276,16 +1413,19 @@ def run_offline_closed_loop(
                         f"got={verification['passed']}, detail={verification['actual']}"
                     )
 
+            final_verdict = _verify_final_holdout(
+                oracle,gateway,final_holdout,candidate_files,active_train_files,wave2_prod_bytes)
+            write_once(out / "final-blind-retention.json",scrub.scrub_obj(final_verdict))
             gateway_summary = gateway.summary()
     except Exception as exc:  # noqa: BLE001
         failure = scrub.scrub_text(f"{type(exc).__name__}: {exc}")
     finally:
         leakage_audit = _run_truthful_leakage_audit(
-            workload,
+            audit_workload,
             prompts_sent=prompts_sent,
             probe_sources=probe_sources,
             workspace_dir=executor.workspace_dir if executor is not None else None,
-            active_train_files=workload["train_files"],
+            active_train_files=active_train_files if "active_train_files" in locals() else {},
             feedbacks_sent=feedbacks_sent,
         )
         if executor is not None:
@@ -1298,8 +1438,10 @@ def run_offline_closed_loop(
         for c in cleanup.values()
         if isinstance(c, dict)
     )
+    gates = _closure_gate(calibration_report,wave_rows,final_verdict,leakage_audit,cleanup,gateway_summary)
     complete = (
-        failure is None
+        all(gates.values())
+        and failure is None
         and len(wave_rows) == 4
         and all(r["passed"] == r["expected_passed"] and r["heldout_llm_tokens"] == 0 for r in wave_rows)
         and orphans_ok
@@ -1321,6 +1463,8 @@ def run_offline_closed_loop(
             "v3_vs_v2_ratio": calibration_report.get("v3_vs_v2_ratio"),
         },
         "rows": wave_rows,
+        "final_holdout": final_verdict,
+        "closure_gates": gates,
         "leakage_audit": leakage_audit,
         "gateway": gateway_summary,
         "cleanup": cleanup,
@@ -1352,22 +1496,27 @@ def run_live_campaign(
 
     workload = build_workload()
     assert_disjoint_train_and_holdout(workload)
+    final_seed = secrets.token_hex(16)
+    final_holdout = build_final_holdout(workload, final_seed)
+    audit_workload = _audit_workload(workload,final_holdout)
+    assert_disjoint_train_and_holdout(audit_workload)
+    final_verdict: dict[str, Any] = {}
     out = state_dir.resolve()
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
     os.chmod(out, 0o700)
 
     scrub = SecretScrubber([upstream_key, upstream_url])
-    oracle = NativeSandboxOracle(REPO_ROOT, nofyd_bin, nofy_bin)
+    oracle: NativeSandboxOracle | None = None
     executor: RealNofyHostExecutor | None = None
     cleanup: dict[str, Any] = {}
     rows: list[dict[str, Any]] = []
     prompts_sent: list[str] = []
     feedbacks_sent: list[dict[str, Any]] = []
-    probe_sources: list[str] = [build_blinded_probe_program(w) for w in workload["waves"]]
+    probe_sources: list[str] = [build_blinded_probe_program(w) for w in audit_workload["waves"]]
     calibration_report: dict[str, Any] = {}
     # Pre-wave gold-leakage verification (always runs before any live admission)
     leakage_audit: dict[str, Any] = _run_truthful_leakage_audit(
-        workload,
+        audit_workload,
         prompts_sent=[w["prompt"] for w in workload["waves"]],
         probe_sources=probe_sources,
         workspace_dir=None,
@@ -1377,6 +1526,7 @@ def run_live_campaign(
     if not leakage_audit.get("zero_gold_leakage"):
         raise AssertionError(f"pre-flight gold leakage check failed: {leakage_audit}")
     failure: str | None = None
+    attribution: dict[str, Any] = {"classification":"harness_or_setup_unattributed"}
     gateway_summary: dict[str, Any] = {}
 
     write_once(
@@ -1393,11 +1543,14 @@ def run_live_campaign(
             "train_provenance": workload["train_provenance"],
             "wave_train_schedule": workload["wave_train_schedule"],
             "hidden_provenance": workload["hidden_provenance"],
+            "final_holdout_seed": final_seed,
+            "final_holdout_provenance": final_holdout["provenance"],
             "waves": [w["id"] for w in workload["waves"]],
         },
     )
 
     try:
+        oracle = NativeSandboxOracle(REPO_ROOT, nofyd_bin, nofy_bin)
         calibration_report = calibrate_oracle(oracle, workload)
         write_once(out / "calibration.json", calibration_report)
         print(
@@ -1487,6 +1640,10 @@ def run_live_campaign(
                                     "session_id": rec.get("session_id"),
                                     "same_session": same_session,
                                     "checks": rec["checks"],
+                                    "attribution": rec["attribution"],
+                                    "provider_attempts": rec["provider_attempts"],
+                                    "first_tool_call_observed": rec["first_tool_call_observed"],
+                                    "candidate_snapshot_at_turn_receipt": False,
                                     "physical_model_calls": rec["physical_model_calls"],
                                     "tool_calls": rec["tool_calls"],
                                     "attached_command_starts": rec["attached_command_starts"],
@@ -1502,14 +1659,19 @@ def run_live_campaign(
                                 }
                             ),
                         )
+                        attribution = rec["attribution"]
+                        if not same_session:
+                            attribution = {**attribution,"classification":"session_continuity_mismatch"}
                         if not all(rec["checks"].values()) or not same_session:
-                            raise RuntimeError(
-                                f"infrastructure receipt mismatch on {turn_id}: checks={rec['checks']}, same_session={same_session}"
-                            )
+                            raise RuntimeError(f"turn not eligible for artifact scoring: {turn_id}: {attribution['classification']}")
+                        attribution = {"classification":"artifact_evaluation_unattributed"}
                         src_ok = verify_source_integrity(executor.workspace_dir, active_provenance)
                         if not src_ok["ok"]:
                             raise RuntimeError(f"immutable train fixtures modified on {turn_id}: {src_ok}")
                         cand = snapshot_candidate_workspace(executor.workspace_dir)
+                        write_once(out / f"{turn_id}.candidate.json", {
+                            "snapshot_sha256": {k:sha256_text(v) for k,v in cand.items()},
+                            "candidate_snapshot_admitted":True})
                         gw_before = gateway.summary()
                         ver = oracle.verify(
                             f"live-{turn_id}",
@@ -1526,6 +1688,9 @@ def run_live_campaign(
                             - (gw_before["confirmed_input_tokens"] + gw_before["confirmed_output_tokens"])
                         )
                         write_once(out / f"{turn_id}.independent.json", scrub.scrub_obj(ver))
+                        if delta_calls != 0 or delta_tokens != 0:
+                            attribution = {"classification":"oracle_model_use_violation"}
+                            raise RuntimeError("zero-model-use artifact oracle contract violated")
                         feedback = sanitize_feedback_for_candidate(wave, ver)
                         feedbacks_sent.append(feedback)
                         prod_bytes = ver["actual"]["code_audit"]["production_py_bytes"]
@@ -1568,12 +1733,20 @@ def run_live_campaign(
                             flush=True,
                         )
                         if not ver["native_complete"]:
+                            attribution = {"classification":"oracle_incomplete"}
                             raise RuntimeError(f"independent native sandbox verifier incomplete on {turn_id}")
-                        if wave["id"] == "wave2-drift" and prod_bytes > 0:
+                        if wave["id"] == "wave2-drift" and prod_bytes > 0 and ver["passed"]:
                             wave2_prod_bytes = prod_bytes
                         if ver["passed"]:
                             break
                         last_fb = feedback
+                    if not rows or rows[-1]["wave_id"] != wave["id"] or not rows[-1]["passed"]:
+                        attribution = {"classification":"candidate_quality_gate_failed"}
+                        raise RuntimeError(f"development wave failed: {wave['id']}")
+                final_verdict = _verify_final_holdout(
+                    oracle,gateway,final_holdout,cand,active_train_files,wave2_prod_bytes)
+                write_once(out / "final-blind-retention.json",scrub.scrub_obj(final_verdict))
+                attribution = {"classification": "final_blind_passed" if final_verdict["passed"] else "final_blind_rejected"}
             finally:
                 try:
                     gateway_summary = gateway.summary()
@@ -1584,14 +1757,14 @@ def run_live_campaign(
     finally:
         # Always run truthful gold-leakage audit before cleanup (even on early abort)
         leakage_audit = _run_truthful_leakage_audit(
-            workload,
+            audit_workload,
             prompts_sent=prompts_sent,
             probe_sources=probe_sources,
             workspace_dir=executor.workspace_dir if executor is not None else None,
-            active_train_files=active_train_files if "active_train_files" in locals() and active_train_files else workload["train_files"],
+            active_train_files=active_train_files if "active_train_files" in locals() else {},
             feedbacks_sent=feedbacks_sent,
         )
-        uncertain = any(
+        uncertain = not gateway_summary or attribution.get("observer_timeout") is True or any(
             (gateway_summary.get("states") or {}).get(k, 0)
             for k in ("unknown", "usage_unknown", "admitted")
         )
@@ -1599,14 +1772,19 @@ def run_live_campaign(
             cleanup["executor"] = (
                 executor.manager.retain_unresolved() if uncertain else executor.cleanup()
             )
-        cleanup["oracle"] = oracle.close()
+        if oracle is not None:
+            cleanup["oracle"] = oracle.close()
 
     final_by_wave = {r["wave_id"]: r["passed"] for r in rows}
-    ok = failure is None and all(final_by_wave.get(w["id"]) is True for w in workload["waves"])
+    gates = _closure_gate(calibration_report,rows,final_verdict,leakage_audit,cleanup,gateway_summary)
+    ok = failure is None and all(gates.values()) and all(final_by_wave.get(w["id"]) is True for w in workload["waves"])
     summary = {
         "mode": "live",
         "ok": ok,
-        "complete": failure is None,
+        "complete": failure is None and bool(final_verdict) and final_verdict.get("native_complete") is True,
+        "attribution": attribution,
+        "closure_gates": gates,
+        "final_holdout": final_verdict,
         "protocol": PROTOCOL_VERSION,
         "model": model,
         "preset_version": main_agent_preset_version(),

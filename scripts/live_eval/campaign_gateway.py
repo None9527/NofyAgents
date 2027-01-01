@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import email.utils
+from datetime import timezone
 import fcntl
 import hashlib
 import hmac
@@ -83,7 +85,21 @@ def request_shape(obj, raw_bytes, key):
     messages = [message(v) for v in messages] if isinstance(messages, list) else []
     tools = [item(v) for v in tools] if isinstance(tools, list) else []
     canonical = len(encoded(obj))
-    return {"wire_bytes": raw_bytes, "canonical_bytes": canonical,
+    # Only allowlisted scalar controls; this is the wire request, NOT a claim
+    # that the provider applied them. Never record arbitrary setting strings.
+    controls = {}
+    for name in ("temperature", "max_tokens", "max_completion_tokens", "max_output_tokens"):
+        value = obj.get(name)
+        if type(value) in (int, float) and -1 <= value <= 10_000_000:
+            controls[name] = value
+    if obj.get("reasoning_effort") in ("none","minimal","low","medium","high","xhigh","max"):
+        controls["reasoning_effort"] = obj["reasoning_effort"]
+    if type(obj.get("stream")) is bool:
+        controls["stream"] = obj["stream"]
+    thinking = obj.get("thinking")
+    if isinstance(thinking, dict) and thinking.get("type") in ("enabled", "disabled", "adaptive"):
+        controls["thinking"] = thinking["type"]
+    return {"wire_controls": controls, "wire_bytes": raw_bytes, "canonical_bytes": canonical,
             "identity_epoch": hmac.new(key, b"nofy.context-wire-audit/v1", hashlib.sha256).hexdigest(),
             "messages": messages, "tools": tools,
             "container_and_settings_bytes": canonical - sum(v["bytes"] for v in messages + tools)}
@@ -276,6 +292,22 @@ class Gateway(http.server.ThreadingHTTPServer):
         super().__init__(address, GatewayHandler)
 
 
+def provider_retry_after(value) -> str | None:
+    """Permit only a valid standard Retry-After value, not arbitrary headers."""
+    if not isinstance(value,str) or len(value)>128 or "\r" in value or "\n" in value:
+        return None
+    value=value.strip()
+    if value.isascii() and value.isdigit() and len(value)<=19:
+        return value
+    try:
+        date=email.utils.parsedate_to_datetime(value)
+        if date.tzinfo is not None:
+            return email.utils.format_datetime(date.astimezone(timezone.utc),usegmt=True)
+    except (ValueError,TypeError,OverflowError):
+        pass
+    return None
+
+
 class GatewayHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -287,10 +319,12 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
         return hmac.compare_digest(self.headers.get("Authorization", ""),
                                    "Bearer " + self.server.local_token)
 
-    def send_error_json(self, status: int, code: str):
+    def send_error_json(self, status: int, code: str, *, retry_after: str | None = None):
         body = json.dumps({"error": {"message": code, "type": code, "code": code}}).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        if retry_after is not None:
+            self.send_header("Retry-After", retry_after)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
         self.end_headers()
@@ -350,6 +384,17 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
         def elapsed():
             return round((time.monotonic() - started_at) * 1000, 3)
         observed_cache_values: set[int] = set()
+        def observe_outcome(value):
+            if not isinstance(value, dict):
+                return
+            for choice in value.get("choices") or ():
+                if not isinstance(choice, dict):
+                    continue
+                finish = choice.get("finish_reason")
+                if finish in ("stop", "length", "tool_calls", "content_filter", "function_call"):
+                    reasons = response_shape.setdefault("finish_reasons", [])
+                    if finish not in reasons:
+                        reasons.append(finish)
         def observe_usage(value, confirmed):
             if confirmed is None:
                 return
@@ -374,6 +419,9 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                 response = self.server.opener.open(request, timeout=300)
             except urllib.error.HTTPError as exc:
                 status_code = exc.code
+                retry_after = provider_retry_after(exc.headers.get("Retry-After") if exc.headers else None)
+                if retry_after is not None:
+                    response_shape["retry_after"] = retry_after
                 response_shape["response_headers_ms"] = elapsed()
                 # Retain bounded private operator diagnosis, not raw prompts,
                 # credentials, or arbitrary response headers. Never forward it.
@@ -402,8 +450,12 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                 response_shape["provider_observed_ms"] = elapsed()
                 self.server.ledger.settle(seq, status, status_code, None, response_shape=response_shape)
                 settled = True
-                self.send_error_json(status_code if 400 <= status_code < 600 else 502,
-                                     "provider_http_error")
+                if retry_after is not None:
+                    self.send_error_json(status_code if 400 <= status_code < 600 else 502,
+                                         "provider_http_error", retry_after=retry_after)
+                else:
+                    self.send_error_json(status_code if 400 <= status_code < 600 else 502,
+                                         "provider_http_error")
                 return
             with response:
                 status_code = response.status
@@ -441,6 +493,7 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                                 observed = parse_usage(value)
                                 if self.server.ledger.observe_shape:
                                     observe_usage(value, observed)
+                                    observe_outcome(value)
                                 if observed is not None:
                                     if usage is not None and usage != observed:
                                         raise ValueError("conflicting usage receipts")
@@ -459,6 +512,7 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                     usage = parse_usage(value)
                     if self.server.ledger.observe_shape:
                         observe_usage(value, usage)
+                        observe_outcome(value)
                     terminal = True
                     status = "completed" if usage is not None else "usage_unknown"
                     self.wfile.write(body)

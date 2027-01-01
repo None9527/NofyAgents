@@ -20,6 +20,8 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import sys
 import tempfile
 import unittest
@@ -31,6 +33,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from live_eval.workspace_hl_oracle import (  # noqa: E402
     IsolatedSubprocessOracle,
+    NativeSandboxOracle,
     assert_no_gold_leakage,
     build_blinded_probe_program,
     calibrate_oracle,
@@ -50,22 +53,83 @@ from live_eval.workspace_hl_reference import (  # noqa: E402
 )
 from live_eval.workspace_hl_runner import (  # noqa: E402
     LocalCampaignGateway,
+    RealNofyHostExecutor,
+    LOCAL_GATEWAY_TOKEN_ENV,
     LoopbackWorkspaceExecutor,
     ScriptedHLProvider,
     _run_truthful_leakage_audit,
+    _closure_gate,
+    classify_turn,
     _stage_wave_train_fixtures,
     run_offline_closed_loop,
     write_fixture_readonly,
 )
+from live_eval.security import SecretScrubber
 from live_eval.workspace_hl_workload import (  # noqa: E402
     assert_disjoint_train_and_holdout,
     build_workload,
+    build_final_holdout,
     canonical_json,
     train_files_for_wave,
     train_provenance_for_wave,
 )
 
 DRIVER_PATH = SCRIPTS_DIR / "run-workspace-hl-eval.py"
+
+
+class WorkspaceHLClosureTests(unittest.TestCase):
+    def test_api_vs_runtime_vs_model_orthogonal_attribution(self) -> None:
+        good = {"terminal":False,"ledger":True,"confirmed_usage":True,"physical_dispatch":True,"settled_gateway":True}
+        settled = [{"status":"completed","http_status":200}]
+        def classify(checks, attempts, reason=None, timeout=False):
+            return classify_turn(checks,attempts,terminal_kind=reason,
+                                 observer_timeout=timeout,status="paused")
+        stall = classify(good,settled,"model_semantic_stalled")
+        self.assertEqual(stall["classification"],"model_semantic_stall_settled")
+        self.assertEqual(stall["runtime_evidence"],"consistent")
+        self.assertEqual(stall["provider_sampling_effective"],"unknown")
+        for code in (400,401,429):
+            self.assertEqual(classify(good,[{"status":"rejected","http_status":code}])["classification"],"provider_http_rejection")
+        mismatch = {**good,"confirmed_usage":False}
+        self.assertEqual(classify(mismatch,settled)["classification"],"runtime_observation_mismatch")
+        failed = classify(mismatch,[{"status":"unknown","http_status":503}])
+        self.assertEqual(failed["classification"],"transport_or_usage_unconfirmed")
+        self.assertEqual(failed["runtime_evidence"],"unresolved")
+        self.assertEqual(classify(mismatch,[{"status":"completed","downstream_delivery_incomplete":True}])["runtime_evidence"],"unresolved")
+        self.assertEqual(classify(good,settled,timeout=True)["classification"],"observer_deadline_unattributed")
+
+    def test_closure_gate_fail_closed_for_missing_evidence(self) -> None:
+        cal={"calibrated":True}
+        row={"heldout_llm_calls":0,"heldout_llm_tokens":0}
+        final={**row,"native_complete":True,"passed":True}
+        leak={"zero_gold_leakage":True}
+        clean={k:{"remaining_orphans":0,"zombies":0} for k in ("executor","oracle")}
+        gw={"states":{"completed":4},"admitted_attempts":4}
+        self.assertTrue(all(_closure_gate(cal,[row],final,leak,clean,gw).values()))
+        self.assertFalse(_closure_gate(cal,[row],{},leak,clean,gw)["independent_final_holdout"])
+        self.assertFalse(_closure_gate(cal,[row],{**final,"heldout_llm_calls":1},leak,clean,gw)["zero_oracle_model_use"])
+        self.assertFalse(_closure_gate(cal,[row],final,{},clean,gw)["zero_gold_leakage"])
+        self.assertFalse(_closure_gate(cal,[row],final,leak,{"executor":{}},gw)["clean_release"])
+        self.assertFalse(_closure_gate(cal,[row],final,leak,clean,{"states":{"unknown":1},"admitted_attempts":1})["settled_gateway"])
+
+    def test_final_holdout_generated_separately_and_replayable(self) -> None:
+        workload=build_workload()
+        final=build_final_holdout(workload,"fixed-operator-seed")
+        self.assertEqual(final,build_final_holdout(workload,"fixed-operator-seed"))
+        other=build_final_holdout(workload,"other-operator-seed")
+        self.assertFalse(set(final["files"]) & set(other["files"]))
+        self.assertFalse(set(final["files"]) & set(workload["hidden_files"]))
+        self.assertFalse(set(final["services"]) & set(workload["hidden_services"]))
+        with tempfile.TemporaryDirectory() as temp:
+            oracle=IsolatedSubprocessOracle()
+            try:
+                prior=inspect_production_code(EVOLVED_V2_FILES)["production_py_bytes"]
+                verdict=oracle.verify("final-reference",candidate_files=COMPRESSED_V3_FILES,
+                    hidden_files=final["files"],train_files=workload["train_files"],
+                    wave=final["wave"],prior_wave_bytes=prior)
+                self.assertTrue(verdict["passed"],verdict)
+            finally:
+                oracle.close()
 
 
 class WorkspaceHLWorkloadAndLeakageTests(unittest.TestCase):
@@ -116,6 +180,11 @@ class WorkspaceHLWorkloadAndLeakageTests(unittest.TestCase):
             self.assertFalse((ws / "fixtures/policy_wave2.json").exists())
             self.assertFalse((ws / "fixtures/train_replay_wave2.json").exists())
             self.assertTrue(verify_source_integrity(ws, prov_w1)["ok"])
+            self.assertTrue(_run_truthful_leakage_audit(
+                self.workload, prompts_sent=[w1_prompt],
+                probe_sources=[build_blinded_probe_program(self.workload["waves"][0])],
+                workspace_dir=ws, active_train_files=active_w1,
+                feedbacks_sent=[])["zero_gold_leakage"])
 
             # Now advance to Wave 2: Wave 2 fixtures become staged cleanly
             active_w2, prov_w2 = _stage_wave_train_fixtures(ws, self.workload, "wave2-drift", staged)
@@ -125,16 +194,19 @@ class WorkspaceHLWorkloadAndLeakageTests(unittest.TestCase):
             self.assertTrue((ws / "fixtures/train_replay_wave2.json").is_file())
             self.assertTrue(verify_source_integrity(ws, prov_w2)["ok"])
 
-            # Truthful leakage audit helper returns zero_gold_leakage=True even on partial/halted workspace
-            audit = _run_truthful_leakage_audit(
-                self.workload,
-                prompts_sent=[w1_prompt],
-                probe_sources=[build_blinded_probe_program(self.workload["waves"][0])],
-                workspace_dir=ws,
-                active_train_files=active_w1,
-                feedbacks_sent=[],
-            )
-            self.assertTrue(audit["zero_gold_leakage"])
+            # A Wave 1 inventory on a Wave 2 filesystem must fail closed:
+            # a real early halt cannot silently admit future public fixtures.
+            def audit(active):
+                return _run_truthful_leakage_audit(
+                    self.workload,
+                    prompts_sent=[w1_prompt],
+                    probe_sources=[build_blinded_probe_program(self.workload["waves"][0])],
+                    workspace_dir=ws,
+                    active_train_files=active,
+                    feedbacks_sent=[],
+                )
+            self.assertFalse(audit(active_w1)["zero_gold_leakage"])
+            self.assertTrue(audit(active_w2)["zero_gold_leakage"])
 
     def test_zero_gold_leakage_across_prompts_probes_workspace_and_feedback(self) -> None:
         probes = [build_blinded_probe_program(w) for w in self.workload["waves"]]
@@ -349,6 +421,11 @@ class WorkspaceHLOfflineE2ETests(unittest.TestCase):
             self.assertTrue(summary["calibration"]["calibrated"])
             self.assertEqual(summary["calibration"]["controls_passed"], 11)
             self.assertTrue(summary["leakage_audit"]["zero_gold_leakage"])
+            self.assertTrue(all(summary["closure_gates"].values()))
+            self.assertTrue(summary["final_holdout"]["passed"])
+            self.assertEqual(summary["final_holdout"]["heldout_llm_calls"],0)
+            self.assertEqual(summary["final_holdout"]["heldout_llm_tokens"],0)
+            self.assertTrue((state_dir / "final-blind-retention.json").is_file())
 
             rows = {r["turn_id"]: r for r in summary["rows"]}
             self.assertEqual(
@@ -486,6 +563,109 @@ class WorkspaceHLOfflineE2ETests(unittest.TestCase):
             finally:
                 provider.close()
 
+    def test_actual_nofyd_distinguishes_settled_length_from_http_failure(self) -> None:
+        target=Path(os.environ.get("CARGO_TARGET_DIR",REPO_ROOT/"target"))
+        if not target.is_absolute():
+            target=REPO_ROOT/target
+        nofyd,nofy,proc=(target/"debug"/name for name in ("nofyd","nofy","nofy-proc-daemon"))
+        if not all(p.is_file() for p in (nofyd,nofy,proc)):
+            self.skipTest("build nofyd/nofy/nofy-proc-daemon for fault injection")
+        for mode in ("length","429","503"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(prefix="nofy-hl-api-fault-") as temp:
+                count=0
+                class Provider(BaseHTTPRequestHandler):
+                    def log_message(self,*args): pass
+                    def do_POST(self):
+                        nonlocal count
+                        self.rfile.read(int(self.headers["Content-Length"]))
+                        count+=1
+                        if mode=="503" or (mode=="429" and count==1):
+                            data=b'{"error":{"message":"deterministic HTTP fixture"}}'
+                            self.send_response(int(mode))
+                            if mode=="429": self.send_header("Retry-After","1")
+                            self.send_header("Content-Type","application/json")
+                        else:
+                            finish="length" if mode=="length" else "stop"
+                            chunk={"id":"fault-fixture","choices":[{"index":0,"delta":{"role":"assistant","content":"partial" if finish=="length" else "done"},"finish_reason":finish}]}
+                            data=("data: "+json.dumps(chunk)+"\n\ndata: "+json.dumps({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}})+"\n\ndata: [DONE]\n\n").encode()
+                            self.send_response(200)
+                            self.send_header("Content-Type","text/event-stream")
+                        self.send_header("Content-Length",str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+                server=ThreadingHTTPServer(("127.0.0.1",0),Provider)
+                thread=threading.Thread(target=server.serve_forever,daemon=True)
+                thread.start()
+                executor=None
+                try:
+                    with LocalCampaignGateway(Path(temp), upstream_base_url=f"http://127.0.0.1:{server.server_port}/v1",
+                            upstream_api_key="fault-fixture-local-key", model="fault-fixture",
+                            request_limit=6,allow_loopback_http=True) as gw:
+                        old=os.environ.get(LOCAL_GATEWAY_TOKEN_ENV)
+                        os.environ[LOCAL_GATEWAY_TOKEN_ENV]=gw.token
+                        try:
+                            executor=RealNofyHostExecutor(gw,repo_root=REPO_ROOT,nofyd_bin=nofyd,nofy_bin=nofy,
+                                api_key_env=LOCAL_GATEWAY_TOKEN_ENV,scrubber=SecretScrubber([gw.token]),
+                                observer_seconds=35,keep_state=False,
+                                settings_overrides={"max_output_tokens":32768,"reasoning_effort":None})
+                        finally:
+                            if old is None: os.environ.pop(LOCAL_GATEWAY_TOKEN_ENV,None)
+                            else: os.environ[LOCAL_GATEWAY_TOKEN_ENV]=old
+                        outcome=executor.run_turn("fault-fixture","Respond to this isolated synthetic task.")
+                        evidence=outcome["attribution"]
+                        self.assertGreaterEqual(count,1)
+                        if mode=="length":
+                            self.assertEqual(evidence["classification"],"model_semantic_stall_settled",outcome)
+                            self.assertEqual(evidence["runtime_evidence"],"consistent")
+                            self.assertEqual(count,2)
+                            self.assertEqual([a["finish_reasons"] for a in outcome["provider_attempts"]],[["length"],["length"]])
+                            self.assertEqual(outcome["tool_calls"],0)
+                        elif mode=="429":
+                            self.assertEqual(evidence["classification"],"provider_http_rejection",outcome)
+                            self.assertIn(429,evidence["upstream_http_statuses"])
+                            self.assertTrue(evidence["upstream_rejected"])
+                            self.assertEqual(outcome["provider_attempts"][0]["retry_after"],"1")
+                        else:
+                            self.assertEqual(evidence["classification"],"transport_or_usage_unconfirmed",outcome)
+                            self.assertIn(503,evidence["upstream_http_statuses"])
+                            self.assertTrue(evidence["upstream_unsettled"])
+                            self.assertNotEqual(evidence["runtime_evidence"],"invariant_mismatch")
+                finally:
+                    if executor is not None:
+                        executor.cleanup()
+                    server.shutdown(); server.server_close(); thread.join()
+
+
+    def test_native_candidate_selftests_cannot_read_host_marker(self) -> None:
+        target=Path(os.environ.get("CARGO_TARGET_DIR",REPO_ROOT/"target"))
+        if not target.is_absolute():
+            target=REPO_ROOT/target
+        nofyd,nofy,proc=(target/"debug"/name for name in ("nofyd","nofy","nofy-proc-daemon"))
+        if not all(p.is_file() for p in (nofyd,nofy,proc)):
+            self.skipTest("build nofyd/nofy/nofy-proc-daemon for isolation test")
+        workload=build_workload()
+        with tempfile.TemporaryDirectory(prefix="nofy-hl-host-marker-") as directory:
+            marker=Path(directory)/"operator-only.txt"
+            marker.write_text("harmless isolation marker")
+            oracle=NativeSandboxOracle(REPO_ROOT,nofyd,nofy)
+            candidate=dict(COMPRESSED_V3_FILES)
+            candidate["tests/test_isolation.py"]=(
+                "import pathlib, unittest\n"
+                "class TestIsolation(unittest.TestCase):\n"
+                "    def test_operator_file_inaccessible(self):\n"
+                f"        self.assertFalse(pathlib.Path({str(marker)!r}).exists())\n"
+            )
+            try:
+                result=oracle.verify("test-native-selftest-boundary",candidate_files=candidate,
+                    hidden_files=workload["hidden_files"],train_files=workload["train_files"],
+                    wave=workload["waves"][1])
+                self.assertTrue(result["native_complete"],result)
+                self.assertTrue(result["actual"]["self_tests_ok"],result)
+                self.assertTrue(result["self_test_archive_sha256"])
+                self.assertEqual(marker.read_text(),"harmless isolation marker")
+            finally:
+                oracle.close()
+
     def test_optional_real_nofyd_isolated_host_loopback(self) -> None:
         target = Path(os.environ.get("CARGO_TARGET_DIR", REPO_ROOT / "target"))
         if not target.is_absolute():
@@ -507,6 +687,9 @@ class WorkspaceHLOfflineE2ETests(unittest.TestCase):
             self.assertEqual(summary["executor"], "nofy-isolated-host")
             self.assertEqual(summary["oracle_backend"], "nofy-native-sandbox-verifier")
             self.assertEqual(summary["paid_requests"], 0)
+            self.assertTrue(all(summary["closure_gates"].values()))
+            self.assertTrue(summary["final_holdout"]["passed"])
+            self.assertTrue(summary["final_holdout"]["independent"]["self_test_archive_sha256"])
             self.assertEqual(summary["cleanup"]["executor"]["remaining_orphans"], 0)
             self.assertEqual(summary["cleanup"]["oracle"]["remaining_orphans"], 0)
 

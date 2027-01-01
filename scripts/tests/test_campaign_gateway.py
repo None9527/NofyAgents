@@ -11,7 +11,7 @@ import unittest
 import urllib.error
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from live_eval.campaign_gateway import AdmissionDenied, CampaignLedger, Gateway, GatewayHandler, parse_usage
+from live_eval.campaign_gateway import AdmissionDenied, CampaignLedger, Gateway, GatewayHandler, parse_usage, provider_retry_after
 
 
 class EndpointPolicyTest(unittest.TestCase):
@@ -224,6 +224,27 @@ class GatewayTest(unittest.TestCase):
         self.assertNotIn("upstream-test-secret", detail)
         self.assertIn("[redacted]", detail)
         self.assertIn("invalid", detail)
+
+    def test_retry_after_retained_without_arbitrary_headers(self):
+        class Reject:
+            def open(self,req,timeout):
+                raise urllib.error.HTTPError(req.full_url,429,"rate limited",
+                    {"Retry-After":"2","X-Private":"should-not-leak"},io.BytesIO(b"rate limited"))
+        self.gateway.opener=Reject()
+        conn=http.client.HTTPConnection("127.0.0.1",self.gateway.server_port,timeout=5)
+        try:
+            conn.request("POST","/v1/chat/completions",b'{"model":"model","stream":true}',
+                         {"Authorization":"Bearer loopback-test-token"})
+            resp=conn.getresponse()
+            self.assertEqual(resp.status,429)
+            self.assertEqual(resp.getheader("Retry-After"),"2")
+            self.assertIsNone(resp.getheader("X-Private"))
+            resp.read()
+        finally:
+            conn.close()
+        self.assertEqual(self.ledger.summary()["states"],{"rejected":1})
+        self.assertIsNone(provider_retry_after("2\r\nX-Malicious: x"))
+        self.assertEqual(provider_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"),"Wed, 21 Oct 2015 07:28:00 GMT")
 
     def test_rejection_is_settled_before_terminal_delivery(self):
         class Reject:

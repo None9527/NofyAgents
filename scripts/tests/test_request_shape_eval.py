@@ -41,14 +41,15 @@ class ShapeTest(unittest.TestCase):
             ledger=CampaignLedger(Path(d),"identity",3,30,observe_shape=True)
             with Gateway(("127.0.0.1",0),ledger,"https://provider.invalid/v1",
                          "model","upstream-key","operator-token") as gateway:
-                payload=(b'data: {"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5,"prompt_tokens_details":{"cached_tokens":1}}}\n\n'
+                payload=(b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\n'
+                         b'data: {"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5,"prompt_tokens_details":{"cached_tokens":1}}}\n\n'
                          b'data: {"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5,"prompt_tokens_details":{"cached_tokens":2}}}\n\n'
                          b'data: [DONE]\n\n')
                 gateway.opener=FakeOpener(payload)
                 server=threading.Thread(target=gateway.serve_forever,daemon=True)
                 server.start()
                 try:
-                    body=b'{"model":"model","stream":true,"messages":[{"role":"user","content":"sample"}]}'
+                    body=b'{"model":"model","stream":true,"temperature":0,"max_tokens":32768,"messages":[{"role":"user","content":"sample"}]}'
                     conn=http.client.HTTPConnection("127.0.0.1",gateway.server_port,timeout=5)
                     try:
                         conn.request("POST","/v1/chat/completions",body,{"Authorization":"Bearer operator-token"})
@@ -64,6 +65,8 @@ class ShapeTest(unittest.TestCase):
             self.assertEqual(row[:3],("completed",3,2))
             shape=json.loads(row[3])
             self.assertEqual(shape["wire_bytes"],len(body))
+            self.assertEqual(shape["wire_controls"],{"stream":True,"temperature":0,"max_tokens":32768})
+            self.assertEqual(shape["response"]["finish_reasons"],["length"])
             self.assertEqual(gateway.opener.calls[0][2],body)
             self.assertIsNone(shape["response"]["cached_input_tokens"])
             self.assertTrue(shape["response"]["cache_conflict"])

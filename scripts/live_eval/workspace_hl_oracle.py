@@ -9,7 +9,7 @@ Follows Nofy's C7 independent verification principles:
 - Held-out evaluation executes the candidate's compiled Python artifact at ZERO
   LLM calls and ZERO LLM tokens.
 - Supports both `IsolatedSubprocessOracle` (zero-binary, read-only chmod + clean
-  PGID teardown) and `NativeSandboxOracle` (real Nofy `eval.run` tree sandbox +
+  PGID teardown, trusted scripted fixtures only, NOT a security sandbox) and `NativeSandboxOracle` (real Nofy `eval.run` tree sandbox +
   read-only `eval.sqlite` archive lookup, reusing `project_convergence_probe` patterns).
 """
 from __future__ import annotations
@@ -109,8 +109,9 @@ def verify_source_integrity(
             mismatches.append("fixtures")
         else:
             for item in fixtures_dir.rglob("*"):
-                if item.is_symlink():
-                    mismatches.append(item.relative_to(root).as_posix())
+                rel = item.relative_to(root).as_posix()
+                if item.is_symlink() or (item.is_file() and rel not in expected_provenance):
+                    mismatches.append(rel)
     return {"ok": not mismatches, "mismatches": sorted(set(mismatches))}
 
 
@@ -674,28 +675,13 @@ class NativeSandboxOracle:
             self.close()
             raise
 
-    def verify(
-        self,
-        eval_id: str,
-        *,
-        candidate_files: dict[str, str],
-        hidden_files: dict[str, str],
-        train_files: dict[str, str],
-        wave: dict[str, Any],
-        prior_wave_bytes: int | None = None,
-    ) -> dict[str, Any]:
-        collision = set(candidate_files) & (set(hidden_files) | set(train_files))
-        if collision:
-            raise ValueError(f"candidate paths collide with immutable oracle fixtures: {sorted(collision)}")
-
-        t0 = time.monotonic()
-        staged_hidden = {**hidden_files, **candidate_files}
-        probe = build_blinded_probe_program(wave)
+    def _native_case(self, eval_id: str, files: dict[str, str], probe: str) -> tuple[dict[str, Any], dict[str, Any], Any, bool, str]:
+        """Use the same real verifier sandbox for every untrusted code execution."""
         case = {
             "id": eval_id,
             "tags": ["workspace-hl-independent-probe"],
             "input": "Return VERIFIED. No changes.",
-            "workspace": {"files": staged_hidden, "readonly_paths": sorted(staged_hidden)},
+            "workspace": {"files": files, "readonly_paths": sorted(files)},
             "assertions": {"expected_status": "completed"},
             "verifier": {
                 "program": "python3",
@@ -741,26 +727,63 @@ class NativeSandboxOracle:
             raise RuntimeError("native archive identity mismatch")
         verifier = receipt.get("verifier") or {}
 
-        # Run candidate workspace unit tests separately with ONLY public train_files
+        return verifier, projected, response, timeout, sha256_text(rows[0][0])
+
+    @staticmethod
+    def _native_complete(verifier: dict[str, Any], projected: dict[str, Any], timeout: bool) -> bool:
+        return (
+            not timeout
+            and projected.get("status") == "completed"
+            and verifier.get("exit_code") == 0
+            and projected.get("verifier", {}).get("isolation_unavailable") is False
+            and not verifier.get("tampered_paths")
+        )
+
+    def verify(
+        self,
+        eval_id: str,
+        *,
+        candidate_files: dict[str, str],
+        hidden_files: dict[str, str],
+        train_files: dict[str, str],
+        wave: dict[str, Any],
+        prior_wave_bytes: int | None = None,
+    ) -> dict[str, Any]:
+        collision = set(candidate_files) & (set(hidden_files) | set(train_files))
+        if collision:
+            raise ValueError(f"candidate paths collide with immutable oracle fixtures: {sorted(collision)}")
+
+        t0 = time.monotonic()
+        probe = build_blinded_probe_program(wave)
+        verifier, projected, response, timeout, archive_digest = self._native_case(
+            eval_id, {**hidden_files, **candidate_files}, probe
+        )
+
+        # Candidate tests are executable untrusted code too. Use a separate native
+        # process-tree verifier, with public training inputs only; never run them
+        # as the operator's UID outside isolation.
         self_tests_rc: int | None = 0
+        self_test_archive = None
         if wave.get("require_tests"):
             if any(p.startswith("tests/") and p.endswith(".py") for p in candidate_files):
-                st_tmp = Path(tempfile.mkdtemp(prefix=f"nofy-hl-st-{eval_id}-")).resolve()
-                os.chmod(st_tmp, 0o700)
-                st_dir = st_tmp / "ro"
-                try:
-                    st_dir.mkdir(mode=0o700)
-                    _stage_readonly_tree(st_dir, {**train_files, **candidate_files})
-                    self_tests_rc, _, _, st_to = _run_isolated_pgid(
-                        [sys.executable, "-B", "-E", "-s", "-m", "unittest", "discover", "-s", "tests"],
-                        cwd=st_dir,
-                        timeout_sec=30.0,
-                    )
-                    if st_to:
-                        self_tests_rc = None
-                finally:
-                    _remove_readonly_tree(st_dir)
-                    shutil.rmtree(st_tmp, ignore_errors=True)
+                test_probe = (
+                    "import json,subprocess,sys\n"
+                    "try:\n"
+                    "    p=subprocess.run([sys.executable,'-B','-E','-s','-m','unittest','discover','-s','tests'],"
+                    "stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30,check=False)\n"
+                    "    rc=p.returncode\n"
+                    "except (OSError,subprocess.TimeoutExpired):\n"
+                    "    rc=None\n"
+                    "print(json.dumps({'checks':{'self_tests_rc':rc}}))\n"
+                )
+                tests, test_projected, _, test_timeout, self_test_archive = self._native_case(
+                    eval_id + "-self-tests", {**train_files, **candidate_files}, test_probe
+                )
+                test_rc = (tests.get("checks") or {}).get("self_tests_rc")
+                self_tests_rc = (
+                    test_rc if self._native_complete(tests, test_projected, test_timeout)
+                    and type(test_rc) is int and test_rc >= 0 else None
+                )
             else:
                 self_tests_rc = 1
 
@@ -772,11 +795,7 @@ class NativeSandboxOracle:
             prior_wave_bytes=prior_wave_bytes,
         )
         complete = (
-            not timeout
-            and projected.get("status") == "completed"
-            and verifier.get("exit_code") == 0
-            and projected.get("verifier", {}).get("isolation_unavailable") is False
-            and not verifier.get("tampered_paths")
+            self._native_complete(verifier, projected, timeout)
             and observation["complete"]
         )
         return {
@@ -787,7 +806,8 @@ class NativeSandboxOracle:
             "actual": observation,
             "native_verdict": projected.get("passed"),
             "native_run": projected.get("run_id"),
-            "archive_sha256": sha256_text(rows[0][0]),
+            "archive_sha256": archive_digest,
+            "self_test_archive_sha256": self_test_archive,
             "probe_program_sha256": sha256_text(probe),
             "verifier_ms": int((time.monotonic() - t0) * 1000),
             "heldout_llm_calls": 0,
@@ -895,6 +915,7 @@ def assert_no_gold_leakage(
     for i, text in enumerate(prompts):
         surfaces.append((f"prompt[{i}]", text))
     for path, text in sorted(workspace_files.items()):
+        surfaces.append((f"workspace_path:{path}", path))
         surfaces.append((f"workspace:{path}", text))
     for i, fb in enumerate(feedback_payloads):
         surfaces.append((f"feedback[{i}]", canonical_json(fb)))

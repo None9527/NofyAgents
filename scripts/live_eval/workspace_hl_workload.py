@@ -15,6 +15,7 @@ from collections import defaultdict
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
+import random
 from typing import Any
 
 PROTOCOL_VERSION = "nofy.workspace-hl/v1"
@@ -759,6 +760,57 @@ def build_workload() -> dict[str, Any]:
             "cache-peer",
         ),
     }
+
+
+def build_final_holdout(workload: dict[str, Any], seed: str) -> dict[str, Any]:
+    """Fresh, same-domain transfer/retention set; never used for adaptive feedback.
+
+    The seed is committed in the private campaign manifest before any candidate
+    runs, and replayable only by the operator. This is not cross-domain transfer.
+    """
+    rng = random.Random(seed)
+    label = hashlib.sha256(seed.encode()).hexdigest()[:16]
+    services = [f"final-{label}-{i}" for i in range(4)]
+    a, b, c, d = services
+    base = rng.randrange(1730000000, 1780000000)
+    threshold = rng.randrange(225, 600)
+    events = [
+        _v2(base, 3, a, f"{label}-a1", "req", 500, f"{threshold + 1}ms"),
+        _kv(base, 1, a, f"{label}-a1", "req", 503, f"{threshold}ms"),
+        _jsonl(base+1, 1, a, f"{label}-a2", "req", 504, f"{threshold}ms"),
+        _v2(base+2, 1, b, f"{label}-b1", "req", 200, f"{threshold}ms"),
+        _kv(base+3, 1, b, f"{label}-b2", "req", 200, f"{threshold+1}ms"),
+        _jsonl(base+4, 1, c, f"{label}-c1", "auth_fail", 401, "1ms"),
+        _kv(base+5, 1, c, f"{label}-c2", "auth_fail", 403, "1ms"),
+        _v2(base+5, 1, d, f"{label}-d1", "req", 500, "1.5m"),
+        _jsonl(base+6, 1, d, f"{label}-d2", "req", 200, "0.001s"),
+        "malformed final observation",
+    ]
+    rng.shuffle(events)
+    logname, polname, batchname, badname = (f"sealed-{label}.{ext}" for ext in ("log","policy.json","batch.json","bad.json"))
+    log = "\n".join(events) + "\n"
+    policy = {
+        "latency_us": threshold * 1000, "min_spike_count": 2,
+        "error_bps": 5000, "min_errors": 2, "auth_burst_count": 2,
+        "maintenance_windows": {d: [[base+5, base+5]]},
+        "dependencies": {a:[b], b:[a]},
+    }
+    parsed, _ = reference_parse_text(log)
+    triage = reference_triage_text(log, policy)
+    files = {
+        logname: log, polname: canonical_json(policy),
+        batchname: canonical_json([["parse", logname], ["triage", logname, polname]]),
+        badname: canonical_json([["parse", logname], ["unknown-cmd", logname]]),
+    }
+    wave = {**workload["waves"][-1], "id": "final-blind-retention", "checks": [
+        _check(["parse",logname],category="final_parse",expected=parsed),
+        _check(["triage",logname,polname],category="final_triage",expected=triage),
+        _check(["replay",batchname],category="final_replay",expected={"results":[parsed,triage]}),
+        _check(["replay",badname],category="final_negative",invalid=True),
+    ]}
+    return {"files": files, "services": services, "wave": wave,
+            "provenance": {name: sha256_text(text) for name,text in files.items()}}
+
 
 
 def train_files_for_wave(workload: dict[str, Any], wave_id: str) -> dict[str, str]:

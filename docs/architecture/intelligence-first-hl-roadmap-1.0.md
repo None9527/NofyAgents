@@ -415,3 +415,34 @@ flowchart LR
 | **G5-A：Phase 3 `main-agent@0.3.23` 实模降税与质量门控** | 运营方授权的实模对照（`/home/none/.config/nofy/tier-b-live-20261231` 及 `compaction-continuity-v2`） | 1. 42/80 物理请求 1:1 对账 0 unknown/uncovered；2. 真实首包 Wire `-24.92%`（`-5,855 B`）/ 首轮输入 token `-23.24%`（`-1,465`）vs 匹配 `0.3.22`；3. dialogue 4/4、organization 6/6、compaction-continuity-v2 4/4、async-shell-cancel 1/1（0 schema 错误），0 泄露 0 孤儿 | **PASS**（`#42` + `#45`） |
 | **G5-B：Phase 3/4 Workspace-Native HL 实模三波次演进门控** | 运营方授权单次对照运行：v1（`/home/none/.config/nofy/workspace-hl-live-20261231`）与修复 Defect A+B 后的 v2（`/home/none/.config/nofy/workspace-hl-live-v2-20270101`） | 需完成 Wave 1/2/3 实模闭环且隐藏测试集 0-token 通过；v1（5/180 结清 0 unknown）暴露 Defect A/B，修复后 v2（3/180 结清 0 unknown，`11/11` 校准零 token，`zero_gold_leakage=true`，0 孤儿）消除夹具与规格歧义并将 Wave 1 停机精准隔离至 `DeepSeek-V4.1-Flash-1214` 贪婪解码推理/重复塌陷，由 `model_semantic_stalled` 保护停机，Waves 2–3 实模未触达 | **HALTED / MODEL-STALL ISOLATED**（v1 `#43`/`#45` & v2 `#52`/`#53` 诚实留档；Waves 2–3 实模未触达） |
 | **G5-C：远端三平台/三数据库 CI 与人工视觉走查** | 基于 `feat/intelligence-first-hl-20270101` 人工确认推送 GitHub CI + 人工浏览器打开 `nofyd dev-proxy` 走查 | 1. Linux / Windows / macOS 与真实 SQLite / PostgreSQL / MySQL 契约 CI 全部实跑通过（不以 ignored 充当 pass）；2. 真实浏览器确认焦点/余光/背景与离线切换视觉体验 | **PENDING**（待人工推送 CI 与浏览器走查） |
+
+---
+
+## 10. HL 收口复核：分离网关、模型、评测和 Runtime（2027-01-01）
+
+本节补充前述 Phase 1–4 的历史记录，不覆写任何 v1/v2 原始账本。基线候选 `a6396c23` 已完成远端 17/17 CI（Linux 1958、Windows 1833、macOS 1875 项零失败；SQLite/PostgreSQL/MySQL 实库验证通过）。下述收口仅修改 Python 评测工具与测试，不修改 Rust 内核、Main Agent 预设或者已有发布版本。此前人工浏览器视觉验收仍独立待办。
+
+### 可证据化的归因边界
+
+| 观察 | 归因 | 行为 |
+| --- | --- | --- |
+| 完整 HTTP 200、已结清用量、明确 `length`，Runtime 所有记账对账一致，原生 `model_semantic_stalled` | 模型语义/输出停滞；不能仅凭重复文本断言 temperature 是根因 | 保留实际完成的物理请求；换策略或经确认有效的模型/控制参数再比较 |
+| HTTP 429 或其他确定的 4xx 拒绝 | 上游 HTTP 拒绝；429 是限流，400 仍可能为请求契约、401/403 为凭据或权限，不能全部泛称波动 | 保留拒绝回执和经过校验的 Retry-After；既有 Runtime 决定是否/何时重试 |
+| HTTP 5xx、流缺失终态、缺失 usage 或下游交付不完整 | 传输/用量/交付未确认；不能据此自动判定内核故障 | 既有保守不重放边界，必要时保留未决状态供核对 |
+| 已完整结清的独立网关记录与 Runtime 记账/物理派发不匹配，且无下游中断证据 | Runtime/观察边界不一致，需用确定性复现定位；尚非已证明的内核 Bug | 单独建立回归，不通过增加 API 重试次数掩盖 |
+| 观察器截止、候选业务失败、裁判不完整、隔离/泄漏/清理门禁不满足 | 分别归类为观察器、候选质量或评测基础设施问题 | 不改变内核语义；不得记为成功 |
+
+对历史 v1/v2 的独立只读 SQL 复核：分别 5/5、3/3 HTTP 200 完整结清，均有连续 2 次 32768 输出 tokens 触顶；两次均 0 个候选进入评分。没有 HTTP 拒绝或 unknown 用量证据。两轮夹具及规格发生变化，未做受控采样对照。因此历史证据支持 **已结清的语义停滞**，不支持将贪婪解码或某个采样参数断定为唯一原因。
+
+新网关记录只允许白名单标量 wire controls、finish reasons、Retry-After 与独立物理请求状态；这些是实际发送/观察到的线缆证据，并非供应商实际执行采样参数的证明。不保存提示、思维链、凭据或私有服务地址。真实模型转测前需确认当前 API 路由实际支持并应用指定控制，未知则保持 unknown，不做无意义的付费 temperature 单变量试验。
+
+### 裁判闭环收口
+
+- NativeSandboxOracle 的候选自编单测也通过原有原生只读进程树 verifier 在独立仅含公开训练夹具的工作区运行；不再由宿主直接启动候选代码。零二进制 subprocess 路径只用于可信确定性参考/脚本夹具，不是生产安全沙箱。
+- 运行器将校准、完整网关回执、裁判期间真实外部模型调用/用量为零、金标泄漏审计、清理证据、独立最终盲测一并作为最终 ok 门控。缺失证据不等于零，未通过前一波不继续下一波；未确认的账本不回写、不盲重试。
+- 原有三波次隐藏检查属于可反馈的开发验证集。最终冻结候选后，单独以预先生成的私有可重放 seed 派生不同文件、服务、事件及阈值的同域留出集（解析/综合 triage/批处理/无效请求四项），通过独立裁判进行零外部模型调用评分；任何最终盲测结果都不回灌给候选。该小规模同域验证不等同于跨领域迁移或 scaling law。
+- 真实 nofyd 本地故障注入覆盖连续两次 length（结清、零工具执行、model_semantic_stalled）、429 已知拒绝、503 未确认结果；无付费调用。候选自测隔离负样例确认实际 verifier 不能读取宿主临时标记。保留旧轨迹，不以离线回路代替真实模型成功。
+
+**验收口径**：本轮收口是工程/裁判/归因正确性，不是证明 HL 自主学习成功。下一步基于独立实验版本，在 API 有效控制已确认时验证真实模型首次有效工具调用、首次冻结候选和最终盲测成绩；外部 API 波动和未知结算单独归档，只有可复现的 Runtime 不变量违例才进入内核修复。
+
+本轮本地最终门控：Python 全量 249 项运行，245 通过 / 0 失败 / 4 显式跳过（174.963 s）。初次回归发现旧测试先将 Wave 2 夹具落盘、再用 Wave 1 清单请求通过，违反新清单门禁；改为 Wave 1 原地通过、Wave 2 原地通过以及错用 Wave 1 清单拒绝三项断言后，全量通过。另有旧 Python SQLite 连接 ResourceWarning，未声称无警告。Rust 源码零差异；未重新请求付费模型或声明新候选已通过远端 CI。
