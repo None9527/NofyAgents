@@ -121,6 +121,7 @@ async fn cli_with_toolset(url: &str, args: &[&str], toolset: Option<&str>) -> (i
     cmd.env("NOFY_ACCESS_TOKEN", ADMIN)
         .env_remove("NOFY_CONFIG")
         .env_remove("NOFY_PROFILE")
+        .env_remove("NOFY_TOOLSET")
         .args([
             "--endpoint",
             url,
@@ -169,6 +170,7 @@ async fn connect_stdio_mcp(
         .env("NOFY_ACCESS_TOKEN", ADMIN)
         .env_remove("NOFY_CONFIG")
         .env_remove("NOFY_PROFILE")
+        .env_remove("NOFY_TOOLSET")
         .args([
             "mcp",
             "--config",
@@ -736,4 +738,69 @@ async fn package_repo_init_publish_inspect_and_admin_flow() {
     )
     .await;
     assert_eq!(gc["status"], "ok");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nofy_toolset_env_and_hidden_command_hints_work_end_to_end() {
+    // 1. Invoking a build subcommand under default `--toolset run` emits a clear toolset hint.
+    let hidden = tokio::process::Command::new(env!("CARGO_BIN_EXE_nofy"))
+        .env_remove("NOFY_TOOLSET")
+        .args(["project", "list"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!hidden.status.success());
+    let stderr = String::from_utf8_lossy(&hidden.stderr);
+    assert!(
+        stderr.contains("--toolset build") && stderr.contains("NOFY_TOOLSET=build"),
+        "expected actionable toolset hint, got: {stderr}"
+    );
+
+    // 2. Setting `NOFY_TOOLSET=build` unlocks build commands offline without passing `--toolset`.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("client.toml");
+    std::fs::write(&cfg_path, "[profiles.local]\n").unwrap();
+    let pkg_dir = dir.path().join("env-pkg");
+    let unlocked = tokio::process::Command::new(env!("CARGO_BIN_EXE_nofy"))
+        .env("NOFY_TOOLSET", "build")
+        .env_remove("NOFY_CONFIG")
+        .env_remove("NOFY_PROFILE")
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "package",
+            "init",
+            "env-demo",
+            "--offline",
+            "--kind",
+            "prompt",
+            "--directory",
+            pkg_dir.to_str().unwrap(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        unlocked.status.success(),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&unlocked.stdout),
+        String::from_utf8_lossy(&unlocked.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&unlocked.stdout).unwrap();
+    assert_eq!(parsed["status"], "ok");
+    assert_eq!(parsed["data"]["package"]["name"], "env-demo");
+
+    // 3. Explicit CLI `--toolset` takes precedence over `NOFY_TOOLSET`.
+    let overridden = tokio::process::Command::new(env!("CARGO_BIN_EXE_nofy"))
+        .env("NOFY_TOOLSET", "full")
+        .args(["--toolset", "run", "project", "list"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!overridden.status.success());
+    let override_stderr = String::from_utf8_lossy(&overridden.stderr);
+    assert!(
+        override_stderr.contains("--toolset build"),
+        "{override_stderr}"
+    );
 }

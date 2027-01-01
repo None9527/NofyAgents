@@ -291,7 +291,7 @@ pub fn cli(mask: ToolsetMask) -> Command {
         .after_help(if mask == ToolsetMask::FULL {
             crate::output::root_help()
         } else {
-            "Pass --toolset <run|build|eval|ops|full> (or comma combinations like run,build) for additional commands. `nofy describe` lists visible operations.".into()
+            "Pass --toolset <run|build|eval|ops|full> (or set NOFY_TOOLSET, or comma combinations like run,build) for additional commands. `nofy describe` lists visible operations.".into()
         })
         .arg(
             Arg::new("toolset")
@@ -299,7 +299,7 @@ pub fn cli(mask: ToolsetMask) -> Command {
                 .global(true)
                 .value_parser(clap::value_parser!(ToolsetMask))
                 .default_value("run")
-                .help("Capability mask: run, build, eval, ops, full, or comma-separated subset"),
+                .help("Capability mask: run, build, eval, ops, full, or comma-separated subset [default: $NOFY_TOOLSET, then run]"),
         );
 
     for key in [
@@ -485,6 +485,145 @@ pub fn selected<'a>(matches: &'a clap::ArgMatches) -> (String, &'a clap::ArgMatc
     }
 }
 
+fn toolset_for_bit(bit: u8) -> Option<ToolsetMask> {
+    [
+        ToolsetMask::RUN,
+        ToolsetMask::BUILD,
+        ToolsetMask::EVAL,
+        ToolsetMask::OPS,
+    ]
+    .into_iter()
+    .find(|candidate| candidate.allows_bit(bit))
+}
+
+fn format_toolset_hint(needed: ToolsetMask) -> String {
+    let name = needed.canonical_name();
+    if needed == ToolsetMask::FULL {
+        "re-run with `--toolset full` or set `NOFY_TOOLSET=full`".to_owned()
+    } else {
+        format!(
+            "re-run with `--toolset {name}` (or `--toolset full`), or set `NOFY_TOOLSET={name}` (or `NOFY_TOOLSET=full`)"
+        )
+    }
+}
+
+fn extract_leading_command_tokens(args: &[std::ffi::OsString]) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut iter = args.iter().skip(1);
+    while let Some(raw) = iter.next() {
+        let Some(arg) = raw.to_str() else {
+            break;
+        };
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg,
+            "--toolset"
+                | "--endpoint"
+                | "--token-env"
+                | "--token-file"
+                | "--config"
+                | "--profile"
+                | "--format"
+                | "--output"
+                | "--timeout"
+                | "--input"
+                | "--executable"
+        ) {
+            let _ = iter.next();
+            continue;
+        }
+        if arg.starts_with('-') {
+            if matches!(arg, "-h" | "--help" | "-V" | "--version") && tokens.is_empty() {
+                return Vec::new();
+            }
+            continue;
+        }
+        tokens.push(arg.to_owned());
+        if tokens.len() == 2 {
+            break;
+        }
+    }
+    tokens
+}
+
+/// If `args` targets a valid `nofy` command or command group that is hidden
+/// under `active`, return a targeted hint naming the required `--toolset` and
+/// `NOFY_TOOLSET` values.
+pub fn hidden_command_hint(active: ToolsetMask, args: &[std::ffi::OsString]) -> Option<String> {
+    if active == ToolsetMask::FULL {
+        return None;
+    }
+    let tokens = extract_leading_command_tokens(args);
+    let first = tokens.first()?;
+    let active_view = OperationView::sdk(active);
+    let full_ops: Vec<_> = OperationView::sdk(ToolsetMask::FULL).operations().collect();
+
+    let (attempted, matched): (String, Vec<&'static OperationSpec>) =
+        if let Some(second) = tokens.get(1) {
+            let pair = format!("{first} {second}");
+            let exact: Vec<_> = full_ops
+                .iter()
+                .copied()
+                .filter(|spec| spec.cli_path == pair)
+                .collect();
+            if !exact.is_empty() {
+                (pair, exact)
+            } else {
+                let prefix = format!("{first} ");
+                let group: Vec<_> = full_ops
+                    .iter()
+                    .copied()
+                    .filter(|spec| spec.cli_path == first || spec.cli_path.starts_with(&prefix))
+                    .collect();
+                (first.clone(), group)
+            }
+        } else {
+            let prefix = format!("{first} ");
+            let group: Vec<_> = full_ops
+                .iter()
+                .copied()
+                .filter(|spec| spec.cli_path == first || spec.cli_path.starts_with(&prefix))
+                .collect();
+            (first.clone(), group)
+        };
+
+    if matched.is_empty() || matched.iter().any(|spec| active_view.allows(spec)) {
+        return None;
+    }
+
+    let mut needed: Option<ToolsetMask> = None;
+    for spec in matched {
+        if let Some(bit_mask) = toolset_for_bit(spec.capability_bit) {
+            needed = Some(match needed {
+                Some(current) => current.union(bit_mask),
+                None => bit_mask,
+            });
+        }
+    }
+    let needed = needed.unwrap_or(ToolsetMask::FULL);
+    Some(format!(
+        "command `{attempted}` is hidden in the `{}` toolset; {}",
+        active.canonical_name(),
+        format_toolset_hint(needed)
+    ))
+}
+
+/// If `operation` exists in `ToolsetMask::FULL` but is hidden under `active`,
+/// return a short hint for `nofy call <op>`.
+pub fn operation_toolset_hint(active: ToolsetMask, operation: &str) -> Option<String> {
+    let active_view = OperationView::sdk(active);
+    let spec = OperationView::sdk(ToolsetMask::FULL)
+        .operations()
+        .find(|spec| spec.operation == operation)?;
+    if active_view.allows(spec) {
+        return None;
+    }
+    let needed = toolset_for_bit(spec.capability_bit).unwrap_or(ToolsetMask::FULL);
+    Some(format_toolset_hint(needed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,6 +724,48 @@ mod tests {
         assert_eq!(
             leaf.get_one::<String>("version").map(String::as_str),
             Some("1.0.0")
+        );
+    }
+
+    #[test]
+    fn hidden_command_hint_names_required_toolset_and_env_var() {
+        let os = |items: &[&str]| -> Vec<std::ffi::OsString> {
+            items.iter().map(std::ffi::OsString::from).collect()
+        };
+
+        let project_hint =
+            hidden_command_hint(ToolsetMask::RUN, &os(&["nofy", "project", "list"])).unwrap();
+        assert!(project_hint.contains("`project list`"), "{project_hint}");
+        assert!(project_hint.contains("--toolset build"), "{project_hint}");
+        assert!(
+            project_hint.contains("NOFY_TOOLSET=build"),
+            "{project_hint}"
+        );
+        assert!(project_hint.contains("NOFY_TOOLSET=full"), "{project_hint}");
+
+        let release_hint = hidden_command_hint(
+            ToolsetMask::RUN,
+            &os(&["nofy", "--format", "text", "release", "check"]),
+        )
+        .unwrap();
+        assert!(release_hint.contains("--toolset build"), "{release_hint}");
+
+        let eval_hint =
+            hidden_command_hint(ToolsetMask::RUN, &os(&["nofy", "eval", "run"])).unwrap();
+        assert!(eval_hint.contains("--toolset eval"), "{eval_hint}");
+
+        let pkg_admin_hint =
+            hidden_command_hint(ToolsetMask::BUILD, &os(&["nofy", "package", "admin"])).unwrap();
+        assert!(pkg_admin_hint.contains("--toolset ops"), "{pkg_admin_hint}");
+
+        // Visible commands and unknown typos return None so normal clap diagnostics apply.
+        assert!(hidden_command_hint(ToolsetMask::RUN, &os(&["nofy", "session", "list"])).is_none());
+        assert!(
+            hidden_command_hint(ToolsetMask::RUN, &os(&["nofy", "session", "bogus"])).is_none()
+        );
+        assert!(hidden_command_hint(ToolsetMask::RUN, &os(&["nofy", "does-not-exist"])).is_none());
+        assert!(
+            hidden_command_hint(ToolsetMask::FULL, &os(&["nofy", "project", "list"])).is_none()
         );
     }
 }

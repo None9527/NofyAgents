@@ -37,10 +37,14 @@ fn main() {
     std::process::exit(code);
 }
 
-fn parse_toolset_prepass(args: &[std::ffi::OsString]) -> (ToolsetMask, bool) {
+fn parse_toolset_prepass_with(
+    args: &[std::ffi::OsString],
+    env_toolset: Option<&str>,
+) -> std::result::Result<(ToolsetMask, bool), String> {
     let mut flags = args.iter().skip(1);
     let mut toolset = ToolsetMask::default();
     let mut explicit = false;
+    let mut cli_provided = false;
     while let Some(arg) = flags.next() {
         if arg == "--" {
             break;
@@ -52,24 +56,53 @@ fn parse_toolset_prepass(args: &[std::ffi::OsString]) -> (ToolsetMask, bool) {
                 .and_then(|value| value.strip_prefix("--toolset="))
         };
         if let Some(name) = raw {
-            match ToolsetMask::parse(name) {
-                Ok(mask) => {
-                    toolset = mask;
-                    explicit = true;
-                }
-                Err(error) => command::cli(toolset)
-                    .error(clap::error::ErrorKind::InvalidValue, format!("{error}"))
-                    .exit(),
-            }
+            toolset = ToolsetMask::parse(name).map_err(|error| error.to_string())?;
+            explicit = true;
+            cli_provided = true;
         }
     }
-    (toolset, explicit)
+    if !cli_provided
+        && let Some(raw_env) = env_toolset.map(str::trim).filter(|value| !value.is_empty())
+    {
+        toolset = ToolsetMask::parse(raw_env)
+            .map_err(|error| format!("invalid NOFY_TOOLSET=`{raw_env}`: {error}"))?;
+        explicit = true;
+    }
+    Ok((toolset, explicit))
+}
+
+fn parse_toolset_prepass(args: &[std::ffi::OsString]) -> (ToolsetMask, bool) {
+    let env_toolset = std::env::var("NOFY_TOOLSET").ok();
+    match parse_toolset_prepass_with(args, env_toolset.as_deref()) {
+        Ok(parsed) => parsed,
+        Err(message) => command::cli(ToolsetMask::default())
+            .error(clap::error::ErrorKind::InvalidValue, message)
+            .exit(),
+    }
+}
+
+fn parse_cli_matches(args: &[std::ffi::OsString], toolset: ToolsetMask) -> clap::ArgMatches {
+    match command::cli(toolset).try_get_matches_from(args) {
+        Ok(matches) => matches,
+        Err(error) => {
+            if matches!(
+                error.kind(),
+                clap::error::ErrorKind::InvalidSubcommand | clap::error::ErrorKind::UnknownArgument
+            ) && let Some(hint) = command::hidden_command_hint(toolset, args)
+            {
+                command::cli(toolset)
+                    .error(clap::error::ErrorKind::InvalidSubcommand, hint)
+                    .exit();
+            }
+            error.exit()
+        }
+    }
 }
 
 async fn async_main() -> i32 {
     let args: Vec<_> = std::env::args_os().collect();
     let (toolset, explicit_toolset) = parse_toolset_prepass(&args);
-    let matches = command::cli(toolset).get_matches_from(args);
+    let matches = parse_cli_matches(&args, toolset);
     let (op, leaf) = command::selected(&matches);
     let is_mcp = op == "mcp.serve";
     let result = run(&op, leaf, toolset, explicit_toolset).await;
@@ -300,7 +333,14 @@ async fn run(
     }
 
     // 6. Standard protocol operations (all 43 SDK operations, including CLI-only credential ops).
-    let spec = engine.require_operation(op)?;
+    let spec = engine.require_operation(op).map_err(|mut error| {
+        if error.code == "unsupported_operation"
+            && let Some(hint) = command::operation_toolset_hint(toolset, op)
+        {
+            error.message = format!("{} ({hint})", error.message);
+        }
+        error
+    })?;
     let wait_flag = m.try_get_one::<bool>("wait").ok().flatten() == Some(&true);
     if wait_flag && !matches!(op, "run.start" | "session.send" | "session.branch") {
         return Err(Error::new(
@@ -451,5 +491,46 @@ mod tests {
         assert!(metrics["build"]["bytes"].as_u64().unwrap() <= 24 * 1024);
         assert!(metrics["full"]["tools"].as_u64().unwrap() <= 42);
         assert!(metrics["full"]["bytes"].as_u64().unwrap() <= 48 * 1024);
+    }
+
+    #[test]
+    fn toolset_prepass_respects_env_and_cli_override() {
+        let os = |items: &[&str]| -> Vec<std::ffi::OsString> {
+            items.iter().map(std::ffi::OsString::from).collect()
+        };
+
+        assert_eq!(
+            parse_toolset_prepass_with(&os(&["nofy", "describe"]), None).unwrap(),
+            (ToolsetMask::RUN, false)
+        );
+        assert_eq!(
+            parse_toolset_prepass_with(&os(&["nofy", "describe"]), Some("")).unwrap(),
+            (ToolsetMask::RUN, false)
+        );
+        assert_eq!(
+            parse_toolset_prepass_with(&os(&["nofy", "project", "list"]), Some("build")).unwrap(),
+            (ToolsetMask::BUILD, true)
+        );
+        assert_eq!(
+            parse_toolset_prepass_with(&os(&["nofy", "describe"]), Some("run,build")).unwrap(),
+            (ToolsetMask::RUN.union(ToolsetMask::BUILD), true)
+        );
+        assert_eq!(
+            parse_toolset_prepass_with(
+                &os(&["nofy", "--toolset", "eval", "eval", "list"]),
+                Some("build")
+            )
+            .unwrap(),
+            (ToolsetMask::EVAL, true)
+        );
+        // Invalid env var is ignored when CLI explicitly supplies --toolset.
+        assert_eq!(
+            parse_toolset_prepass_with(&os(&["nofy", "--toolset=full", "describe"]), Some("bogus"))
+                .unwrap(),
+            (ToolsetMask::FULL, true)
+        );
+        let err =
+            parse_toolset_prepass_with(&os(&["nofy", "describe"]), Some("bogus")).unwrap_err();
+        assert!(err.contains("NOFY_TOOLSET"), "{err}");
     }
 }

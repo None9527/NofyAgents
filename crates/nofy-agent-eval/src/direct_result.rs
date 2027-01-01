@@ -18,6 +18,15 @@ fn digest(value: &str) -> String {
     format!("{:x}", Sha256::digest(value.as_bytes()))
 }
 
+pub(crate) fn native_direct_result_contract_identity(
+    factory: &str,
+    config: &Value,
+) -> Result<String> {
+    let encoded =
+        serde_json::to_string(&(factory, config)).map_err(|e| EvalError::Invalid(e.to_string()))?;
+    Ok(format!("verified-native-json-v1:{}", digest(&encoded)))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IndependentVerifierBinding {
@@ -98,38 +107,83 @@ impl DirectResultRequirement {
             .iter()
             .filter(|m| m.reference == binding.module);
         let module = modules.next().ok_or_else(wrong)?;
-        if modules.next().is_some()
-            || module.factory != "tool.rhai.verified"
-            || module
-                .config
-                .pointer("/contract/name")
-                .and_then(Value::as_str)
-                != Some(&self.tool)
-            || module
-                .config
-                .get("result_delivery")
-                .and_then(Value::as_str)
-                .unwrap_or("direct")
-                != "direct"
-        {
+        if modules.next().is_some() {
             return Err(wrong());
         }
-        let source = module
-            .config
-            .get("verify_source")
-            .and_then(Value::as_str)
-            .ok_or_else(wrong)?;
-        let source_digest = nofy_agent_runtime::system::content_digest(&source)
-            .map_err(|e| EvalError::Invalid(e.to_string()))?;
-        let effective = format!(
-            "verified-rhai-json-v1:{}",
-            digest(
-                &serde_json::to_string(&module.config)
-                    .map_err(|e| EvalError::Invalid(e.to_string()))?
-            )
-        );
-        if source_digest != binding.source_sha256 || effective != self.contract_identity {
-            return Err(wrong());
+        match module.factory.as_str() {
+            "tool.rhai.verified" => {
+                if module
+                    .config
+                    .pointer("/contract/name")
+                    .and_then(Value::as_str)
+                    != Some(&self.tool)
+                    || module
+                        .config
+                        .get("result_delivery")
+                        .and_then(Value::as_str)
+                        .unwrap_or("direct")
+                        != "direct"
+                {
+                    return Err(wrong());
+                }
+                let source = module
+                    .config
+                    .get("verify_source")
+                    .and_then(Value::as_str)
+                    .ok_or_else(wrong)?;
+                let source_digest = nofy_agent_runtime::system::content_digest(&source)
+                    .map_err(|e| EvalError::Invalid(e.to_string()))?;
+                let effective = format!(
+                    "verified-rhai-json-v1:{}",
+                    digest(
+                        &serde_json::to_string(&module.config)
+                            .map_err(|e| EvalError::Invalid(e.to_string()))?
+                    )
+                );
+                if source_digest != binding.source_sha256 || effective != self.contract_identity {
+                    return Err(wrong());
+                }
+            }
+            // Plain unverified Rhai tools can never satisfy independent verifier binding.
+            "tool.rhai" => return Err(wrong()),
+            native_factory => {
+                // Native / process direct-result verifiers must opt into `result_delivery: "direct"`
+                // explicitly, bind the tool name, and carry a cryptographically pinned verifier spec.
+                let tool_name = module
+                    .config
+                    .pointer("/contract/name")
+                    .or_else(|| module.config.get("tool"))
+                    .and_then(Value::as_str);
+                if tool_name != Some(&self.tool)
+                    || module.config.get("result_delivery").and_then(Value::as_str)
+                        != Some("direct")
+                {
+                    return Err(wrong());
+                }
+                let source_digest = if let Some(verifier) = module
+                    .config
+                    .get("verifier")
+                    .filter(|value| !value.is_null())
+                {
+                    nofy_agent_runtime::system::content_digest(verifier)
+                        .map_err(|e| EvalError::Invalid(e.to_string()))?
+                } else if let Some(source) = module
+                    .config
+                    .get("verify_source")
+                    .and_then(Value::as_str)
+                    .filter(|source| !source.is_empty())
+                {
+                    nofy_agent_runtime::system::content_digest(&source)
+                        .map_err(|e| EvalError::Invalid(e.to_string()))?
+                } else {
+                    return Err(wrong());
+                };
+                let effective =
+                    native_direct_result_contract_identity(native_factory, &module.config)?;
+                if source_digest != binding.source_sha256 || effective != self.contract_identity {
+                    return Err(wrong());
+                }
+            }
         }
         Ok(())
     }
@@ -480,6 +534,243 @@ mod tests {
             make(false, true, false)
                 .finish("root", "root-digest", &wrong)
                 .is_none()
+        );
+    }
+
+    fn fixture_bundle(
+        module_ref: nofy_agent_runtime::registry::ModuleRef,
+        factory: &str,
+        config: Value,
+        attach_to_agent: bool,
+    ) -> nofy_agent_runtime::system::SystemBundle {
+        use nofy_agent_runtime::system::{SystemBundle, SystemDocument, SystemLock};
+        use std::collections::BTreeMap;
+
+        let tool_packs = if attach_to_agent {
+            json!([module_ref])
+        } else {
+            json!([])
+        };
+        let document: SystemDocument = serde_json::from_value(json!({
+            "schema_version": 1,
+            "name": "fixture",
+            "modules": [{
+                "reference": module_ref,
+                "factory": factory,
+                "config": config,
+                "dependencies": {}
+            }],
+            "programs": {
+                "agent": {
+                    "kind": "agent",
+                    "definition": {
+                        "schema_version": 2,
+                        "name": "agent",
+                        "model": {"id": "model", "version": "v1"},
+                        "prompt": {"id": "prompt", "version": "v1"},
+                        "tool_packs": tool_packs
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        SystemBundle {
+            schema_version: 1,
+            document,
+            lock: SystemLock {
+                schema_version: 1,
+                protocol: "nofy.system/v1".into(),
+                modules: vec![],
+                programs: BTreeMap::new(),
+            },
+            digest: String::new(),
+        }
+    }
+
+    #[test]
+    fn validate_bundle_supports_legacy_rhai_and_native_direct_verifiers_fail_closed() {
+        use nofy_agent_runtime::registry::ModuleRef;
+        use nofy_agent_runtime::system::content_digest;
+
+        let module_ref = ModuleRef {
+            id: "calc".into(),
+            version: "v1".into(),
+        };
+
+        // 1. Legacy `tool.rhai.verified` preserves exact `verified-rhai-json-v1:*` verification.
+        let verify_source = "output.answer == args.x * 2";
+        let rhai_cfg = json!({
+            "contract": { "name": "calculate" },
+            "source": "#{answer: args.x * 2}",
+            "verify_source": verify_source,
+        });
+        let rhai_identity = format!(
+            "verified-rhai-json-v1:{}",
+            digest(&serde_json::to_string(&rhai_cfg).unwrap())
+        );
+        let rhai_req = DirectResultRequirement {
+            tool: "calculate".into(),
+            contract_identity: rhai_identity,
+            eligible_tag: "eligible".into(),
+            bypass_tag: "bypass".into(),
+            independent_verifier: Some(IndependentVerifierBinding {
+                module: module_ref.clone(),
+                source_sha256: content_digest(&verify_source).unwrap(),
+            }),
+        };
+        rhai_req.validate().unwrap();
+        let rhai_bundle = fixture_bundle(
+            module_ref.clone(),
+            "tool.rhai.verified",
+            rhai_cfg.clone(),
+            true,
+        );
+        rhai_req
+            .validate_bundle(&rhai_bundle, "agent", true)
+            .unwrap();
+
+        // Tampered verify_source or observe delivery or unattached module must fail closed.
+        let mut tampered_rhai = rhai_cfg.clone();
+        tampered_rhai["verify_source"] = json!("true");
+        assert!(
+            rhai_req
+                .validate_bundle(
+                    &fixture_bundle(
+                        module_ref.clone(),
+                        "tool.rhai.verified",
+                        tampered_rhai,
+                        true
+                    ),
+                    "agent",
+                    true
+                )
+                .is_err()
+        );
+        let mut observe_rhai = rhai_cfg.clone();
+        observe_rhai["result_delivery"] = json!("observe");
+        assert!(
+            rhai_req
+                .validate_bundle(
+                    &fixture_bundle(module_ref.clone(), "tool.rhai.verified", observe_rhai, true),
+                    "agent",
+                    true
+                )
+                .is_err()
+        );
+        assert!(
+            rhai_req
+                .validate_bundle(
+                    &fixture_bundle(module_ref.clone(), "tool.rhai.verified", rhai_cfg, false),
+                    "agent",
+                    true
+                )
+                .is_err()
+        );
+
+        // 2. Native direct-result verifier binds factory + config + canonical verifier digest.
+        let native_verifier = json!({
+            "kind": "process_verifier_v1",
+            "program": "verify-calc",
+            "args": ["--strict"]
+        });
+        let native_cfg = json!({
+            "contract": { "name": "calculate" },
+            "result_delivery": "direct",
+            "verifier": native_verifier,
+        });
+        let native_identity =
+            native_direct_result_contract_identity("tool.native.verified", &native_cfg).unwrap();
+        let native_req = DirectResultRequirement {
+            tool: "calculate".into(),
+            contract_identity: native_identity,
+            eligible_tag: "eligible".into(),
+            bypass_tag: "bypass".into(),
+            independent_verifier: Some(IndependentVerifierBinding {
+                module: module_ref.clone(),
+                source_sha256: content_digest(&native_verifier).unwrap(),
+            }),
+        };
+        native_req.validate().unwrap();
+        let native_bundle = fixture_bundle(
+            module_ref.clone(),
+            "tool.native.verified",
+            native_cfg.clone(),
+            true,
+        );
+        native_req
+            .validate_bundle(&native_bundle, "agent", true)
+            .unwrap();
+
+        // Cross-factory replay must fail closed because factory is bound in contract_identity.
+        assert!(
+            native_req
+                .validate_bundle(
+                    &fixture_bundle(
+                        module_ref.clone(),
+                        "tool.other.verified",
+                        native_cfg.clone(),
+                        true
+                    ),
+                    "agent",
+                    true
+                )
+                .is_err()
+        );
+        // Plain unverified `tool.rhai` must always be rejected even with matching config fields.
+        let unverified_rhai_identity =
+            native_direct_result_contract_identity("tool.rhai", &native_cfg).unwrap();
+        let unverified_req = DirectResultRequirement {
+            contract_identity: unverified_rhai_identity,
+            ..native_req.clone()
+        };
+        assert!(
+            unverified_req
+                .validate_bundle(
+                    &fixture_bundle(module_ref.clone(), "tool.rhai", native_cfg.clone(), true),
+                    "agent",
+                    true
+                )
+                .is_err()
+        );
+        // Omitting explicit `result_delivery: "direct"` on native verifier must fail closed.
+        let mut missing_delivery = native_cfg.clone();
+        missing_delivery
+            .as_object_mut()
+            .unwrap()
+            .remove("result_delivery");
+        let missing_delivery_req = DirectResultRequirement {
+            contract_identity: native_direct_result_contract_identity(
+                "tool.native.verified",
+                &missing_delivery,
+            )
+            .unwrap(),
+            ..native_req.clone()
+        };
+        assert!(
+            missing_delivery_req
+                .validate_bundle(
+                    &fixture_bundle(
+                        module_ref.clone(),
+                        "tool.native.verified",
+                        missing_delivery,
+                        true
+                    ),
+                    "agent",
+                    true
+                )
+                .is_err()
+        );
+        // Tampering verifier spec must fail closed.
+        let mut tampered_native = native_cfg;
+        tampered_native["verifier"]["args"] = json!(["--relaxed"]);
+        assert!(
+            native_req
+                .validate_bundle(
+                    &fixture_bundle(module_ref, "tool.native.verified", tampered_native, true),
+                    "agent",
+                    true
+                )
+                .is_err()
         );
     }
 }

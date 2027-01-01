@@ -35,7 +35,7 @@ pub fn package_template(
                     "source": "#{result: args.value * 2}"
                 }
             }),
-            "A starting point: one Rhai tool.",
+            "A starting point: one Rhai tool (requires `rhai-extensions` on nofyd; use `--kind prompt` for a pure-native starter package).",
         ),
         PackageTemplateKind::Prompt => (
             json!({
@@ -43,7 +43,7 @@ pub fn package_template(
                 "factory": "prompt.static",
                 "config": {"text": "You are a helpful assistant. Replace this with your prompt."}
             }),
-            "A starting point: one static prompt.",
+            "A starting point: one pure-native static prompt (no Rhai required).",
         ),
     };
     let manifest = json!({
@@ -72,8 +72,37 @@ pub fn package_template(
         "package": {"name": name, "version": version, "exports": {"main": name}},
         "next": [{
             "operation": "package.publish",
-            "cli": "nofy package publish",
+            "cli": "nofy --toolset build package publish",
             "note": "Edit module.json as needed, then publish this source set to a repository."
         }]
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn templates_validate_and_prompt_kind_requires_no_rhai_factory() {
+        let tool_out =
+            package_template(Some("demo-tool"), Some("0.1.0"), PackageTemplateKind::Tool).unwrap();
+        let tool_source: Source = serde_json::from_value(tool_out["source"].clone()).unwrap();
+        let tool_manifest = tool_source.json("module.json").unwrap();
+        assert_eq!(tool_manifest["modules"][0]["factory"], "tool.rhai");
+        assert_eq!(
+            tool_out["next"][0]["cli"],
+            "nofy --toolset build package publish"
+        );
+
+        let prompt_out = package_template(
+            Some("demo-prompt"),
+            Some("0.2.0"),
+            PackageTemplateKind::Prompt,
+        )
+        .unwrap();
+        let prompt_source: Source = serde_json::from_value(prompt_out["source"].clone()).unwrap();
+        let prompt_manifest = prompt_source.json("module.json").unwrap();
+        assert_eq!(prompt_manifest["modules"][0]["factory"], "prompt.static");
+        assert!(!prompt_manifest.to_string().contains("tool.rhai"));
+    }
 }
