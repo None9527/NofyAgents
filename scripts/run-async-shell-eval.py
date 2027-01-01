@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.util
 import json
 import os
 import secrets
@@ -13,14 +12,12 @@ from pathlib import Path
 
 from live_eval.client import NofyHttpClient
 from live_eval.daemon import NofyDaemonManager
+from live_eval.fixture_helpers import write_fixture
+from live_eval.gateway_session import GatewaySession, LOCAL_KEY_ENV, task_result, write_once
 from live_eval.main_agent import deploy_main_agent_project, main_agent_preset_version
-from live_eval.real_longitudinal_runner import write_fixture
 from live_eval.security import SecretScrubber
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location("full_eval", ROOT / "scripts/run-full-agent-eval.py")
-full = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(full)
 
 # Each process must create its own start and done receipts exactly once.
 # A dependency reads the previous process's terminal artifact, not a model claim.
@@ -264,7 +261,7 @@ def main():
     os.umask(0o077)
     out = a.state_dir.resolve()
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
-    full.write_once(out / "manifest.json", {
+    write_once(out / "manifest.json", {
         "protocol": "nofy.async-shell-control/v1", "preset": main_agent_preset_version(),
         "worker_sha256": hashlib.sha256(WORKER.encode()).hexdigest(),
         "plans": {case: PLANS.get(case, "cancel an actually running command") for case in selected},
@@ -273,12 +270,12 @@ def main():
         "operation_capacity_control": a.operation_capacity,
     })
     rows, manager = [], None
-    with full.GatewaySession(out, request_limit=600, observe_shape=True) as gateway:
+    with GatewaySession(out, request_limit=600, observe_shape=True) as gateway:
         scrub = SecretScrubber()
         scrub.register(gateway.token)
         try:
             manager = NofyDaemonManager(repo_root=ROOT, nofyd_bin=a.nofyd_bin, nofy_bin=a.nofy_bin,
-                api_key_env=full.LOCAL_KEY_ENV, scrubber=scrub, concurrency=4, keep_state=True)
+                api_key_env=LOCAL_KEY_ENV, scrubber=scrub, concurrency=4, keep_state=True)
             client = NofyHttpClient(manager.start(), manager.token, scrubber=scrub)
             dep = deploy_main_agent_project(client, project_id="async-shell", system_name="async-shell",
                 base_url=gateway.base_url, model=gateway.model, workspace_dir=manager.omni_ws_dir,
@@ -296,7 +293,7 @@ def main():
                 write_fixture(root / f"{physical_case}.seed", seed.decode())
                 expected = expected_values(physical_case, seed)
                 goal = {"fast": expected["fast"], "cancelled": "cancelled"} if case == "cancel" else expected
-                record = full.task_result(client, gateway, {
+                record = task_result(client, gateway, {
                     "id": case, "prompt": prompt(case), "expected": goal,
                     "timeout_sec": 480, "approval_policy": "auto_approve_effects",
                     **({} if a.approval_mode == "default" else {"approval_mode": a.approval_mode}),
@@ -314,7 +311,7 @@ def main():
                 result["passed"] = independent["passed"] and infra and (
                     case == "cancel" or trace["verified_execution"])
                 rows.append(result)
-                full.write_once(out / f"{case}.independent.json", scrub.scrub_obj(result))
+                write_once(out / f"{case}.independent.json", scrub.scrub_obj(result))
                 print(json.dumps({key: value for key, value in result.items() if key != "stats"}), flush=True)
                 if not infra:
                     raise RuntimeError("physical receipts incomplete; do not replay")
@@ -322,7 +319,7 @@ def main():
             state = gateway.summary()
             uncertain = any(state["states"].get(k, 0) for k in ("unknown", "usage_unknown", "admitted"))
             cleanup = (manager.retain_unresolved() if uncertain else manager.cleanup()) if manager else None
-            full.write_once(out / "summary.json", {"rows": rows, "gateway": state, "cleanup": cleanup})
+            write_once(out / "summary.json", {"rows": rows, "gateway": state, "cleanup": cleanup})
     return 0 if len(rows) == len(selected) and all(row["passed"] for row in rows) else 1
 
 

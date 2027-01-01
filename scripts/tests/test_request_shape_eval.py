@@ -1,3 +1,4 @@
+import contextlib
 import json
 import http.client
 import threading
@@ -10,7 +11,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from live_eval.campaign_gateway import CampaignLedger, Gateway, request_shape
 from test_campaign_gateway import FakeOpener
-from live_eval.request_shape_report import compare, report
+from live_eval.request_shape_report import compare, report, usage_categories
 
 
 class ShapeTest(unittest.TestCase):
@@ -104,10 +105,42 @@ class ShapeTest(unittest.TestCase):
             self.assertEqual(row["totals"]["reported_cached_input_tokens"],4)
             self.assertEqual(row["totals"]["reported_uncached_input_tokens"],7)
             self.assertTrue(row["requests"][0]["first_session_request"])
-            with sqlite3.connect(authority/"dispatch.sqlite3") as db:
-                db.execute("DELETE FROM request_shape_v1")
+            with contextlib.closing(sqlite3.connect(authority/"dispatch.sqlite3")) as db:
+                with db:
+                    db.execute("DELETE FROM request_shape_v1")
             with self.assertRaisesRegex(ValueError,"missing terminal provider shape"):
                 report(root)
+
+    def test_usage_categories_reconciles_events_and_fails_closed(self):
+        result = {
+            "checks": {"confirmed_usage": True, "ledger": True, "settled_gateway": True},
+            "gateway_before": {"admitted_attempts": 2},
+            "gateway_after": {"admitted_attempts": 4},
+            "stats": {
+                "confirmed_input_tokens": 30,
+                "confirmed_output_tokens": 9,
+                "ledger_used": {"model_calls": 2},
+            },
+            "events": [
+                {"event": {"type": "model_usage", "input_tokens": 20, "output_tokens": 5,
+                           "info": {"provider": {"native": {"usage": {"prompt_tokens_details": {"cached_tokens": 8}}}}}}},
+                {"event": {"type": "model_usage", "input_tokens": 10, "output_tokens": 4,
+                           "info": {"provider": {"purpose": "context_compaction"}}}},
+            ],
+        }
+        totals = usage_categories(result)
+        self.assertEqual(totals["input"], 30)
+        self.assertEqual(totals["output"], 9)
+        self.assertEqual(totals["usage_events"], 2)
+        self.assertEqual(totals["physical_calls"], 2)
+        self.assertEqual(totals["maintenance_usage_events"], 1)
+        self.assertEqual(totals["maintenance_tokens"], 14)
+        self.assertEqual(totals["reported_cached"], 8)
+        self.assertEqual(totals["reported_uncached"], 12)
+        self.assertEqual(totals["cache_unknown_input"], 10)
+        bad = dict(result, stats={**result["stats"], "confirmed_output_tokens": 8})
+        with self.assertRaisesRegex(ValueError, "event usage and confirmed ledger differ"):
+            usage_categories(bad)
 
 
 if __name__ == "__main__":

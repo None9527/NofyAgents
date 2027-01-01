@@ -10,7 +10,7 @@ Follows Nofy's C7 independent verification principles:
   LLM calls and ZERO LLM tokens.
 - Supports both `IsolatedSubprocessOracle` (zero-binary, read-only chmod + clean
   PGID teardown, trusted scripted fixtures only, NOT a security sandbox) and `NativeSandboxOracle` (real Nofy `eval.run` tree sandbox +
-  read-only `eval.sqlite` archive lookup, reusing `project_convergence_probe` patterns).
+  read-only `eval.sqlite` archive lookup).
 """
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ from typing import Any
 from .client import NofyHttpClient
 from .daemon import NofyDaemonManager
 from .main_agent import deploy_main_agent_project
-from .real_longitudinal_runner import verifier_args
+from .fixture_helpers import verifier_args
 from .security import SecretScrubber
 from .workspace_hl_reference import (
     BASELINE_V1_FILES,

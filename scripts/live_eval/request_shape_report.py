@@ -3,12 +3,50 @@ from __future__ import annotations
 
 import argparse
 import collections
+import contextlib
 import json
 from pathlib import Path
 import sqlite3
 
 from .physical_call_receipts import measured_physical_calls
-from .context_quality_report import usage_categories
+
+
+def usage_categories(result):
+    """Categorize only confirmed receipts; missing cache fields remain unknown."""
+    stats = result["stats"]
+    if not (result["checks"]["confirmed_usage"] and result["checks"]["ledger"]
+            and result["checks"]["settled_gateway"]):
+        raise ValueError("unreconciled usage")
+    totals = collections.Counter()
+    for envelope in result["events"]:
+        event = envelope.get("event", {})
+        if event.get("type") != "model_usage":
+            continue
+        provider = event.get("info", {}).get("provider", {}) or {}
+        input_tokens, output_tokens = event["input_tokens"], event["output_tokens"]
+        if type(input_tokens) is not int or type(output_tokens) is not int or min(input_tokens, output_tokens) < 0:
+            raise ValueError("invalid usage receipt")
+        totals["input"] += input_tokens
+        totals["output"] += output_tokens
+        totals["usage_events"] += 1
+        if provider.get("purpose") == "context_compaction":
+            totals["maintenance_usage_events"] += 1
+            totals["maintenance_tokens"] += input_tokens + output_tokens
+        cache = (provider.get("native") or {}).get("usage") or {}
+        cached_tokens = (cache.get("prompt_tokens_details") or {}).get("cached_tokens")
+        if type(cached_tokens) is int and 0 <= cached_tokens <= input_tokens:
+            totals["cache_observations"] += 1
+            totals["reported_cached"] += cached_tokens
+            totals["reported_uncached"] += input_tokens - cached_tokens
+        else:
+            totals["cache_unknown_input"] += input_tokens
+    if (totals["input"], totals["output"]) != (stats["confirmed_input_tokens"], stats["confirmed_output_tokens"]):
+        raise ValueError("event usage and confirmed ledger differ")
+    before, after = result["gateway_before"], result["gateway_after"]
+    totals["physical_calls"] = after["admitted_attempts"] - before["admitted_attempts"]
+    if totals["physical_calls"] != stats["ledger_used"]["model_calls"]:
+        raise ValueError("physical dispatch does not match native task authority")
+    return totals
 
 
 def compare(current, prior):
@@ -31,7 +69,7 @@ def compare(current, prior):
 
 def report(directory: Path):
     db_path = directory / "authority/dispatch.sqlite3"
-    with sqlite3.connect(db_path.resolve().as_uri()+"?mode=ro", uri=True) as db:
+    with contextlib.closing(sqlite3.connect(db_path.resolve().as_uri()+"?mode=ro", uri=True)) as db:
         rows = db.execute("""
             SELECT a.id,a.status,a.input_tokens,a.output_tokens,a.admitted,a.finished,s.shape
             FROM attempt a LEFT JOIN request_shape_v1 s ON a.id=s.attempt_id ORDER BY a.id

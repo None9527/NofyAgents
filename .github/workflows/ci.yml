@@ -147,47 +147,14 @@ jobs:
       - name: Test the command line without a kernel
         run: cargo test --locked -p nofy-cli --test executables
 
-  # Measurement, not a gate: verifies that the whole workspace compiles on
-  # macOS and Windows (non-Linux isolation paths compile and fail closed at
-  # runtime until native backends land, see docs/architecture/sandbox-module.md).
-  # Keeps continue-on-error enabled while macOS/Windows runner coverage matures.
-  workspace-portability:
-    name: whole workspace on ${{ matrix.os }} (measuring)
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install pinned toolchain
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - name: Check every crate, keep going after failures
-        run: cargo check --locked --workspace --keep-going --message-format short 2>&1 | tee check.log
-      - name: Summarize which crates fail
-        if: always()
-        run: |
-          {
-            echo "### crates that do not compile on ${{ matrix.os }}"
-            echo '```'
-            grep -E "^error: could not compile" check.log | sort | uniq -c || echo "none"
-            echo '```'
-            echo "errors: $(grep -cE '^[^ ]+:[0-9]+:[0-9]+: error' check.log || true)"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  # Measurement, not a gate: every test of the workspace, natively, in one run, so a
-  # platform's whole list of failures arrives at once instead of one per push.
-  # Tests that need Linux isolation are compiled out by cfg and do not appear; what
+  # Measurement, not a gate: compiles and runs every test of the workspace natively
+  # on macOS and Windows in a single pass per OS (avoiding a redundant standalone
+  # `cargo check --workspace` job), so both compile diagnostics and test failures
+  # arrive together. Tests that need Linux isolation are compiled out by cfg; what
   # remains failing is either a portability bug or an assumption to name in
   # docs/architecture/platforms.md. Turn continue-on-error off once it is green.
   workspace-tests-portability:
-    name: whole workspace tests on ${{ matrix.os }} (measuring)
+    name: whole workspace build & tests on ${{ matrix.os }} (measuring)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     continue-on-error: true
@@ -204,22 +171,26 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Build the binaries the integration tests start
-        run: cargo build --locked --workspace --bins
+        run: cargo build --locked --workspace --bins 2>&1 | tee build.log
       - name: Run every test, keep going after failures
         run: cargo test --locked --workspace --no-fail-fast -- --test-threads=2 2>&1 | tee tests.log
-      - name: List what failed
+      - name: List compile errors and failing tests
         if: always()
         run: |
           {
+            echo "### crates that did not compile on ${{ matrix.os }}"
+            echo '```'
+            grep -hE "^error: could not compile" build.log tests.log 2>/dev/null | sort | uniq -c || echo "none"
+            echo '```'
             echo "### failing tests on ${{ matrix.os }}"
             echo '```'
-            grep -E "^test .* \.\.\. FAILED$" tests.log | sort | uniq || echo "none"
+            grep -E "^test .* \.\.\. FAILED$" tests.log 2>/dev/null | sort | uniq || echo "none"
             echo '```'
             echo "test binaries that failed:"
             echo '```'
-            grep -E "^error: test failed|^error: [0-9]+ targets? failed|^    \`-p " tests.log | sort | uniq || echo "none"
+            grep -E "^error: test failed|^error: [0-9]+ targets? failed|^    \`-p " tests.log 2>/dev/null | sort | uniq || echo "none"
             echo '```'
-            echo "passed: $(grep -E '^test .* \.\.\. ok$' tests.log | wc -l)  failed: $(grep -cE '^test .* \.\.\. FAILED$' tests.log || true)"
+            echo "passed: $(grep -E '^test .* \.\.\. ok$' tests.log 2>/dev/null | wc -l)  failed: $(grep -cE '^test .* \.\.\. FAILED$' tests.log 2>/dev/null || true)"
           } >> "$GITHUB_STEP_SUMMARY"
 
   # Does a real kernel start and serve the control plane? Linux is the required

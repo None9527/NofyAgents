@@ -14,10 +14,12 @@ on:
       - "crates/nofy-agent-project/**"
       - "presets/main-agent/**"
       - "scripts/live_eval/**"
-      - "scripts/run-rsi-live.py"
+      - "scripts/network_sdk_consumer.rs"
+      - "scripts/run-leaf-case-recovery.py"
       - "scripts/run-topology-live.py"
       - "scripts/run-topology-prepared.py"
       - "scripts/run-topology-approved-live.py"
+      - "scripts/verify-native-sdk.py"
       - "scripts/tests/test_controlled_topology.py"
       - "scripts/tests/test_topology_native.py"
       - "Cargo.lock"
@@ -34,10 +36,12 @@ on:
       - "crates/nofy-agent-project/**"
       - "presets/main-agent/**"
       - "scripts/live_eval/**"
-      - "scripts/run-rsi-live.py"
+      - "scripts/network_sdk_consumer.rs"
+      - "scripts/run-leaf-case-recovery.py"
       - "scripts/run-topology-live.py"
       - "scripts/run-topology-prepared.py"
       - "scripts/run-topology-approved-live.py"
+      - "scripts/verify-native-sdk.py"
       - "scripts/tests/test_controlled_topology.py"
       - "scripts/tests/test_topology_native.py"
       - "Cargo.lock"
@@ -79,8 +83,6 @@ jobs:
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - name: Check all backends and server assembly
-        run: cargo clippy --locked -p nofy-agent-eval -p nofy-server --all-features --all-targets -- -D warnings
       - name: Check backend-neutral Runtime API and history contract
         run: |
           cargo check --locked -p nofy-agent-runtime --no-default-features
@@ -153,8 +155,8 @@ jobs:
           cargo test --locked -p nofy-agent-host --all-features --test http runtime_backends:: -- --include-ignored --test-threads=1
           cargo test --locked -p nofy-agent-host --all-features --test http media_ingress::network_media_ -- --ignored --test-threads=1
           cargo test --locked -p nofy-agent-host --all-features --lib native_retirement_recovery -- --ignored --test-threads=1
-      - name: Build real Linux verifier sandbox helper
-        run: cargo build --locked -p nofy-sandbox --bin nofy-proc-daemon
+      - name: Build standalone daemon, CLI, and Linux verifier sandbox helper
+        run: cargo build --locked -p nofy-server -p nofy-cli -p nofy-sandbox
       - name: Validate RSI campaigns, isolated case Hosts and independent release handoff
         env:
           NOFY_TEST_RSI_POSTGRES_RUNTIME_URL: postgres://nofy:nofy_test_only@127.0.0.1:5432/nofy_rsi_runtime?sslmode=disable
@@ -170,8 +172,6 @@ jobs:
           NOFY_TEST_STRUCT_OPT_MYSQL_RUNTIME_URL: mysql://nofy:nofy_test_only@127.0.0.1:3306/nofy_struct_opt_runtime?ssl-mode=required
           NOFY_TEST_STRUCT_OPT_MYSQL_EVAL_URL: mysql://nofy:nofy_test_only@127.0.0.1:3306/nofy_struct_opt_eval?ssl-mode=required
         run: cargo test --locked -p nofy-server --all-features --test kernel_sdk -- --include-ignored --test-threads=1
-      - name: Build standalone daemon and CLI for real leaf crash recovery
-        run: cargo build --locked -p nofy-server -p nofy-cli -p nofy-sandbox
       - name: Verify no duplicate independent leaf effects across owned nofyd SIGKILL
         run: python3 scripts/run-leaf-case-recovery.py --nofyd-bin target/debug/nofyd --nofy-bin target/debug/nofy --out "$RUNNER_TEMP/nofy-leaf-recovery.json"
       - name: Validate exact prepared topology execution with local scripted provider

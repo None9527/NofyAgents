@@ -40,6 +40,8 @@ from .daemon import (
     find_zombie_children,
     force_kill_state_dir_processes,
 )
+from .fixture_helpers import write_fixture_readonly, write_once
+from .gateway_session import GatewaySession, LOCAL_KEY_ENV as LOCAL_GATEWAY_TOKEN_ENV
 from .main_agent import deploy_main_agent_project, main_agent_preset_version
 from .physical_call_receipts import measured_physical_calls, physical_dispatch_matches
 from .security import SecretScrubber
@@ -72,7 +74,6 @@ from .workspace_hl_workload import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-LOCAL_GATEWAY_TOKEN_ENV = "NOFY_EVAL_GATEWAY_TOKEN"
 UPSTREAM_ENV_KEYS = ("NOFY_RSI_LIVE_BASE_URL", "NOFY_RSI_LIVE_API_KEY", "NOFY_RSI_LIVE_MODEL")
 OFFLINE_MODEL_NAME = "offline-hl-scripted"
 
@@ -374,28 +375,8 @@ def _run_truthful_leakage_audit(
         return {"zero_gold_leakage": False, "violation": str(exc)}
 
 
-def write_once(path: Path, value: Any) -> None:
-    """Create an immutable JSON artifact once (O_CREAT|O_EXCL + fsync)."""
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with path.open("x", encoding="utf-8") as fh:
-        fh.write(canonical_json(value) + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
-
-
-def write_fixture_readonly(path: Path, content: str) -> None:
-    """Write an immutable seed/train fixture file atomically inside the isolated workspace."""
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
-    with tmp.open("wb") as fh:
-        fh.write(content.encode("utf-8"))
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
-
-
-class LocalCampaignGateway:
-    """Manages a real `live_eval.campaign_gateway` subprocess for offline or live campaigns."""
+class LocalCampaignGateway(GatewaySession):
+    """Thin compatibility adapter over `GatewaySession` for explicit offline/live credentials."""
 
     def __init__(
         self,
@@ -412,99 +393,17 @@ class LocalCampaignGateway:
         self.state_dir = state_dir
         self.upstream_base_url = upstream_base_url
         self.upstream_api_key = upstream_api_key
-        self.model = model
-        self.request_limit = request_limit
-        self.window_seconds = window_seconds
-        self.allow_loopback_http = allow_loopback_http
-        self.observe_shape = observe_shape
-        self.token = secrets.token_hex(32)
-        self.base_url: str | None = None
-        self.proc: subprocess.Popen[str] | None = None
-
-    def __enter__(self) -> LocalCampaignGateway:
-        env = os.environ.copy()
-        env["NOFY_RSI_LIVE_BASE_URL"] = self.upstream_base_url
-        env["NOFY_RSI_LIVE_API_KEY"] = self.upstream_api_key
-        env["NOFY_RSI_LIVE_MODEL"] = self.model
-        env[LOCAL_GATEWAY_TOKEN_ENV] = self.token
-        cmd = [
-            sys.executable,
-            "-B",
-            "-m",
-            "live_eval.campaign_gateway",
-            "--state-dir",
-            str(self.state_dir / "authority"),
-            "--request-limit",
-            str(self.request_limit),
-            "--window-seconds",
-            str(self.window_seconds),
-            "--port",
-            "0",
-        ]
-        if self.observe_shape:
-            cmd.append("--observe-shape")
-        if self.allow_loopback_http:
-            cmd.append("--allow-loopback-http")
-        self.proc = subprocess.Popen(
-            cmd,
-            cwd=str(REPO_ROOT / "scripts"),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+        super().__init__(
+            state_dir,
+            request_limit=request_limit,
+            window_seconds=window_seconds,
+            observe_shape=observe_shape,
+            allow_loopback_http=allow_loopback_http,
+            upstream_base_url=upstream_base_url,
+            upstream_api_key=upstream_api_key,
+            model=model,
+            strip_parent_upstream_env=False,
         )
-        try:
-            assert self.proc.stdout is not None
-            with selectors.DefaultSelector() as sel:
-                sel.register(self.proc.stdout, selectors.EVENT_READ)
-                if not sel.select(timeout=15):
-                    raise RuntimeError("campaign gateway startup timed out")
-                line = self.proc.stdout.readline()
-            ready = json.loads(line)
-            if ready.get("state") != "ready" or type(ready.get("port")) is not int:
-                raise RuntimeError(f"campaign gateway failed to start: {ready}")
-            self.base_url = f"http://127.0.0.1:{ready['port']}/v1"
-            return self
-        except BaseException:
-            self.close()
-            raise
-
-    def summary(self) -> dict[str, Any]:
-        assert self.base_url is not None
-        req = urllib.request.Request(
-            self.base_url.removesuffix("/v1") + "/campaign/status",
-            headers={"Authorization": f"Bearer {self.token}"},
-        )
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(req, timeout=10) as resp:
-            return json.load(resp)
-
-    def assert_open(self) -> dict[str, Any]:
-        row = self.summary()
-        states = row.get("states") or {}
-        if any(states.get(k, 0) for k in ("unknown", "usage_unknown", "admitted")):
-            raise RuntimeError(f"campaign gateway has unsettled attempts: {states}")
-        if row["admitted_attempts"] >= row["request_limit"]:
-            raise RuntimeError("campaign gateway request limit reached")
-        return row
-
-    def close(self) -> None:
-        if self.proc is not None:
-            if self.proc.poll() is None:
-                self.proc.terminate()
-                try:
-                    self.proc.wait(timeout=8)
-                except subprocess.TimeoutExpired:
-                    self.proc.kill()
-                    self.proc.wait(timeout=5)
-            if self.proc.stdout is not None:
-                self.proc.stdout.close()
-            if self.proc.stderr is not None:
-                self.proc.stderr.close()
-            self.proc = None
-
-    def __exit__(self, *_args: Any) -> None:
-        self.close()
 
 
 def _write_ops_for_files(
