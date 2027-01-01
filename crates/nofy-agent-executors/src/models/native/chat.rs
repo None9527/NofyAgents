@@ -11,20 +11,11 @@ use super::value::*;
 pub(crate) struct ChatStream {
     state: Value,
     meter: Meter,
-    native_control: bool,
 }
 impl ChatStream {
     pub(crate) fn new(state: Value, cap: usize) -> Result<Self> {
         let meter = Meter::new(&state, cap)?;
-        Ok(Self {
-            state,
-            meter,
-            native_control: false,
-        })
-    }
-    pub(crate) fn with_native_control(mut self, enabled: bool) -> Self {
-        self.native_control = enabled;
-        self
+        Ok(Self { state, meter })
     }
     pub(crate) fn into_state(self) -> Value {
         self.state
@@ -32,12 +23,6 @@ impl ChatStream {
     pub(crate) fn push(&mut self, frame: &Value, frame_cap: usize) -> Result<Value> {
         let frame_data = text(field(frame, "data"))?;
         if frame_data == "[DONE]" {
-            if !self.native_control && field(&self.state, "seen").as_bool() != Some(true) {
-                return Err(reject(
-                    "empty_response",
-                    "Chat Completions stream has no assistant response",
-                ));
-            }
             return Ok(json!({"deltas":[],"finished":true}));
         }
         let data =
@@ -215,157 +200,15 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     #[test]
-    fn full_native_control_matches_legacy_chat_phases() {
-        use crate::models::native::NativeCodec;
-        let old = Compiled::new(Arc::new(protocol(Some(NativeCodec::ChatCompletionsV1)))).unwrap();
-        let mut declaration = protocol(Some(NativeCodec::ChatCompletionsV2));
-        declaration.source.clear();
-        let native = Compiled::new(Arc::new(declaration.clone())).unwrap();
-        declaration.source = r#"throw "must not compile";"#.into();
-        assert!(Compiled::new(Arc::new(declaration)).is_err());
-        let cap = 4 * 1024 * 1024;
-        let cancel = CancellationToken::new();
-        let evaluate =
-            |evaluator: &Compiled, input: Value| evaluator.evaluate(input, 0, cap, cancel.clone());
-        let compare = |input: Value| {
-            let old_result = evaluate(&old, input.clone());
-            let new_result = evaluate(&native, input.clone());
-            match (old_result, new_result) {
-                (Ok(a), Ok(b)) => {
-                    assert_eq!(a.value, b.value, "phase {} input {}", input["phase"], input)
-                }
-                (Err(Error::ModelFailure(a)), Err(Error::ModelFailure(b))) => assert_eq!(
-                    serde_json::to_value(a).unwrap(),
-                    serde_json::to_value(b).unwrap(),
-                    "phase {} input {}",
-                    input["phase"],
-                    input
-                ),
-                (a, b) => panic!(
-                    "phase {} results disagree: old={:?}, new={:?}",
-                    input["phase"],
-                    a.map(|v| v.value),
-                    b.map(|v| v.value)
-                ),
-            }
-        };
-        let tool = json!({"type":"function","function":{"name":"inspect","description":"check","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}});
-        let schema = json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false});
-        for settings in [
-            json!({}),
-            json!({"stream":false,"temperature":0.2,"top_p":0.8,"reasoning_effort":"high","max_output_tokens":23}),
-            json!({"strict_tools":"prefer","json_schema":schema,"structured_output_retries":2,"completion_length_retries":1}),
-            json!({"json_schema":true,"structured_output_fallback":"prompt","tool_choice":{"function":"inspect"}}),
-            json!({"hosted_tools":[{"type":"web_search"}]}),
-            json!({"reasoning_summary":"auto"}),
-            json!({"structured_output_retries":1}),
-            json!({"tool_choice":{"function":"unknown"}}),
-            json!({"stream":false,"strict_tools":"require","completion_length_retries":1,"length_policy":"complete_partial"}),
-        ] {
-            let req = json!({"messages":[],"tools":[tool],"settings":settings});
-            let admit = json!({"phase":"admit","request":req,"model":"m","endpoint_limits":{"max_output_tokens":100},"max_requests":8});
-            compare(admit.clone());
-            if let Ok(admission) = evaluate(&old, admit) {
-                let request = json!({"phase":"request","model":"m","request":req,"admission":admission.value,"request_message_projection":true});
-                compare(request.clone());
-                let exchange = evaluate(&old, request).unwrap().value;
-                for (status, body) in [
-                    (400, "strict tool limit"),
-                    (400, "response_format not supported with tools"),
-                    (429, r#"{"error":{"code":"rate"}}"#),
-                    (503, "unavailable"),
-                ] {
-                    compare(
-                        json!({"phase":"http_error","state":exchange["state"],"status":status,"body":body,"retry_after_ms":23}),
-                    );
-                }
-            }
-        }
-        let terminal = |settings: Value, message: Value, stop: &str| {
-            let mut state = start();
-            state["request"]["settings"] = settings;
-            state["deferred_messages"] = json!(true);
-            state["message"] = message;
-            state["usage"] = json!({"prompt_tokens":3,"completion_tokens":2});
-            state["stop"] = json!(stop);
-            state
-        };
-        for state in [
-            terminal(
-                json!({}),
-                json!({"role":"assistant","content":"ok","reasoning_content":"opaque"}),
-                "stop",
-            ),
-            terminal(
-                json!({}),
-                json!({"role":"assistant","content":"","refusal":"no"}),
-                "content_filter",
-            ),
-            terminal(
-                json!({}),
-                json!({"role":"assistant","content":""}),
-                "length",
-            ),
-            terminal(
-                json!({"completion_length_retries":1}),
-                json!({"role":"assistant","content":"partial"}),
-                "length",
-            ),
-            terminal(
-                json!({"json_schema":schema}),
-                json!({"role":"assistant","content":r#"{"answer":"ok"}"#}),
-                "length",
-            ),
-            terminal(
-                json!({"json_schema":schema}),
-                json!({"role":"assistant","content":"not JSON"}),
-                "stop",
-            ),
-            terminal(
-                json!({"json_schema":schema}),
-                json!({"role":"assistant","content":r#"{"wrong":3}"#}),
-                "stop",
-            ),
-            terminal(
-                json!({}),
-                json!({"role":"assistant","content":"","tool_calls":[{"id":"x","type":"function","function":{"name":"inspect","arguments":r#"{"n":18446744073709551615}"#}}]}),
-                "tool_calls",
-            ),
-            terminal(
-                json!({}),
-                json!({"role":"assistant","content":"","tool_calls":[{"id":"x","type":"function","function":{"name":"inspect","arguments":r#"{"n":"#}}]}),
-                "tool_calls",
-            ),
-            terminal(
-                json!({"completion_length_retries":1}),
-                json!({"role":"assistant","content":"","tool_calls":[{"id":"x","type":"function","function":{"name":"inspect","arguments":r#"{"n":"#}}]}),
-                "length",
-            ),
-        ] {
-            compare(json!({"phase":"finish","state":state}));
-        }
-        for value in [
-            json!({"role":"assistant","content":"hello"}),
-            json!({"role":"assistant","content":"hello","refusal":"no"}),
-            json!({"role":"assistant","content":"hello","audio":{}}),
-        ] {
-            compare(
-                json!({"phase":"native_epoch","local_call_ids":[],"stop_reason":"stop","native_messages":[{"role":"opaque","provider":"openai.chat_completions/v1","value":value}]}),
-            );
-        }
-        compare(json!({"phase":"unrecognized"}));
-    }
-
-    #[test]
     fn native_provider_failure_and_cancel_preserve_boundary() {
-        let codec = crate::models::native::NativeCodec::ChatCompletionsV1;
-        let old = Compiled::new(Arc::new(protocol(None))).unwrap();
+        let codec = crate::models::native::NativeCodec::ChatCompletionsV2;
         let new = Compiled::new(Arc::new(protocol(Some(codec)))).unwrap();
         let cap = 4 * 1024 * 1024;
         let cancel = CancellationToken::new();
         let payload = json!({"error":{"code":"upstream_failure"}});
         let event = json!({"event":"error","data":payload.to_string()});
-        for evaluator in [&old, &new] {
+        {
+            let evaluator = &new;
             let result = evaluator.evaluate(
                 json!({"phase":"event","state":start(),"frame":event}),
                 0,
@@ -386,11 +229,8 @@ mod tests {
         ));
     }
     fn protocol(native_codec: Option<crate::models::native::NativeCodec>) -> Protocol {
-        let common = include_str!("../../../../../modules/models/chat-completions/common.rhai");
-        let wire =
-            include_str!("../../../../../modules/models/chat-completions/chat_completions.rhai");
         Protocol {
-            source: format!("{common}\n{wire}\n"),
+            source: String::new(),
             capabilities: Default::default(),
             native_codec,
             native_epoch: true,
@@ -405,9 +245,6 @@ mod tests {
             },
         }
     }
-    fn legacy() -> Compiled {
-        Compiled::new(Arc::new(protocol(None))).unwrap()
-    }
     fn start() -> Value {
         json!({"model":"test","request":{"messages":[],"tools":[],"settings":{}},"trail":[],"attempt":0,
              "admission":{"max_requests":1},"strict_tools_disabled":false,"structured_format_disabled":false,
@@ -419,9 +256,8 @@ mod tests {
     #[test]
     fn chat_native_request_projection_preserves_wire_and_rejects_foreign_history() {
         use crate::models::native::NativeCodec;
-        let reference = legacy();
         let native =
-            Compiled::new(Arc::new(protocol(Some(NativeCodec::ChatCompletionsV1)))).unwrap();
+            Compiled::new(Arc::new(protocol(Some(NativeCodec::ChatCompletionsV2)))).unwrap();
         let cancel = CancellationToken::new();
         let cap = 4 * 1024 * 1024;
         let messages = json!([
@@ -434,36 +270,73 @@ mod tests {
             {"role":"tool","call_id":"d","is_error":true,"content":{"structuredContent":{"z":1,"a":2},"content":[{"type":"text","text":"failed"}]}},
             {"role":"tool","call_id":"e","is_error":false,"content":"ordinary output"}
         ]);
-        for phase in ["history", "request_messages"] {
-            let input = json!({"phase":phase, "messages":messages});
-            let expected = reference
-                .evaluate(input.clone(), 0, cap, cancel.clone())
-                .unwrap()
-                .value;
-            let actual = native
-                .evaluate(input, 0, cap, cancel.clone())
-                .unwrap()
-                .value;
-            assert_eq!(actual, expected);
-            assert_eq!(
-                serde_json::to_vec(&actual).unwrap(),
-                serde_json::to_vec(&expected).unwrap()
-            );
-        }
-        let long_message = json!({"role":"user","content":"多语种\n".repeat(1200)});
-        let messages = vec![long_message; 32];
-        let input = json!({"phase":"request_messages","messages":messages});
-        let expected = reference
-            .evaluate(input.clone(), 0, cap, cancel.clone())
+        let history = native
+            .evaluate(
+                json!({"phase":"history","messages":messages}),
+                0,
+                cap,
+                cancel.clone(),
+            )
             .unwrap()
             .value;
+        assert_eq!(history, json!(true));
         let actual = native
-            .evaluate(input, 0, cap, cancel.clone())
+            .evaluate(
+                json!({"phase":"request_messages","messages":messages}),
+                0,
+                cap,
+                cancel.clone(),
+            )
             .unwrap()
             .value;
-        assert_eq!(actual, expected);
+        assert_eq!(
+            actual.as_array().unwrap().len(),
+            messages.as_array().unwrap().len() + 1 // tool image becomes an explicit user image turn.
+        );
+        assert_eq!(actual[5]["role"], "tool");
+        assert_eq!(actual[5]["tool_call_id"], "c");
+        assert_eq!(actual[6]["role"], "user");
+        assert_eq!(
+            actual[6]["content"][0]["image_url"]["url"],
+            "data:image/png;base64,YQ=="
+        );
+        assert_eq!(actual[7]["tool_call_id"], "d");
+        assert!(
+            actual[7]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("Tool error: ")
+        );
+        assert_eq!(
+            actual[8],
+            json!({"role":"tool","tool_call_id":"e","content":"ordinary output"})
+        );
+        assert_eq!(actual[0], messages[0]);
+        assert_eq!(actual[1], messages[1]);
+        assert_eq!(actual[4], messages[4]["value"]);
+        let arguments: Value = serde_json::from_str(
+            actual[3]["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(arguments, messages[3]["tool_calls"][0]["arguments"]);
+        assert!(actual.to_string().contains("data:image/png;base64,YQ=="));
+        let long = json!({"role":"user","content":"多语种\n".repeat(1200)});
+        let messages = vec![long; 32];
+        let actual = native
+            .evaluate(
+                json!({"phase":"request_messages","messages":messages}),
+                0,
+                cap,
+                cancel.clone(),
+            )
+            .unwrap()
+            .value;
+        assert_eq!(actual, json!(messages));
         let foreign = json!([{"role":"opaque","provider":"anthropic.messages/v1","value":{"role":"assistant"}}]);
-        for evaluator in [&reference, &native] {
+        {
+            let evaluator = &native;
             assert_eq!(
                 evaluator
                     .evaluate(
@@ -495,13 +368,10 @@ mod tests {
         ));
     }
     #[test]
-    fn chat_native_reducer_matches_rhai_state_and_ordered_deltas() {
-        let legacy = legacy();
-        let cancel = CancellationToken::new();
+    fn chat_native_reducer_preserves_exact_state_and_ordered_deltas() {
         let cap = 4 * 1024 * 1024;
-        let mut reference = start();
-        let mut native = ChatStream::new(reference.clone(), cap).unwrap();
-        let mut spent = 0;
+        let mut native = ChatStream::new(start(), cap).unwrap();
+        let mut deltas = Vec::new();
         let mut frames = vec![
             fixture(
                 "message",
@@ -521,55 +391,51 @@ mod tests {
             ),
         ];
         frames.push(json!({"event":"message","data":"[DONE]"}));
-        for frame in frames {
-            let eval = legacy
-                .evaluate(
-                    json!({"phase":"event","state":reference,"frame":frame}),
-                    spent,
-                    cap,
-                    cancel.clone(),
-                )
-                .unwrap();
-            spent = eval.spent;
-            reference = eval.value.get("state").unwrap().clone();
-            let actual = native.push(&frame, 1024 * 1024).unwrap();
-            assert_eq!(
-                actual,
-                json!({"deltas":eval.value.get("deltas").unwrap(),"finished":eval.value.get("finished").unwrap()})
-            );
-            assert_eq!(native.state, reference);
+        for (index, frame) in frames.into_iter().enumerate() {
+            let ev = native.push(&frame, 1024 * 1024).unwrap();
+            assert_eq!(ev["finished"], json!(index == 4));
+            deltas.extend(ev["deltas"].as_array().unwrap().iter().cloned());
             let measured = measure(&native.state, cap).unwrap();
             assert_eq!(
                 (native.meter.size.bytes, native.meter.size.nodes),
                 (measured.bytes, measured.nodes)
             );
         }
-        assert_eq!(native.into_state(), reference);
+        let text = deltas
+            .iter()
+            .filter(|d| d["kind"] == "text")
+            .map(|d| d["text"].as_str().unwrap())
+            .collect::<String>();
+        assert_eq!(text, "A\n\"text");
+        let state = native.into_state();
+        assert_eq!(state["message"]["content"], text);
+        assert_eq!(state["message"]["reasoning_content"], "思考🧠B");
+        assert_eq!(state["calls"][0]["id"], "c1");
+        assert_eq!(state["calls"][0]["function"]["arguments"], "{\"x\":1}");
+        assert_eq!(
+            state["usage"],
+            json!({"prompt_tokens":11,"completion_tokens":7})
+        );
     }
     #[test]
     fn chat_native_reducer_matches_nonstream_and_rejects_overflow() {
-        let legacy = legacy();
-        let cancel = CancellationToken::new();
         let cap = 4 * 1024 * 1024;
         let frame = fixture(
             "json",
             json!({"choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2}}),
         );
-        let reference = legacy
-            .evaluate(
-                json!({"phase":"event","state":start(),"frame":frame}),
-                0,
-                cap,
-                cancel,
-            )
-            .unwrap()
-            .value;
         let mut native = ChatStream::new(start(), cap).unwrap();
         assert_eq!(
             native.push(&frame, 1024 * 1024).unwrap(),
             json!({"deltas":[],"finished":true})
         );
-        assert_eq!(native.into_state(), reference.get("state").unwrap().clone());
+        let state = native.into_state();
+        assert_eq!(state["message"]["content"], "done");
+        assert_eq!(state["stop"], "stop");
+        assert_eq!(
+            state["usage"],
+            json!({"prompt_tokens":1,"completion_tokens":2})
+        );
         let mut bounded = ChatStream::new(start(), 1024).unwrap();
         let big = fixture(
             "message",
@@ -578,15 +444,14 @@ mod tests {
         assert!(bounded.push(&big, 1024 * 1024).is_err());
     }
     #[test]
-    fn explicitly_bound_native_and_rhai_reducers_match_at_seven_thousand_frames() {
+    fn native_reducer_preserves_seven_thousand_frames_and_usage() {
         use crate::models::native::NativeCodec;
         use std::time::Instant;
-        let native_protocol = protocol(Some(NativeCodec::ChatCompletionsV1));
+        let native_protocol = protocol(Some(NativeCodec::ChatCompletionsV2));
         assert!(native_protocol.validate().is_ok());
         let mut mismatched = native_protocol.clone();
         mismatched.source.push(' ');
         assert!(mismatched.validate().is_err());
-        let reference = legacy();
         let native = Compiled::new(Arc::new(native_protocol)).unwrap();
         let cap = 4 * 1024 * 1024;
         let cancel = CancellationToken::new();
@@ -614,13 +479,27 @@ mod tests {
                 .unwrap();
             (results, finished.value, time.elapsed())
         };
-        let (a, finished_a, elapsed_a) = run(&reference);
-        let (b, finished_b, elapsed_b) = run(&native);
-        assert_eq!(a, b);
-        assert_eq!(finished_a, finished_b);
-        println!(
-            "7003 frames + finish: Rhai {:?}, native {:?}",
-            elapsed_a, elapsed_b
+        let (events, finished, elapsed) = run(&native);
+        assert_eq!(events.len(), 7003);
+        let reason = (0..7000)
+            .map(|i| format!("reason-{i}:思考"))
+            .collect::<String>();
+        let actual = events
+            .iter()
+            .flat_map(|e| e["deltas"].as_array().unwrap())
+            .filter(|d| d["kind"] == "reasoning")
+            .map(|d| d["text"].as_str().unwrap())
+            .collect::<String>();
+        assert_eq!(actual, reason);
+        assert_eq!(finished["response"]["output"], "final");
+        assert_eq!(
+            finished["response"]["messages"][0]["value"]["reasoning_content"],
+            reason
         );
+        assert_eq!(
+            finished["observed_usage"],
+            json!({"input_tokens":111,"output_tokens":222})
+        );
+        println!("7003 native frames + finish: {elapsed:?}");
     }
 }

@@ -1422,8 +1422,8 @@ impl DaemonClient {
 
     /// Terminates all non-surviving (`survive_host_restart == false`) sessions on
     /// the daemon while leaving `survive_host_restart: true` PTYs running untouched.
+    #[cfg(unix)]
     pub async fn cleanup_ephemeral(&self) -> Result<()> {
-        #[cfg(unix)]
         match self.try_connect_existing_sync() {
             Ok(_) => {}
             Err(err)
@@ -1442,6 +1442,14 @@ impl DaemonClient {
                 "unexpected cleanup_ephemeral response: {other:?}"
             ))),
         }
+    }
+
+    /// This backend cannot admit any daemon sessions on non-Unix platforms.
+    /// Lifecycle cleanup therefore has nothing to terminate; actual operations
+    /// still reject unsupported isolation through the normal RPC boundary.
+    #[cfg(not(unix))]
+    pub async fn cleanup_ephemeral(&self) -> Result<()> {
+        Ok(())
     }
 
     /// Ask an existing daemon to stop only if it can atomically prove

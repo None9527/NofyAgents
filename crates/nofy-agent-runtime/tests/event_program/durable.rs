@@ -135,7 +135,11 @@ async fn first_ack_and_final_checkpoint_faults_recover_the_exact_event_once() {
             fail(&sql, &event, window);
             assert!(matches!(
                 supervisor.execute_submitted(&registry, "root").await,
-                Err(Error::Checkpoint(_))
+                Err(Error::Storage(ref fault))
+                    if fault.kind == StorageFailureKind::Fault
+                        && fault.phase == StoragePhase::Operation
+                        && fault.backend == "sqlite"
+                        && fault.native_code.as_deref() == Some("1811")
             ));
             assert_eq!(lines(&path), usize::from(window == "final"));
             sql.execute_batch("DROP TRIGGER fail").unwrap();

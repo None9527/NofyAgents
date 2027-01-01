@@ -292,14 +292,16 @@ async fn reserved_runtime_environment_cannot_forge_directory_authority() {
     .await;
     assert_completed(&record);
     let result = output(&record);
-    assert_eq!(result.as_object().unwrap().len(), 2, "{result}");
-    assert_eq!(result["details"]["code"], "process_loader");
-    assert!(
-        result["error"]
-            .as_str()
-            .unwrap()
-            .contains("reserved directory prefix"),
-        "{result}"
+    assert_eq!(
+        result,
+        json!({
+            "code":"process_loader",
+            "details":{"code":"process_loader"},
+            "error":"invalid request: runtime environment uses reserved directory prefix",
+            "kind":"custom",
+            "phase":"dispatch"
+        }),
+        "structured refusal must preserve the code and phase without exposing the supplied path or environment value"
     );
     assert!(!project.path().join("forged").exists());
     stop.cancel();

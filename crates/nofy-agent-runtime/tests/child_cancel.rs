@@ -1095,7 +1095,11 @@ async fn lost_cancel_ack_resumes_accepted_authority_after_database_reopen() {
             RunControlCommand::ResumeChildCancel(command),
         )
         .await,
-        Err(Error::Checkpoint(_))
+        Err(Error::Storage(ref fault))
+                    if fault.kind == StorageFailureKind::Fault
+                        && fault.phase == StoragePhase::Operation
+                        && fault.backend == "sqlite"
+                        && fault.native_code.as_deref() == Some("1811")
     ));
     assert_eq!(fixture.requests.lock().unwrap().len(), 2);
     assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
@@ -1204,7 +1208,11 @@ async fn child_cancel_process_worker() {
                     RunControlCommand::ResumeChildCancel(command),
                 )
                 .await,
-                Err(Error::Checkpoint(_))
+                Err(Error::Storage(ref fault))
+                    if fault.kind == StorageFailureKind::Fault
+                        && fault.phase == StoragePhase::Operation
+                        && fault.backend == "sqlite"
+                        && fault.native_code.as_deref() == Some("1811")
             ));
             sql.execute_batch("DROP TRIGGER lose_cancel_ack").unwrap();
         }

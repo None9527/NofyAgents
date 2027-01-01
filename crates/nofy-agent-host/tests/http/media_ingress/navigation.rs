@@ -182,7 +182,6 @@ pub(super) async fn contract(live: bool, network: Option<&str>) {
     doc["modules"][2]["config"]["text"] = json!(
         "You may receive explicitly unobserved original media because a route has a real wire limit. You cannot infer pixels from metadata. For the original, obtain trusted dimensions with media_image_info when necessary, then select a small useful region on the far right using media_image_region. Inspect its actual pixels. Answer only the color. For subsequent questions use the retained image view and do not crop again."
     );
-    doc["modules"][3]["config"]["native_codec"] = json!("chat_completions_v1");
     doc["modules"][3]["config"]["media_navigation"] = json!(true);
     doc["modules"][3]["config"]["limits"]["max_wire_input_bytes"] =
         json!(DECLARED_PROVIDER_TEST_CAP);
@@ -440,7 +439,6 @@ pub(super) async fn route_contract(fallback: bool, live: bool) {
     doc["modules"][2]["config"]["text"] = json!(
         "Inspect only actually delivered pixels. If pixels are not supplied and you receive an explicit NOT observed marker, answer exactly Not observed. If the image is visible, answer its color only. When asked to recall the original, use context_evidence with its exact retained reference and inspect the returned pixels."
     );
-    doc["modules"][3]["config"]["native_codec"] = json!("chat_completions_v1");
     doc["modules"][3]["config"]["media_navigation"] = json!(true);
     doc["programs"]["chat"]["definition"]["settings"]["model"] =
         json!({"stream":false,"temperature":0,"max_output_tokens":256});
@@ -628,7 +626,6 @@ pub(super) async fn mailbox_contract() {
     let mut doc = serde_json::to_value(document(&relay.url)).unwrap();
     doc["modules"][0]["config"]["allow_private_networks"] = json!(true);
     doc["modules"][0]["config"]["endpoint_image_input"] = json!({"test-model":false});
-    doc["modules"][3]["config"]["native_codec"] = json!("chat_completions_v1");
     doc["modules"][3]["config"]["media_navigation"] = json!(true);
     doc["programs"]["chat"]["definition"]["settings"]["model"] =
         json!({"stream":false,"temperature":0,"max_output_tokens":256});
@@ -783,7 +780,6 @@ pub(super) async fn lossless_normal_wire(live: bool, navigation: bool) {
     doc["modules"][2]["config"]["text"] = json!(
         "Observe both supplied original images. Report the solid color on the right half of the FIRST image, then that of the SECOND image, in order. Reply only two color words separated by a comma."
     );
-    doc["modules"][3]["config"]["native_codec"] = json!("chat_completions_v1");
     doc["modules"][3]["config"]["media_navigation"] = json!(navigation);
     // Deliberately exercise a small script limit without the legacy opt-in.
     // No transport capacity is declared for this ordinary conversation.

@@ -1156,10 +1156,12 @@ impl Manager {
             "revision": record.revision,
         });
         if receipt.state != "committed" {
-            view["delivery_error"] = json!({
-                "code":"input_delivery_unconfirmed",
-                "message":"Input delivery is unconfirmed; inspect the original command ID, do not resend",
-            });
+            view.as_object_mut()
+                .ok_or_else(|| unavailable("invalid input delivery response projection"))?
+                .insert("delivery_error".into(), json!({
+                    "code":"input_delivery_unconfirmed",
+                    "message":"Input delivery is unconfirmed; inspect the original command ID, do not resend",
+                }));
         }
         Ok(view)
     }
@@ -1447,7 +1449,10 @@ mod tests {
         assert_eq!(record.inputs["cmd1"].state, "committed");
     }
 
-    #[cfg(target_os = "linux")]
+    // This exercises the actual Unix socket protocol against an in-process
+    // daemon stub, not Linux confinement. It also runs on macOS. Non-Unix
+    // Host lifecycle/capability behavior has a separate portable regression.
+    #[cfg(unix)]
     #[tokio::test]
     async fn lost_start_ack_keeps_identity_and_reconciles_without_a_second_start() {
         use nofy_sandbox::protocol::{
@@ -1519,10 +1524,11 @@ mod tests {
             .unwrap();
         });
         let launch = || Launch {
-            program: PathBuf::from("/bin/true"),
+            // The fake daemon never launches this executable.
+            program: std::env::current_exe().unwrap(),
             arguments: vec![],
             environment: BTreeMap::new(),
-            cwd: "/".into(),
+            cwd: dir.path().to_path_buf(),
             sandbox: None,
             timeout: Duration::from_secs(30),
             output_limit: 4096,

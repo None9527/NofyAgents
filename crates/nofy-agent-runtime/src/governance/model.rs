@@ -636,17 +636,16 @@ fn sealed_unknown_outcome(
         unknown_requests: physical.unknown,
     });
     Ok(Some(match result {
-        Ok(response) if response.validate_local_calls().is_err() => {
-            let failure = response.validate_local_calls().unwrap_err();
-            CachedModel::Failed {
-                failure,
-                retry_at_ms: 0,
-                accounting: "deferred_unknown".into(),
-                failure_usage: None,
-                partial_usage,
-            }
-        }
         Ok(response) => {
+            if let Err(failure) = response.validate_local_calls() {
+                return Ok(Some(CachedModel::Failed {
+                    failure,
+                    retry_at_ms: 0,
+                    accounting: "deferred_unknown".into(),
+                    failure_usage: None,
+                    partial_usage,
+                }));
+            }
             let mut response = response.clone();
             if !response.info.provider.is_object() {
                 response.info.provider = json!({"native":response.info.provider});

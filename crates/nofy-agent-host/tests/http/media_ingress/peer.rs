@@ -77,7 +77,6 @@ pub(super) async fn contract_with_mode(live: bool, full_live: bool, network: Opt
     doc["modules"][2]["config"]["text"] = json!(
         "On the very first request, call task with skill delegate and args Wait for image, send_media to exact peer-root, then Done. When a peer actually delivers an image, identify its solid color and reply only the color. If no image in the retained context and asked whether it is present, reply No image. Do not call further tools for color or presence."
     );
-    doc["modules"][3]["config"]["native_codec"] = json!("chat_completions_v1");
     doc["modules"][3]["config"]["media_navigation"] = json!(true);
     doc["modules"].as_array_mut().unwrap().extend([
         json!({"reference":{"id":"messages","version":"1"},"factory":"tool.agent_messages","config":{"media_handoff":true}}),

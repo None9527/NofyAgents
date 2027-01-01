@@ -1740,15 +1740,7 @@ pub(super) fn evaluate(input: &Value, cap: usize, provider: Provider) -> Result<
         Some("admit") => admit(input, provider),
         Some("request") => request(input, cap, provider),
         Some("http_error") => http_error(input, cap, provider),
-        Some("finish_observed") => finish_observed(field(input, "state"), cap, provider),
-        Some("finish") => {
-            let state = field(input, "state");
-            match provider {
-                Provider::Chat => chat_finish(state, cap),
-                Provider::Responses => responses_finish(state, cap),
-                Provider::Messages => messages_finish(state, cap),
-            }
-        }
+        Some("finish") => finish_observed(field(input, "state"), cap, provider),
         Some("native_epoch") if provider == Provider::Chat => Ok(chat_native_epoch(input)),
         _ => Err(reject("phase", "unknown model protocol phase")),
     }
@@ -1757,13 +1749,7 @@ pub(super) fn evaluate(input: &Value, cap: usize, provider: Provider) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{
-        native::NativeCodec,
-        program::{Compiled, Limits, Protocol},
-    };
     use nofy_agent_runtime::Error;
-    use std::sync::Arc;
-    use tokio_util::sync::CancellationToken;
 
     #[test]
     fn malformed_native_control_state_returns_error_instead_of_panicking() {
@@ -1795,187 +1781,24 @@ mod tests {
     }
 
     #[test]
-    fn full_native_structured_providers_match_legacy_control() {
-        let common = include_str!("../../../../../modules/models/chat-completions/common.rhai");
-        for (old_codec, new_codec, source, provider) in [
+    fn native_structured_terminal_validates_usage_and_refusal() {
+        for (provider, state) in [
             (
-                NativeCodec::ResponsesV1,
-                NativeCodec::ResponsesV2,
-                include_str!("../../../../../modules/models/responses/responses.rhai"),
                 Provider::Responses,
+                json!({"request":{"settings":{}},"response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":12,"output_tokens":4}},"trail":[],"attempt":0}),
             ),
             (
-                NativeCodec::MessagesV2,
-                NativeCodec::MessagesV3,
-                include_str!("../../../../../modules/models/messages/messages.rhai"),
                 Provider::Messages,
+                json!({"request":{"settings":{}},"message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"},"usage":{"input_tokens":12,"output_tokens":4},"_native_terminal_usage":true,"trail":[],"attempt":0}),
             ),
         ] {
-            let protocol = Protocol {
-                source: format!("{common}\n{source}\n"),
-                native_codec: Some(old_codec),
-                capabilities: Default::default(),
-                native_epoch: false,
-                request_message_projection: true,
-                media_navigation: true,
-                native_wire_input: true,
-                stream_retained_keys: vec!["request".into(), "trail".into()],
-                limits: Limits {
-                    max_requests: 8,
-                    ..Default::default()
-                },
-            };
-            let old = Compiled::new(Arc::new(protocol.clone())).unwrap();
-            let new = Compiled::new(Arc::new(Protocol {
-                source: String::new(),
-                native_codec: Some(new_codec),
-                ..protocol
-            }))
-            .unwrap();
-            let cap = 4 * 1024 * 1024;
-            let eval = |c: &Compiled, input: Value| {
-                c.evaluate(input, 0, cap, CancellationToken::new())
-                    .map(|x| x.value)
-            };
-            let compare = |input: Value| {
-                let a = eval(&old, input.clone());
-                let b = eval(&new, input.clone());
-                match (a, b) {
-                    (Ok(a), Ok(b)) => assert_eq!(a, b, "{new_codec:?} {} {input}", input["phase"]),
-                    (Err(Error::ModelFailure(a)), Err(Error::ModelFailure(b))) => assert_eq!(
-                        serde_json::to_value(a).unwrap(),
-                        serde_json::to_value(b).unwrap(),
-                        "{new_codec:?} {} {input}",
-                        input["phase"]
-                    ),
-                    (a, b) => panic!("{new_codec:?} {} differs: {a:?} {b:?}", input["phase"]),
-                }
-            };
-            let tool = json!({"type":"function","function":{"name":"inspect","description":"check","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}});
-            let schema = json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false});
-            let hosted = if provider == Provider::Responses {
-                json!([{"type":"web_search"}])
-            } else {
-                json!([{"type":"web_search_20250305","name":"web_search"}])
-            };
-            let base = |settings: Value| json!({"messages":[],"tools":[tool],"settings":settings});
-            for settings in [
-                json!({}),
-                json!({"stream":false,"temperature":0.7,"top_p":0.8,"reasoning_effort":"xhigh","max_output_tokens":100}),
-                json!({"strict_tools":"prefer","json_schema":schema,"structured_output_retries":2,"completion_length_retries":1}),
-                json!({"json_schema":true,"structured_output_fallback":"prompt","tool_choice":"none"}),
-                json!({"json_schema":schema,"tool_choice":{"function":"inspect"}}),
-                json!({"hosted_tools":hosted,"tool_choice":"required","hosted_tool_rounds":2}),
-                json!({"reasoning_summary":"auto","prompt_cache_key":"cache"}),
-                json!({"cache_prompt":true}),
-                json!({"structured_output_retries":1}),
-                json!({"tool_choice":{"function":"unknown"}}),
-            ] {
-                let req = base(settings);
-                let input = json!({"phase":"admit","model":"m","request":req,"endpoint_limits":{"max_output_tokens":200},"max_requests":8});
-                compare(input.clone());
-                if let Ok(admission) = eval(&old, input) {
-                    let request = json!({"phase":"request","model":"m","request":req,"admission":admission,"request_message_projection":true});
-                    compare(request.clone());
-                    let exchange = eval(&old, request).unwrap();
-                    for (status, body) in [
-                        (400, "strict tool limit"),
-                        (400, "response_format not supported with tools"),
-                        (429, r#"{"error":{"code":"rate"}}"#),
-                        (503, "unavailable"),
-                    ] {
-                        compare(
-                            json!({"phase":"http_error","state":exchange["state"],"status":status,"body":body,"retry_after_ms":23}),
-                        );
-                    }
-                }
-            }
-            let state = |settings: Value, body: Value, stop: &str| {
-                let mut st=eval(&old,json!({"phase":"request","model":"m","request":base(settings),"admission":{"max_requests":8,"max_output_tokens":100},"request_message_projection":true})).unwrap()["state"].clone();
-                if provider == Provider::Responses {
-                    st["response"] = json!({"output":body,"status":"completed","usage":{"input_tokens":12,"output_tokens":4}});
-                    if stop == "length" {
-                        st["response"]["incomplete_details"] =
-                            json!({"reason":"max_output_tokens"});
-                    }
-                    if stop == "failed" {
-                        st["response"]["status"] = json!("failed");
-                        st["response"]["error"] = json!({"code":"server_error"});
-                    }
-                } else {
-                    st["message"] = json!({"role":"assistant","content":body,"stop_reason":stop});
-                    st["usage"] = json!({"input_tokens":12,"output_tokens":4,"cache_creation_input_tokens":2,"cache_read_input_tokens":3});
-                }
-                st
-            };
-            let text = |text: &str| {
-                if provider == Provider::Responses {
-                    json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}])
-                } else {
-                    json!([{"type":"text","text":text}])
-                }
-            };
-            let tool_result = |raw: &str| {
-                if provider == Provider::Responses {
-                    json!([{"type":"function_call","call_id":"c","name":"inspect","arguments":raw}])
-                } else {
-                    json!([{"type":"tool_use","id":"c","name":"inspect","input":{},"_raw_arguments":raw}])
-                }
-            };
-            let normal_stop = if provider == Provider::Responses {
-                "stop"
-            } else {
-                "end_turn"
-            };
-            let length_stop = if provider == Provider::Responses {
-                "length"
-            } else {
-                "max_tokens"
-            };
-            let call_stop = if provider == Provider::Responses {
-                "tool_calls"
-            } else {
-                "tool_use"
-            };
-            for terminal in [
-                state(json!({}), text("ok"), normal_stop),
-                state(
-                    json!({"json_schema":schema}),
-                    text(r#"{"answer":"ok"}"#),
-                    length_stop,
-                ),
-                state(json!({"json_schema":schema}), text("bad"), normal_stop),
-                state(
-                    json!({"completion_length_retries":1}),
-                    text("partial"),
-                    length_stop,
-                ),
-                state(
-                    json!({}),
-                    tool_result(r#"{"n":18446744073709551615}"#),
-                    call_stop,
-                ),
-                state(json!({}), tool_result(r#"{"n":"#), call_stop),
-                state(
-                    json!({"completion_length_retries":1}),
-                    tool_result(r#"{"n":"#),
-                    length_stop,
-                ),
-            ] {
-                compare(json!({"phase":"finish","state":terminal}));
-            }
-            if provider == Provider::Responses {
-                compare(json!({"phase":"finish","state":state(json!({}),json!([]),"failed")}));
-                compare(
-                    json!({"phase":"finish","state":state(json!({}),json!([{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"no"}]}]),"stop")}),
-                );
-            } else {
-                compare(
-                    json!({"phase":"finish","state":state(json!({"hosted_tools":hosted,"hosted_tool_rounds":2}),json!([{"type":"server_tool_use","id":"s","name":"web_search","input":{}}]),"pause_turn")}),
-                );
-                compare(json!({"phase":"finish","state":state(json!({}),json!([]),"refusal")}));
-            }
-            compare(json!({"phase":"unrecognized"}));
+            let actual = finish_observed(&state, 65536, provider).unwrap();
+            assert_eq!(actual["response"]["output"], "ok");
+            assert_eq!(
+                actual["observed_usage"],
+                json!({"input_tokens":12,"output_tokens":4})
+            );
+            assert!(actual.get("native_failure").is_none());
         }
     }
 }

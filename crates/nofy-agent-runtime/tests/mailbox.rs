@@ -1649,7 +1649,14 @@ async fn success_steer_boundary(boundary: SuccessSteerBoundary) {
         .unwrap()
         .unwrap();
     let result = if boundary == SuccessSteerBoundary::LostPlanCommit {
-        assert!(matches!(first, Err(Error::Checkpoint(_))), "{first:?}");
+        assert!(
+            matches!(first, Err(Error::Storage(ref fault))
+                    if fault.kind == StorageFailureKind::Fault
+                        && fault.phase == StoragePhase::Operation
+                        && fault.backend == "sqlite"
+                        && fault.native_code.as_deref() == Some("1811")),
+            "{first:?}"
+        );
         assert_eq!(requests.lock().unwrap().len(), 1);
         assert!(effects.lock().unwrap().is_empty());
         assert_eq!(

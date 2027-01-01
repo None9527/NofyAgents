@@ -60,6 +60,9 @@ impl Declaration {
         }
     }
     pub fn resolve(mut self, deps: &BTreeMap<String, ModuleInstance>) -> Result<Protocol, Error> {
+        if self.native_codec.is_some_and(|codec| codec.retired()) {
+            return Err(crate::models::native::retired_error());
+        }
         let source = match self.source {
             Source::Inline { text } => text,
             Source::Artifact {

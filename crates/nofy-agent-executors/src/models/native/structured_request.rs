@@ -11,12 +11,12 @@ type Result<T> = std::result::Result<T, Error>;
 fn opaque_valid(message: &Value, codec: super::NativeCodec) -> bool {
     let value = field(message, "value");
     match codec {
-        super::NativeCodec::ResponsesV1 => {
+        super::NativeCodec::ResponsesV2 => {
             field(message, "provider").as_str() == Some("openai.responses/v1")
                 && value.is_object()
                 && field(value, "type").is_string()
         }
-        super::NativeCodec::MessagesV1 | super::NativeCodec::MessagesV2 => {
+        super::NativeCodec::MessagesV3 => {
             field(message, "provider").as_str() == Some("anthropic.messages/v1")
                 && value.as_object().is_some_and(|m| m.len() == 2)
                 && field(value, "role").as_str() == Some("assistant")
@@ -96,14 +96,14 @@ pub(super) fn render(
         let content = field(message, "content");
         let role = field(message, "role").as_str().unwrap_or("");
         if role == "opaque" && !opaque_valid(message, codec) {
-            let msg = if codec == super::NativeCodec::ResponsesV1 {
+            let msg = if codec == super::NativeCodec::ResponsesV2 {
                 "Responses requires explicit conversion of foreign native history"
             } else {
                 "Messages requires explicit conversion of foreign native history"
             };
             return Err(reject("opaque_history", msg));
         }
-        if codec == super::NativeCodec::ResponsesV1 {
+        if codec == super::NativeCodec::ResponsesV2 {
             match role {
                 "opaque" => push(field(message, "value").clone())?,
                 "system" | "user" => push(json!({"role":role,"content":content}))?,
@@ -310,41 +310,26 @@ mod tests {
     };
     use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
-    fn program(codec: NativeCodec, native: bool) -> Compiled {
-        let (common, wire) = match codec {
-            NativeCodec::ResponsesV1 => (
-                include_str!("../../../../../modules/models/chat-completions/common.rhai"),
-                include_str!("../../../../../modules/models/responses/responses.rhai"),
-            ),
-            NativeCodec::MessagesV2 => (
-                include_str!("../../../../../modules/models/chat-completions/common.rhai"),
-                include_str!("../../../../../modules/models/messages/messages.rhai"),
-            ),
-            _ => panic!("unsupported fixture"),
-        };
+    fn program(codec: NativeCodec) -> Compiled {
         Compiled::new(Arc::new(Protocol {
-            source: format!("{common}\n{wire}\n"),
-            native_codec: native.then_some(codec),
+            source: String::new(),
+            native_codec: Some(codec),
             capabilities: Default::default(),
             native_epoch: false,
-            request_message_projection: native,
+            request_message_projection: true,
             media_navigation: false,
             native_wire_input: false,
-            stream_retained_keys: vec!["request".into(), "trail".into()],
-            limits: Limits {
-                max_eval_memory_bytes: 128 * 1024 * 1024,
-                ..Default::default()
-            },
+            stream_retained_keys: vec![],
+            limits: Limits::default(),
         }))
         .unwrap()
     }
     #[test]
-    fn responses_and_messages_project_all_batches_into_exact_legacy_wire_request() {
+    fn responses_and_messages_batch_projection_equals_full_native_wire_request() {
         let cap = 4 * 1024 * 1024;
-        for codec in [NativeCodec::ResponsesV1, NativeCodec::MessagesV2] {
-            let old = program(codec, false);
-            let new = program(codec, true);
-            let opaque = if codec == NativeCodec::ResponsesV1 {
+        for codec in [NativeCodec::ResponsesV2, NativeCodec::MessagesV3] {
+            let new = program(codec);
+            let opaque = if codec == NativeCodec::ResponsesV2 {
                 json!({"role":"opaque","provider":"openai.responses/v1","value":{"type":"reasoning","id":"r","encrypted_content":"sig"}})
             } else {
                 json!({"role":"opaque","provider":"anthropic.messages/v1","value":{"role":"assistant","content":[{"type":"thinking","thinking":"思考","signature":"sig"}]}})
@@ -366,8 +351,25 @@ mod tests {
             for cache_prompt in [true, false] {
                 let settings = json!({"reasoning_effort":"high","cache_prompt":cache_prompt,"json_schema":{"type":"object","properties":{"answer":{"type":"string"}}},"structured_output_fallback":"prompt","tool_choice":"none"});
                 let cancel = CancellationToken::new();
-                let full = json!({"phase":"request","model":"stub","request":{"messages":messages,"tools":[],"settings":settings},"admission":{"max_requests":1}});
-                let baseline = old.evaluate(full, 0, cap, cancel.clone()).unwrap().value;
+                let full = json!({"phase":"request","model":"stub","request":{"messages":messages,"tools":[],"settings":settings},"admission":{"max_requests":1},"request_message_projection":true});
+                let full_exchange = new.evaluate(full, 0, cap, cancel.clone()).unwrap().value;
+                let full_projection = new.evaluate(json!({"phase":"request_messages","messages":full_exchange["project_messages"]}),0,cap,cancel.clone()).unwrap().value;
+                let mut baseline = full_exchange["body"].clone();
+                if codec == NativeCodec::MessagesV3 {
+                    apply_messages(
+                        &mut baseline,
+                        full_projection.as_array().unwrap().clone(),
+                        &settings,
+                        cap,
+                        false,
+                    )
+                    .unwrap();
+                } else {
+                    baseline
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("input".into(), full_projection);
+                }
                 let shell = json!({"phase":"request","model":"stub","request":{"messages":[],"tools":[],"settings":settings},"admission":{"max_requests":1},"request_message_projection":true});
                 let initial = new.evaluate(shell, 0, cap, cancel.clone()).unwrap().value;
                 let mut projected = Vec::new();
@@ -395,21 +397,24 @@ mod tests {
                     .value;
                 projected.extend(suffix.as_array().unwrap().iter().cloned());
                 let mut body = field(&initial, "body").clone();
-                if codec == NativeCodec::MessagesV2 {
+                if codec == NativeCodec::MessagesV3 {
                     apply_messages(&mut body, projected, &settings, cap, false).unwrap();
                 } else {
                     body.as_object_mut()
                         .unwrap()
                         .insert("input".into(), Value::Array(projected));
                 }
-                assert_eq!(
-                    body,
-                    field(&baseline, "body").clone(),
-                    "{codec:?} cache={cache_prompt}"
+                let encoded = body.to_string();
+                assert!(
+                    encoded.contains("18446744073709551615")
+                        && encoded.contains("sig")
+                        && encoded.contains("batch 33")
+                        && encoded.contains("last")
                 );
+                assert_eq!(body, baseline, "{codec:?} cache={cache_prompt}");
                 assert_eq!(
                     serde_json::to_vec(&body).unwrap(),
-                    serde_json::to_vec(field(&baseline, "body")).unwrap()
+                    serde_json::to_vec(&baseline).unwrap()
                 );
             }
         }

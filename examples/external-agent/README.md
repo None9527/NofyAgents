@@ -13,7 +13,7 @@ Everything in this directory uses only the public `nofy.kernel` HTTP API, `nofy.
         │     (NO --preset-dir, NO --module-dir, 0 Omni presets/modules loaded)
         │
         ├── deploys pure `nofy.deployment/v1` document (`config-auditor`)
-        │     ├── protocol/model.rhai + resource.model_connection + model.programmed
+        │     ├── source-free native provider + resource.model_connection + model.programmed
         │     ├── tools/manifest.json + tools/auditor.py via tool.process + resource.process_sandbox
         │     ├── required_policies: policy.tool_scope + policy.approval (policy.on_tools)
         │     └── required_governance: resource.budget + governance.budget
@@ -83,6 +83,8 @@ OPENAI_API_KEY=... python3 examples/external-agent/driver.py \
   --model your-model-id \
   --api-key-env OPENAI_API_KEY
 ```
+
+The independent third-party Chat Completions script remains an optional SDK extension example: use `--custom-protocol --protocol chat_completions`. It is not an official provider fallback. The default for all three official protocols is source-free native execution.
 
 ## File Layout
 

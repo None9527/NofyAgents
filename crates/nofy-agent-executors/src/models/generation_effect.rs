@@ -29,6 +29,9 @@ impl GenerationRoutePolicy {
             return Err(invalid("too many trusted generation routes"));
         }
         for grant in &grants {
+            if grant.codec.retired() {
+                return Err(super::native::retired_error());
+            }
             let base = reqwest::Url::parse(&grant.base_url)
                 .map_err(|_| invalid("invalid trusted generation route"))?;
             if grant.base_url.len() > 4096
@@ -68,24 +71,24 @@ impl GenerationEffectAuthority for BoundGenerationAuthority<'_> {
 
 fn path_for(codec: NativeCodec) -> &'static str {
     match codec {
-        NativeCodec::ChatCompletionsV1 | NativeCodec::ChatCompletionsV2 => "chat/completions",
-        NativeCodec::ResponsesV1 | NativeCodec::ResponsesV2 => "responses",
-        NativeCodec::MessagesV1 | NativeCodec::MessagesV2 | NativeCodec::MessagesV3 => "messages",
+        NativeCodec::ChatCompletionsV2 => "chat/completions",
+        NativeCodec::ResponsesV2 => "responses",
+        NativeCodec::MessagesV3 => "messages",
+        _ => "",
     }
 }
 
 fn official_base(codec: NativeCodec, base: &str) -> bool {
     match codec {
-        NativeCodec::ChatCompletionsV1 | NativeCodec::ChatCompletionsV2 => matches!(
+        NativeCodec::ChatCompletionsV2 => matches!(
             base,
             "https://api.openai.com/v1/"
                 | "https://api.deepseek.com/v1/"
                 | "https://api.deepseek.com/"
         ),
-        NativeCodec::ResponsesV1 | NativeCodec::ResponsesV2 => base == "https://api.openai.com/v1/",
-        NativeCodec::MessagesV1 | NativeCodec::MessagesV2 | NativeCodec::MessagesV3 => {
-            base == "https://api.anthropic.com/v1/"
-        }
+        NativeCodec::ResponsesV2 => base == "https://api.openai.com/v1/",
+        NativeCodec::MessagesV3 => base == "https://api.anthropic.com/v1/",
+        _ => false,
     }
 }
 fn keys(value: &Value, allowed: &[&str]) -> bool {
@@ -99,7 +102,7 @@ fn local_tools(body: &Value, codec: NativeCodec) -> bool {
     };
     tools.as_array().is_some_and(|tools| {
         tools.iter().all(|tool| match codec {
-            NativeCodec::ChatCompletionsV1 | NativeCodec::ChatCompletionsV2 => {
+            NativeCodec::ChatCompletionsV2 => {
                 tool["type"] == "function"
                     && keys(tool, &["type", "function"])
                     && keys(
@@ -111,7 +114,7 @@ fn local_tools(body: &Value, codec: NativeCodec) -> bool {
                         .and_then(|function| function.get("name"))
                         .is_some_and(Value::is_string)
             }
-            NativeCodec::ResponsesV1 | NativeCodec::ResponsesV2 => {
+            NativeCodec::ResponsesV2 => {
                 tool["type"] == "function"
                     && keys(
                         tool,
@@ -119,7 +122,7 @@ fn local_tools(body: &Value, codec: NativeCodec) -> bool {
                     )
                     && tool["name"].is_string()
             }
-            NativeCodec::MessagesV1 | NativeCodec::MessagesV2 | NativeCodec::MessagesV3 => {
+            NativeCodec::MessagesV3 => {
                 keys(
                     tool,
                     &[
@@ -132,63 +135,59 @@ fn local_tools(body: &Value, codec: NativeCodec) -> bool {
                 ) && tool["name"].is_string()
                     && tool["input_schema"].is_object()
             }
+            _ => false,
         })
     })
 }
 fn allowed_message_blocks(body: &Value, codec: NativeCodec) -> bool {
     match codec {
-        NativeCodec::ResponsesV1 | NativeCodec::ResponsesV2 => {
-            body["input"].as_array().is_some_and(|items| {
-                items
-                    .iter()
-                    .all(|item| match item.get("type").and_then(Value::as_str) {
-                        None => matches!(
-                            item["role"].as_str(),
-                            Some("user" | "assistant" | "system" | "developer")
-                        ),
-                        Some(
-                            "message" | "function_call" | "function_call_output" | "reasoning",
-                        ) => true,
-                        _ => false,
-                    })
-            })
-        }
-        NativeCodec::MessagesV1 | NativeCodec::MessagesV2 | NativeCodec::MessagesV3 => {
-            body["messages"].as_array().is_some_and(|messages| {
-                messages.iter().all(|message| {
-                    matches!(message["role"].as_str(), Some("user" | "assistant"))
-                        && message["content"].as_array().is_some_and(|blocks| {
-                            blocks.iter().all(|block| {
-                                matches!(
-                                    block["type"].as_str(),
-                                    Some(
-                                        "text"
-                                            | "image"
-                                            | "tool_use"
-                                            | "tool_result"
-                                            | "thinking"
-                                            | "redacted_thinking"
-                                    )
+        NativeCodec::ResponsesV2 => body["input"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .all(|item| match item.get("type").and_then(Value::as_str) {
+                    None => matches!(
+                        item["role"].as_str(),
+                        Some("user" | "assistant" | "system" | "developer")
+                    ),
+                    Some("message" | "function_call" | "function_call_output" | "reasoning") => {
+                        true
+                    }
+                    _ => false,
+                })
+        }),
+        NativeCodec::MessagesV3 => body["messages"].as_array().is_some_and(|messages| {
+            messages.iter().all(|message| {
+                matches!(message["role"].as_str(), Some("user" | "assistant"))
+                    && message["content"].as_array().is_some_and(|blocks| {
+                        blocks.iter().all(|block| {
+                            matches!(
+                                block["type"].as_str(),
+                                Some(
+                                    "text"
+                                        | "image"
+                                        | "tool_use"
+                                        | "tool_result"
+                                        | "thinking"
+                                        | "redacted_thinking"
                                 )
-                            })
-                        })
-                })
-            })
-        }
-        NativeCodec::ChatCompletionsV1 | NativeCodec::ChatCompletionsV2 => {
-            body["messages"].as_array().is_some_and(|messages| {
-                messages.iter().all(|message| {
-                    matches!(
-                        message["role"].as_str(),
-                        Some("user" | "assistant" | "system" | "developer" | "tool" | "function")
-                    ) && message.get("tool_calls").is_none_or(|calls| {
-                        calls.as_array().is_some_and(|calls| {
-                            calls.iter().all(|call| call["type"] == "function")
+                            )
                         })
                     })
+            })
+        }),
+        NativeCodec::ChatCompletionsV2 => body["messages"].as_array().is_some_and(|messages| {
+            messages.iter().all(|message| {
+                matches!(
+                    message["role"].as_str(),
+                    Some("user" | "assistant" | "system" | "developer" | "tool" | "function")
+                ) && message.get("tool_calls").is_none_or(|calls| {
+                    calls
+                        .as_array()
+                        .is_some_and(|calls| calls.iter().all(|call| call["type"] == "function"))
                 })
             })
-        }
+        }),
+        _ => false,
     }
 }
 fn pure_body(codec: NativeCodec, model: &str, body: &Value) -> bool {
@@ -199,7 +198,7 @@ fn pure_body(codec: NativeCodec, model: &str, body: &Value) -> bool {
         return false;
     }
     match codec {
-        NativeCodec::ChatCompletionsV1 | NativeCodec::ChatCompletionsV2 => {
+        NativeCodec::ChatCompletionsV2 => {
             keys(
                 body,
                 &[
@@ -219,7 +218,7 @@ fn pure_body(codec: NativeCodec, model: &str, body: &Value) -> bool {
                 ],
             ) && body.get("store").is_none_or(|v| v == false)
         }
-        NativeCodec::ResponsesV1 | NativeCodec::ResponsesV2 => {
+        NativeCodec::ResponsesV2 => {
             keys(
                 body,
                 &[
@@ -238,7 +237,7 @@ fn pure_body(codec: NativeCodec, model: &str, body: &Value) -> bool {
                 ],
             ) && body["store"] == false
         }
-        NativeCodec::MessagesV1 | NativeCodec::MessagesV2 | NativeCodec::MessagesV3 => keys(
+        NativeCodec::MessagesV3 => keys(
             body,
             &[
                 "model",
@@ -254,6 +253,7 @@ fn pure_body(codec: NativeCodec, model: &str, body: &Value) -> bool {
                 "top_p",
             ],
         ),
+        _ => false,
     }
 }
 
@@ -349,21 +349,21 @@ mod tests {
     #[test]
     fn native_effect_classifier_rejects_hosted_storage_and_unrecognized_fields() {
         let chat = json!({"model":"m","messages":[{"role":"user","content":"hello"}],"tools":[{"type":"function","function":{"name":"x","parameters":{"type":"object","properties":{"store":{"type":"boolean"}}}}}]});
-        assert!(pure_body(NativeCodec::ChatCompletionsV1, "m", &chat));
+        assert!(pure_body(NativeCodec::ChatCompletionsV2, "m", &chat));
         let mut response = json!({"model":"m","input":[{"role":"user","content":"hi"}],"store":false,"tools":[{"type":"function","name":"x","parameters":{"type":"object"}}]});
-        assert!(pure_body(NativeCodec::ResponsesV1, "m", &response));
+        assert!(pure_body(NativeCodec::ResponsesV2, "m", &response));
         response["store"] = json!(true);
-        assert!(!pure_body(NativeCodec::ResponsesV1, "m", &response));
+        assert!(!pure_body(NativeCodec::ResponsesV2, "m", &response));
         response["store"] = json!(false);
         response["tools"] = json!([{"type":"web_search"}]);
-        assert!(!pure_body(NativeCodec::ResponsesV1, "m", &response));
+        assert!(!pure_body(NativeCodec::ResponsesV2, "m", &response));
         response["tools"] = json!([]);
         response["background"] = json!(true);
-        assert!(!pure_body(NativeCodec::ResponsesV1, "m", &response));
+        assert!(!pure_body(NativeCodec::ResponsesV2, "m", &response));
         let messages = json!({"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}],"tools":[{"name":"x","input_schema":{"type":"object"}}]});
-        assert!(pure_body(NativeCodec::MessagesV2, "m", &messages));
+        assert!(pure_body(NativeCodec::MessagesV3, "m", &messages));
         let mut hosted = messages.clone();
         hosted["tools"] = json!([{"type":"web_search","name":"search"}]);
-        assert!(!pure_body(NativeCodec::MessagesV2, "m", &hosted));
+        assert!(!pure_body(NativeCodec::MessagesV3, "m", &hosted));
     }
 }

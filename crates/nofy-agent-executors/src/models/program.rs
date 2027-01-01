@@ -378,7 +378,7 @@ impl Protocol {
     /// Native ordered codecs are lossless data-plane renderers by contract.
     /// A control evaluator limit cannot become their implicit wire size.
     pub(crate) fn uses_native_wire_input(&self) -> bool {
-        self.native_codec.is_some() && self.request_message_projection
+        self.has_native_control() && self.request_message_projection
     }
 
     pub(crate) fn wire_input_cap(&self) -> usize {
@@ -412,6 +412,7 @@ impl Protocol {
             }
             #[cfg(not(feature = "rhai"))]
             {
+                self.validate_declaration()?;
                 Err(invalid(
                     "scripted model protocol requires enabling the rhai feature",
                 ))
@@ -423,6 +424,11 @@ impl Protocol {
             .is_some_and(|codec| codec.has_native_control())
     }
     fn validate_declaration(&self) -> Result<(), Error> {
+        if self.native_codec.is_some_and(|codec| codec.retired())
+            || crate::models::native::retired_official_source(&self.source)
+        {
+            return Err(crate::models::native::retired_error());
+        }
         self.limits.validate()?;
         if (self.native_wire_input || self.limits.max_wire_input_bytes.is_some())
             && !self.uses_native_wire_input()
@@ -431,9 +437,7 @@ impl Protocol {
                 "explicit native wire limits require ordered native request input",
             ));
         }
-        if self.media_navigation
-            && (self.native_codec.is_none() || !self.request_message_projection)
-        {
+        if self.media_navigation && !self.uses_native_wire_input() {
             return Err(invalid(
                 "media navigation requires native ordered request projection",
             ));
@@ -442,25 +446,7 @@ impl Protocol {
             && !codec.validates_control(&self.source)
         {
             return Err(invalid(
-                "native codec requires its exact versioned control source",
-            ));
-        }
-        // The versioned Responses/Messages projection requires the matching
-        // native body assembler. Legacy/custom programs keep their original
-        // generic message projection contract; do not silently send a body
-        // finalized for a different wire shape.
-        if self.request_message_projection
-            && self.native_codec.is_none()
-            && [
-                crate::models::native::NativeCodec::ResponsesV1,
-                crate::models::native::NativeCodec::MessagesV1,
-                crate::models::native::NativeCodec::MessagesV2,
-            ]
-            .iter()
-            .any(|codec| codec.validates_control(&self.source))
-        {
-            return Err(invalid(
-                "this versioned request projection requires its native codec",
+                "native codec requires source-free versioned native control",
             ));
         }
         let unique = self
@@ -1015,7 +1001,7 @@ impl Compiled {
             ResidentStreamState::Native(native) => {
                 let state = native.into_state();
                 count_encoded(&state, self.program.limits.max_state_bytes)?;
-                self.evaluate(json!({"phase":if self.program.native_codec.is_some_and(|codec| codec.has_native_control()) {"finish_observed"} else {"finish"},"state":state}), spent, cap, cancel)
+                self.evaluate(json!({"phase":"finish","state":state}), spent, cap, cancel)
             }
             #[cfg(feature = "rhai")]
             ResidentStreamState::Rhai(state) => {
@@ -1204,10 +1190,9 @@ mod tests {
         };
         assert_eq!(protocol.wire_input_cap(), 1024 * 1024);
         for codec in [
-            NativeCodec::ChatCompletionsV1,
-            NativeCodec::ResponsesV1,
-            NativeCodec::MessagesV1,
-            NativeCodec::MessagesV2,
+            NativeCodec::ChatCompletionsV2,
+            NativeCodec::ResponsesV2,
+            NativeCodec::MessagesV3,
         ] {
             protocol.native_codec = Some(codec);
             protocol.native_wire_input = false;
@@ -1224,47 +1209,46 @@ mod tests {
 
     #[test]
     fn chat_request_uses_bounded_input_scaled_protocol_memory_and_preserves_wire() {
-        let common = include_str!("../../../../modules/models/chat-completions/common.rhai");
-        let chat =
-            include_str!("../../../../modules/models/chat-completions/chat_completions.rhai");
-        let make = |chat: &str, budget: usize| Protocol {
-            source: format!("{common}\n{chat}"),
+        let new = Protocol {
+            source: String::new(),
             capabilities: Default::default(),
-            native_codec: None,
+            native_codec: Some(crate::models::native::NativeCodec::ChatCompletionsV2),
             native_epoch: true,
-            request_message_projection: budget > MAX_EVAL_MEMORY_BYTES,
+            request_message_projection: true,
             media_navigation: false,
             native_wire_input: false,
-            stream_retained_keys: vec!["request".into(), "trail".into()],
+            stream_retained_keys: vec![],
             limits: Limits {
                 max_requests: 8,
-                max_eval_memory_bytes: budget,
+                max_eval_memory_bytes: MAX_MODEL_PROTOCOL_EVAL_MEMORY_BYTES,
                 ..Default::default()
             },
         };
-        let new = make(chat, MAX_MODEL_PROTOCOL_EVAL_MEMORY_BYTES);
         let render = |protocol: &Protocol, mut input: Value| -> Result<Value, Error> {
-            let original = if protocol.request_message_projection {
-                input["request_message_projection"] = json!(true);
-                std::mem::replace(&mut input["request"]["messages"], json!([]))
-            } else {
-                json!([])
-            };
-            let mut exchange = protocol.pure(input)?;
-            if let Some(suffix) = exchange.as_object_mut().unwrap().remove("project_messages") {
-                let mut wire = Vec::new();
-                for list in [&original, &suffix] {
-                    for batch in list.as_array().unwrap().chunks(32) {
-                        let projected =
-                            protocol.pure(json!({"phase":"request_messages","messages":batch}))?;
-                        wire.extend(projected.as_array().unwrap().iter().cloned());
-                    }
+            let original = std::mem::replace(&mut input["request"]["messages"], json!([]));
+            input["request_message_projection"] = json!(true);
+            let compiled = Compiled::new(Arc::new(protocol.clone()))?;
+            let cancel = CancellationToken::new();
+            let cap = protocol.limits.max_input_bytes;
+            let mut exchange = compiled.evaluate(input, 0, cap, cancel.clone())?.value;
+            let suffix = exchange
+                .as_object_mut()
+                .unwrap()
+                .remove("project_messages")
+                .unwrap();
+            let mut wire = Vec::new();
+            for list in [&original, &suffix] {
+                for batch in list.as_array().unwrap().chunks(32) {
+                    let projected = protocol.native_codec.unwrap().render_wire(
+                        &json!({"phase":"request_messages","messages":batch}),
+                        protocol.wire_input_cap(),
+                    )?;
+                    wire.extend(projected.as_array().unwrap().iter().cloned());
                 }
-                exchange["body"]["messages"] = json!(wire);
             }
+            exchange["body"]["messages"] = json!(wire);
             Ok(exchange)
         };
-
         assert_eq!(new.limits.memory_for_input(128), MAX_EVAL_MEMORY_BYTES);
         assert_eq!(
             new.limits.memory_for_input(usize::MAX),
@@ -1313,55 +1297,18 @@ mod tests {
                 real["body"]["messages"].as_array().unwrap().len(),
                 req["messages"].as_array().unwrap().len()
             );
-            if let Ok(old_path) = std::env::var("NOFY_PROTOCOL_OLD_CHAT_SOURCE") {
-                let old = std::fs::read_to_string(old_path).unwrap();
-                let prior = make(&old, MAX_EVAL_MEMORY_BYTES);
-                let old_error = prior
-                    .pure(input.clone())
-                    .expect_err("old protocol memory rejection must reproduce offline");
-                assert!(
-                    matches!(old_error,Error::ModelFailure(ref f) if f.code.as_deref()==Some("memory_limit"))
-                );
-                let mut small = input.clone();
-                small["request"]["messages"]
-                    .as_array_mut()
-                    .unwrap()
-                    .truncate(12);
-                let mut reference = prior.pure(small.clone()).unwrap();
-                reference["state"]["request"]["messages"] = json!([]);
-                let mut candidate = render(&new, small).unwrap();
-                candidate["state"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("deferred_messages");
-                assert!(
-                    reference == candidate,
-                    "small-request wire and append-only state semantics unchanged"
-                );
-                // Compare every element of the actual request against the old
-                // formatter on small independent slices. Its monolithic whole
-                // request already reproduced the memory rejection above.
-                let mut reference_wire = Vec::new();
-                let mut reference_body = None;
-                for batch in req["messages"].as_array().unwrap().chunks(16) {
-                    let mut slice = input.clone();
-                    slice["request"]["messages"] = json!(batch);
-                    let mut reference = prior.pure(slice).expect("offline reference slice");
-                    let wire = reference["body"]
-                        .as_object_mut()
-                        .unwrap()
-                        .remove("messages")
-                        .unwrap();
-                    reference_wire.extend(wire.as_array().unwrap().iter().cloned());
-                    reference_body = Some(reference["body"].clone());
-                }
-                let mut reference = reference_body.unwrap();
-                reference["messages"] = json!(reference_wire);
-                assert!(
-                    reference == real["body"],
-                    "lossless exact large wire parity"
-                );
-            }
+            let full = new
+                .native_codec
+                .unwrap()
+                .render_wire(
+                    &json!({"phase":"request_messages","messages":req["messages"]}),
+                    new.wire_input_cap(),
+                )
+                .unwrap();
+            assert_eq!(
+                real["body"]["messages"], full,
+                "lossless exact large wire parity"
+            );
             eprintln!(
                 "exact long request offline rendered, {} input bytes, {} messages",
                 serde_json::to_vec(&req).unwrap().len(),

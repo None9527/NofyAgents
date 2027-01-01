@@ -134,6 +134,19 @@ async fn whole_instance_migration_preserves_real_runs_budgets_queue_and_latest_r
     let ready = prepare(&server, &release, false, "move", &first).await;
     assert_eq!(ready["phase"], "prepared");
     assert_eq!(current(&server).await["writable"], false);
+    // The already-admitted original command has a durable receipt; its exact
+    // replay is observation, not a new mutation during the prepared cut.
+    let replay = request(
+        &server,
+        reqwest::Method::POST,
+        "/api/v1/runs",
+        ADMIN,
+        submission(&release, "queued-original"),
+    )
+    .await;
+    assert_eq!(replay.0, 200, "{}", replay.1);
+    assert_eq!(replay.1["created"], false);
+    assert_eq!(replay.1["run_id"], "queued-original");
     let rejected = request(
         &server,
         reqwest::Method::POST,
@@ -144,6 +157,13 @@ async fn whole_instance_migration_preserves_real_runs_budgets_queue_and_latest_r
     .await;
     assert_eq!(rejected.0, 409, "{}", rejected.1);
     assert_eq!(rejected.1["error"]["code"], "runtime_conflict");
+    assert_eq!(
+        rejected.1["error"]["details"]["kind"],
+        "placement_read_only"
+    );
+    assert_eq!(rejected.1["error"]["details"]["backend"], "sqlite");
+    assert_eq!(rejected.1["error"]["details"]["phase"], "operation");
+    assert_eq!(rejected.1["error"]["details"]["native_code"], "8");
     assert!(
         host.store()
             .unwrap()

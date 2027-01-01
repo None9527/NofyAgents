@@ -243,6 +243,72 @@ async fn shipped_human_and_escalation_packages_resume_only_remaining_real_effect
 }
 
 #[tokio::test]
+async fn shipped_escalation_unconfirmed_http_effect_requires_reconciliation_not_human_widening() {
+    let narrow = Arc::new(AtomicUsize::new(0));
+    let wide = Arc::new(AtomicUsize::new(0));
+    let n = narrow.clone();
+    let w = wide.clone();
+    let service = serve(
+        Router::new()
+            .route(
+                "/effects/normal",
+                route_post(move || {
+                    let n = n.clone();
+                    async move {
+                        // A real external effect followed by a gateway/server
+                        // failure cannot prove the operation did not complete.
+                        n.fetch_add(1, Ordering::SeqCst);
+                        (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"uncertain":true})),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/effects/elevated",
+                route_post(move || {
+                    let w = w.clone();
+                    async move { Json(json!({"effect":w.fetch_add(1, Ordering::SeqCst)+1})) }
+                }),
+            ),
+    )
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let host = host(directory.path(), Arc::new(AtomicUsize::new(0))).await;
+    let server = serve(host.router()).await;
+    let document = package_system(directory.path(), &service.url);
+    let release = publish_doc(&server, document).await["release"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let stop = CancellationToken::new();
+    let worker_stop = stop.clone();
+    let worker = tokio::spawn(async move { host.run_worker(worker_stop, 3).await.unwrap() });
+    post(&server,"/api/v1/runs",json!({"run_id":"unknown","thread_id":"unknown","system":"foundation-system","release":release,"program":"escalate"})).await;
+    let state = outcome(&server, "unknown").await;
+    assert_eq!(state["status"], "paused", "{state}");
+    let recovery = read_humans(&server, "unknown").await;
+    assert!(
+        recovery["human_gates"].as_array().unwrap().is_empty(),
+        "{recovery}"
+    );
+    assert!(
+        recovery["reconciliation"]["children"]["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|target| target["call"]["name"] == "normal"
+                && target["call"]["id"] == "node:normal:0"),
+        "{recovery}"
+    );
+    assert_eq!(narrow.load(Ordering::SeqCst), 1);
+    assert_eq!(wide.load(Ordering::SeqCst), 0);
+    stop.cancel();
+    worker.await.unwrap();
+}
+
+#[tokio::test]
 async fn human_recovery_discovers_direct_and_nested_frozen_paths_without_client_guesses() {
     let effects = Arc::new(AtomicUsize::new(0));
     let service = human::effect_service(effects.clone()).await;

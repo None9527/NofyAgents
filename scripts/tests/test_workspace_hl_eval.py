@@ -59,6 +59,8 @@ from live_eval.workspace_hl_runner import (  # noqa: E402
     ScriptedHLProvider,
     _run_truthful_leakage_audit,
     _closure_gate,
+    _terminal_observation,
+    _failed_turn_evidence,
     classify_turn,
     _stage_wave_train_fixtures,
     run_offline_closed_loop,
@@ -110,6 +112,51 @@ class WorkspaceHLClosureTests(unittest.TestCase):
             row = classify_turn(mismatch, settled, terminal_kind=None, observer_timeout=False,
                                 status="failed", terminal_model_failure_code=code)
             self.assertEqual(row["classification"], "runtime_observation_mismatch")
+
+    def test_failed_turn_keeps_exact_terminal_and_receipt_identity_without_raw_body(self) -> None:
+        secret = "registered-secret-never-export"
+        body = "raw provider body and private tool arguments " + secret
+        scrubber = SecretScrubber([secret])
+        class DoNotTraverse:
+            def __str__(self):
+                raise AssertionError("arbitrary diagnostic body must not be rendered or traversed")
+        reason = {"kind": "approval", "request": {
+            "run_id": "root", "thread_id": "thread", "step": 4, "policy_id": "policy",
+            "call": {"id": "call-3", "name": "write_file", "arguments": {
+                "content": body, "opaque": DoNotTraverse()
+            }},
+        }, "error": body}
+        result = {"status":"paused","job_status":"waiting","outcome":{"kind":"paused","reason":reason}}
+        observation = _terminal_observation(result, {
+            "cursor": 39, "timestamp_ms": 1000,
+            "event":{"type":"terminated","status":"paused","reason":reason},
+        }, False, scrubber)
+        self.assertEqual(observation["status"], "paused")
+        self.assertEqual(observation["job_status"], "waiting")
+        self.assertFalse(observation["observer_timeout"])
+        terminal = observation["latest_root_terminal_event"]
+        self.assertEqual(terminal["cursor"], 39)
+        self.assertEqual(terminal["status"], "paused")
+        self.assertEqual(terminal["reason"]["kind"], "approval")
+        self.assertEqual(terminal["reason"]["approval_request"]["call_id"], "call-3")
+        self.assertEqual(terminal["reason"]["approval_request"]["step"], 4)
+        self.assertEqual(len(terminal["reason"]["reason_projection_sha256"]), 64)
+        evidence = _failed_turn_evidence({
+            "turn_id":"wave1-attempt-1","run_id":"root","session_id":"session",
+            "terminal_observation":observation,
+            "attribution":{"terminal_kind":body,"status":"paused","terminal_model_failure_code":body},
+            "provider_attempts":[{"attempt_id":4,"status":"completed","http_status":200,
+                                  "diagnostic_kind":body,"raw":body}],
+            "output":body,
+        }, scrubber)
+        self.assertEqual(evidence["provider_receipts"], [{"attempt_id":4,"status":"completed",
+                                                           "http_status":200,"diagnostic_kind":None}])
+        self.assertIsNone(evidence["attribution"]["terminal_kind"])
+        self.assertIsNone(evidence["attribution"]["terminal_model_failure_code"])
+        encoded = json.dumps(evidence)
+        self.assertNotIn("raw provider body", encoded)
+        self.assertNotIn(secret, encoded)
+        self.assertNotIn("arguments", encoded)
 
     def test_closure_gate_fail_closed_for_missing_evidence(self) -> None:
         cal={"calibrated":True}
@@ -787,7 +834,8 @@ class WorkspaceHLOfflineE2ETests(unittest.TestCase):
                 nofy_bin=nofy,
                 keep_state=False,
             )
-            self.assertTrue(summary["ok"], f"real-daemon offline HL failed: {summary.get('failure')}")
+            self.assertTrue(summary["ok"], f"real-daemon offline HL failed: {summary.get('failure')}; "
+                                          f"failed_turn={summary.get('failed_turn')}")
             self.assertEqual(summary["executor"], "nofy-isolated-host")
             self.assertEqual(summary["oracle_backend"], "nofy-native-sandbox-verifier")
             self.assertEqual(summary["paid_requests"], 0)

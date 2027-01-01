@@ -24,20 +24,11 @@ pub(super) fn response_error(error: &Value) -> Error {
 pub(crate) struct ResponsesStream {
     state: Value,
     meter: Meter,
-    native_control: bool,
 }
 impl ResponsesStream {
     pub(crate) fn new(state: Value, cap: usize) -> Result<Self> {
         let meter = Meter::new(&state, cap)?;
-        Ok(Self {
-            state,
-            meter,
-            native_control: false,
-        })
-    }
-    pub(crate) fn with_native_control(mut self, enabled: bool) -> Self {
-        self.native_control = enabled;
-        self
+        Ok(Self { state, meter })
     }
     pub(crate) fn into_state(self) -> Value {
         self.state
@@ -117,16 +108,6 @@ impl ResponsesStream {
                         || nullable_array(field(&self.state, "completed"))?
                             .iter()
                             .any(|v| v.as_bool() != Some(true));
-                    if incomplete && !self.native_control {
-                        return Err(reject(
-                            "truncated_stream",
-                            if items.is_empty() {
-                                "Responses has no completed output items"
-                            } else {
-                                "Responses left an output item incomplete"
-                            },
-                        ));
-                    }
                     if !incomplete {
                         object(&mut response)?
                             .insert("output".into(), Value::Array(items.to_vec()));
@@ -140,15 +121,11 @@ impl ResponsesStream {
                     }
                 }
                 let state = object(&mut self.state)?;
-                if self.native_control {
-                    meter.insert(state, "_native_terminal_event", json!(kind))?;
-                }
+                meter.insert(state, "_native_terminal_event", json!(kind))?;
                 meter.replace(field_mut(state, "response")?, response)?;
                 return Ok(json!({"deltas":[],"finished":true}));
             }
-            "response.failed" | "response.cancelled"
-                if self.native_control && field(&data, "response").is_object() =>
-            {
+            "response.failed" | "response.cancelled" if field(&data, "response").is_object() => {
                 let mut response = field(&data, "response").clone();
                 let event_status = if kind == "response.failed" {
                     "failed"
@@ -197,26 +174,34 @@ mod tests {
     use tokio_util::sync::CancellationToken;
     #[test]
     fn native_provider_failure_and_cancel_preserve_boundary() {
-        let codec = NativeCodec::ResponsesV1;
-        let old = Compiled::new(Arc::new(protocol(None))).unwrap();
+        let codec = NativeCodec::ResponsesV2;
         let new = Compiled::new(Arc::new(protocol(Some(codec)))).unwrap();
         let cap = 4 * 1024 * 1024;
         let cancel = CancellationToken::new();
         let payload =
             json!({"type":"response.failed","response":{"error":{"code":"server_error"}}});
         let event = json!({"event":"error","data":payload.to_string()});
-        for evaluator in [&old, &new] {
+        {
+            let evaluator = &new;
             let result = evaluator.evaluate(
                 json!({"phase":"event","state":start(),"frame":event}),
                 0,
                 cap,
                 cancel.clone(),
             );
-            let Err(nofy_agent_runtime::Error::ModelFailure(failure)) = result else {
-                panic!("expected structured model failure")
-            };
-            assert_eq!(failure.code.as_deref(), Some("server_error"));
-            assert_eq!(failure.category, "provider");
+            let state = result.unwrap().value["state"].clone();
+            let failure = evaluator
+                .evaluate(
+                    json!({"phase":"finish","state":state}),
+                    0,
+                    cap,
+                    cancel.clone(),
+                )
+                .unwrap()
+                .value["native_failure"]
+                .clone();
+            assert_eq!(failure["code"], "server_error");
+            assert_eq!(failure["category"], "provider");
         }
         let state = new.begin_stream(start(), cap).unwrap();
         cancel.cancel();
@@ -224,19 +209,17 @@ mod tests {
             new.push_event(state, event, 0, cap, cancel),
             Err(nofy_agent_runtime::Error::Cancelled)
         ));
-        let mut unbound = protocol(None);
-        unbound.request_message_projection = true;
+        let mut unbound = protocol(Some(NativeCodec::ResponsesV2));
+        unbound.request_message_projection = false;
         assert!(unbound.validate().is_err());
     }
     fn protocol(codec: Option<NativeCodec>) -> Protocol {
-        let common = include_str!("../../../../../modules/models/chat-completions/common.rhai");
-        let wire = include_str!("../../../../../modules/models/responses/responses.rhai");
         Protocol {
-            source: format!("{common}\n{wire}\n"),
+            source: String::new(),
             capabilities: Default::default(),
             native_codec: codec,
-            native_epoch: true,
-            request_message_projection: false,
+            native_epoch: false,
+            request_message_projection: true,
             media_navigation: false,
             native_wire_input: false,
             stream_retained_keys: vec!["request".into(), "trail".into()],
@@ -254,8 +237,7 @@ mod tests {
     }
     #[test]
     fn responses_native_reduces_exact_state_deltas_and_terminal_fallback() {
-        let reference = Compiled::new(Arc::new(protocol(None))).unwrap();
-        let native = Compiled::new(Arc::new(protocol(Some(NativeCodec::ResponsesV1)))).unwrap();
+        let native = Compiled::new(Arc::new(protocol(Some(NativeCodec::ResponsesV2)))).unwrap();
         let cap = 4 * 1024 * 1024;
         let cancel = CancellationToken::new();
         let item =
@@ -282,21 +264,16 @@ mod tests {
         let mut stream = ResponsesStream::new(state.clone(), cap).unwrap();
         for f in frames {
             let input = json!({"phase":"event","state":state,"frame":f});
-            let old = reference
-                .evaluate(input.clone(), 0, cap, cancel.clone())
-                .unwrap()
-                .value;
             let new = native
                 .evaluate(input, 0, cap, cancel.clone())
                 .unwrap()
                 .value;
-            assert_eq!(old, new);
             let event = stream.push(&f, 1024 * 1024).unwrap();
             assert_eq!(
                 event,
-                json!({"deltas":field(&old,"deltas"),"finished":field(&old,"finished")})
+                json!({"deltas":field(&new,"deltas"),"finished":field(&new,"finished")})
             );
-            state = field(&old, "state").clone();
+            state = field(&new, "state").clone();
             assert_eq!(stream.state, state);
             let measured = measure(&state, cap).unwrap();
             assert_eq!(
@@ -304,9 +281,28 @@ mod tests {
                 (measured.bytes, measured.nodes)
             );
         }
+        let finished = native
+            .evaluate(
+                json!({"phase":"finish","state":state}),
+                0,
+                cap,
+                cancel.clone(),
+            )
+            .unwrap()
+            .value;
+        assert_eq!(finished["response"]["tool_calls"][0]["id"], "c1");
+        assert_eq!(
+            finished["response"]["tool_calls"][0]["arguments"],
+            json!({"x":1})
+        );
+        assert_eq!(
+            finished["observed_usage"],
+            json!({"input_tokens":12,"output_tokens":8})
+        );
         let bad =
             frame(json!({"type":"response.output_item.added","output_index":1024,"item":item}));
-        for evaluator in [&reference, &native] {
+        {
+            let evaluator = &native;
             assert!(
                 evaluator
                     .evaluate(
@@ -317,7 +313,17 @@ mod tests {
                     )
                     .is_err()
             );
-            assert!(evaluator.evaluate(json!({"phase":"event","state":start(),"frame":frame(json!({"type":"response.completed","response":{}}))}),0,cap,cancel.clone()).is_err());
+            let terminal=evaluator.evaluate(json!({"phase":"event","state":start(),"frame":frame(json!({"type":"response.completed","response":{}}))}),0,cap,cancel.clone()).unwrap().value;
+            let rejected = evaluator
+                .evaluate(
+                    json!({"phase":"finish","state":terminal["state"]}),
+                    0,
+                    cap,
+                    cancel.clone(),
+                )
+                .unwrap()
+                .value;
+            assert_eq!(rejected["native_failure"]["code"], "truncated_stream");
         }
     }
 }

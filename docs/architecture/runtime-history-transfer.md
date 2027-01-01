@@ -55,7 +55,7 @@ prepare 追加 `command_id` 和原计划 `fingerprint`；apply/abort 只需要�
 
 管理操作先取得实例执行独占许可，排空原生工作池，再取得 Loader 资源租约的独占许可。目标与现有 Catalog/保留声明及运行环境目录授权冲突时，在写保护集和复制前拒绝。保留声明使用独立流式管理扫描，不将交互式引用/GC 的总行数、字节或超时配额作为迁移门槛；未知权限身份不能当作无权限。保护集包括中止后的残留副本，不随撤销而删除。Factory 构建与纯预览继续不访问文件系统。
 
-冲突检查只遍历已发布系统和 Runtime 保留声明；尚未发布的草稿没有执行权限，其不完整配置不阻塞迁移，实际发布时仍经资源接纳检查。数据复制与指针提交持数据独占许可，此关键区内普通运行库事务暂时不可用，位置及命令查询仍可读；副本准备完成后，源库允许只读观察。拒绝写入沿现有 `409/runtime_conflict` 返回；控制锁争用沿 `503/busy` 返回，不能将二者混淆。
+冲突检查只遍历已发布系统和 Runtime 保留声明；尚未发布的草稿没有执行权限，其不完整配置不阻塞迁移，实际发布时仍经资源接纳检查。数据复制与指针提交持数据独占许可，此关键区内普通运行库事务暂时不可用，位置及命令查询仍可读；副本准备完成后，源库允许只读观察。在受信 placement permit 为只读且实际 SQL 写入被拒绝时，仍沿现有 `409/runtime_conflict` 返回（`details.kind=placement_read_only`，保留原生 SQLite code），原已接纳命令的无写重放和读取证据不受影响；如果 placement permit 明确可写而底层 SQLite 出现 READONLY，则属于 `500/storage_fault`，不伪装为维护冲突。控制锁争用沿 `503/busy` 返回，不能将三者混淆。
 
 阶段影响：transaction_scoped 为 CRITICAL（263 个符号、22 条流程、17 个模块），inspect_retained_modules 为 CRITICAL（14 个符号、2 条流程）；open_inner 为 CRITICAL（22 个符号、5 条流程）。同名 storage_identity 图谱只定位到 Trait，实际预算、邮箱、Hook 恢复及路径消费者已由 Rust 源码补证；SqliteStore 图谱的 LOW/0 和 API 无路由不能当作零风险。
 

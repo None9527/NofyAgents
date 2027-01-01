@@ -73,6 +73,11 @@ pub trait SessionQueries: Send + Sync {
         limit: usize,
         include_archived: bool,
     ) -> Result<Vec<SessionState>, Error>;
+    /// Admitted execution members in original job sequence order. The
+    /// enrolled session root is present before execution begins; later jobs
+    /// become members when the fenced execution begins after policy allow.
+    /// Unstarted denied/failed/queued jobs are not entries in this history.
+    /// Their original job and session_policy_admission remain inspectable.
     async fn session_turns(
         &self,
         id: &str,

@@ -345,6 +345,86 @@ class TestHttpClientErrorsAndZeroLeakage(unittest.TestCase):
             srv.server_close()
 
 
+    def test_watched_approval_receipt_waits_for_exact_stale_paused_snapshot(self):
+        request = {
+            "run_id": "root", "thread_id": "thread", "step": 4,
+            "call": {"id": "call-3", "name": "write_file", "arguments": {"path": "out.txt"}},
+            "policy_id": "policy",
+        }
+        complete = {"status": "completed"}
+        for mode in ("exact", "nested_optional_policy", "different_call", "different_argument_type",
+                     "human_gate", "new_gate", "expired"):
+            with self.subTest(mode=mode):
+                client = NofyHttpClient("http://127.0.0.1:1", "fixture-only")
+                client.run_wait = Mock(side_effect=[
+                    Mock(status=200, body={"settled": False}),
+                    Mock(status=200, body={"settled": True}),
+                    Mock(status=200, body={"settled": True}),
+                ])
+                accepted = dict(request)
+                observed_request = dict(request)
+                if mode == "nested_optional_policy":
+                    accepted["policy_id"] = None
+                    observed_request.pop("policy_id")
+                    accepted["run_id"] = observed_request["run_id"] = "child"
+                elif mode == "different_call":
+                    observed_request["call"] = {**request["call"], "id": "new-call"}
+                elif mode == "different_argument_type":
+                    accepted["call"] = {**request["call"], "arguments": {"flag": 1}}
+                    observed_request["call"] = {**request["call"], "arguments": {"flag": True}}
+                reason = {"kind": "approval", "request": observed_request}
+                if mode == "nested_optional_policy":
+                    reason = {"kind": "child_paused", "reason": {
+                        "kind": "child_paused", "reason": reason
+                    }}
+                recovery = {"approvals": [{"approval_id": "apr_accepted", **accepted}], "human_gates": []}
+                result = {"status": "paused", "outcome": {"kind": "paused", "reason": reason}}
+                current_recovery = {"approvals": [], "human_gates": []}
+                if mode == "human_gate":
+                    current_recovery["human_gates"] = [{"gate_id": "hum_actual"}]
+                if mode == "new_gate":
+                    current_recovery["approvals"] = [{"approval_id": "apr_new", **request,
+                                                    "step": 5}]
+                observations = [
+                    Mock(status=200, body=recovery),
+                    Mock(status=200, body=result),
+                    Mock(status=200, body=current_recovery),
+                ]
+                exact = mode in ("exact", "nested_optional_policy")
+                if exact:
+                    observations.extend([
+                        Mock(status=200, body={"status":"paused","run":{"status":"waiting"}}),
+                        Mock(status=200, body={"approvals": [], "human_gates": []}),
+                        Mock(status=200, body={"status":"running","run":{"status":"running"}}),
+                        Mock(status=200, body=complete),
+                    ])
+                client.run_inspect = Mock(side_effect=observations)
+                client.run_control = Mock(side_effect=[
+                    Mock(status=200, body={"ok": True}), Mock(status=403, body={})
+                ])
+                if mode == "expired":
+                    # Approval accepted at t=1, observed again at t=17;
+                    # its original 15-second resume window must not renew.
+                    with patch("live_eval.client.time.monotonic", side_effect=[0, 0, 1, 17, 17]):
+                        observed, timed_out = client.wait_run_settled(
+                            "root", timeout_sec=30, auto_approve=True, watch_running_approvals=True
+                        )
+                else:
+                    observed, timed_out = client.wait_run_settled(
+                        "root", timeout_sec=5, auto_approve=True, watch_running_approvals=True
+                    )
+                self.assertFalse(timed_out)
+                self.assertEqual(observed["status"], "completed" if exact else "paused")
+                expected = {
+                    "action": "approve", "approval_id": "apr_accepted", "allow": True,
+                    "continue_run": True, "scope": "once",
+                    "idempotency_key": "live-apr-apr_accepted",
+                }
+                self.assertEqual(client.run_control.call_args_list[0].args, ("root", expected))
+                self.assertEqual(client.run_control.call_count, 2 if mode == "new_gate" else 1)
+                if mode == "new_gate":
+                    self.assertEqual(client.run_control.call_args_list[1].args[1]["approval_id"], "apr_new")
+
     def test_running_parent_subtask_approval_is_observed_once_and_human_gate_is_not_approved(self):
         client = NofyHttpClient("http://127.0.0.1:1", "fixture-only")
         client.run_wait = Mock(side_effect=[

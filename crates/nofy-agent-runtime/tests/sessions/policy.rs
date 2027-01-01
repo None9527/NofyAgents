@@ -327,12 +327,53 @@ async fn missing_policy_registry_keeps_start_prepared_and_exact_retry_can_apply(
 async fn turn_evaluation_fault_is_persisted_without_false_policy_proposal() {
     use nofy_agent_runtime::runtime_contract::{SessionError, SessionLifecycle};
     let dir = tempfile::tempdir().unwrap();
-    let (store, registry, system, _, _, _) = configured(dir.path(), "queue", 5);
+    let (store, registry, system, calls, _, _) = configured(dir.path(), "queue", 5);
     let supervisor = RunSupervisor::new(store.clone()).with_session_registry(registry.clone());
     supervisor
         .start_session(start(&system, "start-fault"), &system)
         .await
         .unwrap();
+    // Distinguish a genuine Deny from failure to obtain a policy decision.
+    supervisor
+        .submit_managed(request(&system, "denied-direct"), &system)
+        .await
+        .unwrap();
+    let denied = SessionLifecycle::prepare_session_admission(&store, "denied-direct")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut deny = nofy_agent_runtime::session_policy::Proposal::allow(&denied.input);
+    deny.decision = nofy_agent_runtime::session_policy::Decision::Deny;
+    deny.reason = "fixture explicit denial".into();
+    SessionLifecycle::persist_session_admission_proposal(&store, denied.clone(), deny)
+        .await
+        .unwrap();
+    assert_eq!(
+        SessionLifecycle::finalize_session_admission(&store, "denied-direct")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("fixture explicit denial")
+    );
+    let denied_proof = store
+        .session_policy_admission("conversation", "denied-direct")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(denied_proof["phase"], "rejected");
+    assert_eq!(denied_proof["proposal"]["decision"], "deny");
+    assert!(denied_proof["error"].is_null());
+    let denied_job = store.execution_job("denied-direct").await.unwrap().unwrap();
+    assert_eq!(denied_job.digest, denied.job_digest);
+    assert_eq!(denied_job.status, JobStatus::Cancelled);
+    assert!(
+        store
+            .execution_record("denied-direct")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
     supervisor
         .submit_managed(request(&system, "two"), &system)
         .await
@@ -365,11 +406,59 @@ async fn turn_evaluation_fault_is_persisted_without_false_policy_proposal() {
     assert_eq!(proof["phase"], "evaluation_failed");
     assert_eq!(proof["error"]["code"], "policy_evaluation_unconfirmed");
     assert!(proof["proposal"].is_null());
-    assert_eq!(
-        store.execution_job("two").await.unwrap().unwrap().status,
-        JobStatus::Cancelled
-    );
+    let faulted_job = store.execution_job("two").await.unwrap().unwrap();
+    assert_eq!(faulted_job.status, JobStatus::Cancelled);
+    assert_eq!(faulted_job.digest, intent.job_digest);
+    assert_eq!(faulted_job.submission.input.unwrap().text, "two");
     assert!(store.execution_record("two").await.unwrap().is_none());
+    // Enrollment is an admitted root, while raw unstarted jobs are not
+    // members; either kind of negative admission is independent evidence.
+    supervisor
+        .submit_managed(request(&system, "allowed-later"), &system)
+        .await
+        .unwrap();
+    let before = store.session_turns("conversation", 0, 10).await.unwrap();
+    assert_eq!(
+        before.iter().map(|t| t.run_id.as_str()).collect::<Vec<_>>(),
+        ["one"]
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    for run in ["one", "allowed-later"] {
+        assert!(matches!(
+            supervisor.execute_submitted(&registry, run).await.unwrap(),
+            Some(RunOutcome::Completed { .. })
+        ));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let turns = store.session_turns("conversation", 0, 10).await.unwrap();
+    assert_eq!(
+        turns.iter().map(|t| t.run_id.as_str()).collect::<Vec<_>>(),
+        ["one", "allowed-later"]
+    );
+    assert_eq!(
+        turns[1].submission_digest,
+        store
+            .execution_job("allowed-later")
+            .await
+            .unwrap()
+            .unwrap()
+            .digest
+    );
+    assert_eq!(
+        store
+            .session_turns("conversation", turns[0].sequence, 1)
+            .await
+            .unwrap()[0]
+            .run_id,
+        "allowed-later"
+    );
+    assert!(
+        store
+            .session_turns("conversation", turns[1].sequence, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     drop(supervisor);
     drop(store);
     let reopened = SqliteStore::open(&dir.path().join("runtime.sqlite")).unwrap();
@@ -379,6 +468,31 @@ async fn turn_evaluation_fault_is_persisted_without_false_policy_proposal() {
         .unwrap()
         .unwrap();
     assert_eq!(persisted, proof);
+    assert_eq!(
+        reopened
+            .session_policy_admission("conversation", "denied-direct")
+            .await
+            .unwrap()
+            .unwrap(),
+        denied_proof
+    );
+    assert_eq!(
+        reopened
+            .session_turns("conversation", 0, 10)
+            .await
+            .unwrap()
+            .iter()
+            .map(|t| t.run_id.as_str())
+            .collect::<Vec<_>>(),
+        ["one", "allowed-later"]
+    );
+    for run in ["two", "denied-direct"] {
+        assert_eq!(
+            reopened.execution_job(run).await.unwrap().unwrap().status,
+            JobStatus::Cancelled
+        );
+        assert!(reopened.execution_record(run).await.unwrap().is_none());
+    }
 }
 
 #[tokio::test]

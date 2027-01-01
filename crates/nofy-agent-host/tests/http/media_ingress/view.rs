@@ -110,7 +110,6 @@ pub(super) async fn contract(live: bool, network: Option<&str>) {
     doc["modules"][2]["config"]["text"] = json!(
         "Use the declared image region tool exactly once when asked to crop. Follow the exact requested coordinates. Inspect the returned region and answer only its color. For later questions use the retained cropped image, do not crop again."
     );
-    doc["modules"][3]["config"]["native_codec"] = json!("chat_completions_v1");
     doc["programs"]["chat"]["definition"]["settings"]["model"] =
         json!({"stream":false,"temperature":0,"max_output_tokens":512});
     doc["modules"].as_array_mut().unwrap().push(json!({"reference":{"id":"view","version":"1"},"factory":"tool.media_image_region","config":{}}));
@@ -330,7 +329,6 @@ async fn forged_view_parent_or_transform_never_becomes_reachable() {
         let server = serve(host.router()).await;
         let mut doc = serde_json::to_value(document(&relay.url)).unwrap();
         doc["modules"][0]["config"]["allow_private_networks"] = json!(true);
-        doc["modules"][3]["config"]["native_codec"] = json!("chat_completions_v1");
         doc["programs"]["chat"]["definition"]["settings"]["model"] =
             json!({"stream":false,"temperature":0,"max_output_tokens":256});
         doc["modules"].as_array_mut().unwrap().push(json!({"reference":{"id":"forgery","version":"1"},"factory":"test.forge_view","config":{}}));

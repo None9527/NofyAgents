@@ -329,6 +329,61 @@ async fn rejected_turn_releases_fifo_from_its_receipt() {
     let receipt = get(&server, "/api/v1/runs/policy-denied").await;
     assert_eq!(receipt["run"]["status"], "cancelled");
     assert!(receipt["execution"].is_null());
+    let denied = get(
+        &server,
+        "/api/v1/sessions/conversation?view=binding&run_id=policy-denied",
+    )
+    .await;
+    assert!(denied["native_admission"].is_null());
+    assert_eq!(denied["policy_admission"]["phase"], "rejected");
+    assert_eq!(denied["policy_admission"]["proposal"]["decision"], "deny");
+    assert!(denied["policy_admission"]["error"].is_null());
+    assert!(store.managed_queue_heads(0, 10).await.unwrap().is_empty());
+
+    // Inject a policy evaluator outcome that could not be confirmed. The
+    // ordinary managed job stays independently auditable, but never became
+    // an execution member and must not appear as a fake denied proposal.
+    use nofy_agent_runtime::runtime_contract::{SessionError, SessionLifecycle};
+    post(&server, "/api/v1/runs", submit("policy-faulted")).await;
+    let intent = SessionLifecycle::prepare_session_admission(store, "policy-faulted")
+        .await
+        .unwrap()
+        .unwrap();
+    SessionLifecycle::persist_session_admission_fault(
+        store,
+        intent,
+        SessionError {
+            code: "policy_evaluation_unconfirmed".into(),
+            message: "fixture evaluator unknown".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let faulted = get(
+        &server,
+        "/api/v1/sessions/conversation?view=binding&run_id=policy-faulted",
+    )
+    .await;
+    assert!(faulted["native_admission"].is_null());
+    assert_eq!(faulted["policy_admission"]["phase"], "evaluation_failed");
+    assert_eq!(
+        faulted["policy_admission"]["error"]["code"],
+        "policy_evaluation_unconfirmed"
+    );
+    assert!(faulted["policy_admission"]["proposal"].is_null());
+    let receipt = get(&server, "/api/v1/runs/policy-faulted").await;
+    assert_eq!(receipt["run"]["status"], "cancelled");
+    assert!(receipt["execution"].is_null());
+    let history = get(&server, "/api/v1/sessions/conversation?view=turns").await;
+    assert_eq!(
+        history["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|turn| turn["run_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["first"]
+    );
     assert!(store.managed_queue_heads(0, 10).await.unwrap().is_empty());
     post(&server, "/api/v1/runs", submit("after-denial")).await;
     supervisor
@@ -338,6 +393,16 @@ async fn rejected_turn_releases_fifo_from_its_receipt() {
     assert_eq!(
         get(&server, "/api/v1/runs/after-denial").await["execution"]["status"],
         "completed"
+    );
+    let history = get(&server, "/api/v1/sessions/conversation?view=turns").await;
+    assert_eq!(
+        history["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|turn| turn["run_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["first", "after-denial"]
     );
     assert_eq!(calls.lock().unwrap().len(), 2);
 }

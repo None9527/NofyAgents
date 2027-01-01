@@ -877,15 +877,10 @@ async fn long_sse_stream_keeps_exact_fidelity_with_stateful_worker() {
     );
     let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
-    let source = format!(
-        "{}\n{}",
-        include_str!("../../../modules/models/chat-completions/common.rhai"),
-        include_str!("../../../modules/models/chat-completions/chat_completions.rhai")
-    );
     let proto_cfg = json!({
-        "source": {"kind": "inline", "text": source},
-        "capabilities": {"streaming": true, "image_input": true, "structured_output": true},
-        "limits": {"max_operations": 50_000_000, "max_frames": 10_000}
+        "source":{"kind":"native"},"native_codec":"chat_completions_v2","request_message_projection":true,
+        "capabilities":{"streaming":true,"image_input":true,"structured_output":true},
+        "limits":{"max_operations":50_000_000,"max_frames":10_000}
     });
     let conn_cfg = json!({
         "base_url": url,

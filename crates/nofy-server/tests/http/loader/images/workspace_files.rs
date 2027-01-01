@@ -87,8 +87,6 @@ async fn packed_from(
             "bundle": {
                 "schema_version": 1,
                 "files": {
-                    "common.rhai": include_str!("../../../../../../modules/models/chat-completions/common.rhai"),
-                    "chat_completions.rhai": include_str!("../../../../../../modules/models/chat-completions/chat_completions.rhai"),
                     "parameters.schema.json": include_str!("../../../../../../modules/models/chat-completions/parameters.schema.json")
                 }
             }
@@ -102,10 +100,11 @@ async fn packed_from(
         "resource.model_protocol",
         json!({
             "source": {
-                "kind": "artifact",
-                "entries": ["common.rhai", "chat_completions.rhai"],
+                "kind": "native",
                 "settings_schema": "parameters.schema.json"
             },
+            "native_codec": "chat_completions_v2",
+            "request_message_projection": true,
             "capabilities": {"streaming": true, "image_input": true, "structured_output": true},
             "limits": {"max_requests": 8}
         }),

@@ -516,7 +516,62 @@ class NofyHttpClient:
         """Poll `run.wait(mode=settled)` until terminal. Returns (result_body, timed_out)."""
         deadline = time.monotonic() + timeout_sec
         approved_ids: set[str] = set()
+        accepted_at: dict[str, float] = {}
+        accepted_requests: dict[str, str] = {}
         max_auto_approvals = 64
+        resume_window_sec = 15.0
+
+        def approval_identity(request: Any) -> str | None:
+            if not isinstance(request, dict):
+                return None
+            if not all(isinstance(request.get(k), str) and request[k]
+                       for k in ("run_id", "thread_id")):
+                return None
+            policy_id = request.get("policy_id")
+            if policy_id is not None and not isinstance(policy_id, str):
+                return None
+            call = request.get("call")
+            if (type(request.get("step")) is not int or request["step"] < 0
+                    or not isinstance(call, dict)
+                    or not isinstance(call.get("id"), str) or not call["id"]
+                    or not isinstance(call.get("name"), str) or not call["name"]
+                    or "arguments" not in call):
+                return None
+            # Option<String> is omitted in the canonical paused request
+            # but rendered as null in the Host recovery projection.
+            identity = {**{k: request[k] for k in ("run_id", "thread_id", "step", "call")},
+                        "policy_id": policy_id}
+            # Python object equality treats True == 1 and 1 == 1.0;
+            # canonical JSON retains the exact request types.
+            try:
+                return json.dumps(identity, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            except (TypeError, ValueError):
+                return None
+
+        def accepted_paused_receipts(result: dict[str, Any], recovery: dict[str, Any]) -> set[str]:
+            # Only a successful original approval submission can explain a
+            # stale pause. An unrelated new gate (including an unapproved
+            # sibling) or another kind of pause must not become a wait.
+            approvals = recovery.get("approvals")
+            human_gates = recovery.get("human_gates")
+            if (not isinstance(approvals, list) or not isinstance(human_gates, list)
+                    or human_gates or any(not isinstance(apr, dict)
+                                          or apr.get("approval_id") not in approved_ids
+                                          for apr in approvals)):
+                return set()
+            reason = (result.get("outcome") or {}).get("reason")
+            for _ in range(64):
+                if not isinstance(reason, dict) or reason.get("kind") != "child_paused":
+                    break
+                reason = reason.get("reason")
+            if not isinstance(reason, dict) or reason.get("kind") != "approval":
+                return set()
+            request = approval_identity(reason.get("request"))
+            if request is None:
+                return set()
+            now = time.monotonic()
+            return {aid for aid, accepted_request in accepted_requests.items()
+                    if accepted_request == request and now < accepted_at[aid] + resume_window_sec}
 
         def approve_pending(recovery: dict[str, Any]) -> set[str]:
             approved_now = set()
@@ -539,6 +594,9 @@ class NofyHttpClient:
                 })
                 if 200 <= ctl.status < 300:
                     approved_ids.add(aid)
+                    accepted_at[aid] = time.monotonic()
+                    if (identity := approval_identity(apr)) is not None:
+                        accepted_requests[aid] = identity
                     approved_now.add(aid)
             return approved_now
 
@@ -564,7 +622,8 @@ class NofyHttpClient:
                 res = self.run_inspect(run_id, view="result")
                 status = str(res.body.get("status") or "")
                 if status == "paused":
-                    recovery = self.run_inspect(run_id, view="recovery").body
+                    recovery_response = self.run_inspect(run_id, view="recovery")
+                    recovery = recovery_response.body
                     handled = False
                     approved_now: set[str] = set()
                     if on_paused is not None:
@@ -573,6 +632,11 @@ class NofyHttpClient:
                         if recovery.get("human_gates"):
                             return res.body, False
                         approved_now = approve_pending(recovery)
+                        if watch and recovery_response.status == 200:
+                            # A running-watch poll may already have issued the
+                            # approval. Do not stop on its exact stale paused
+                            # view simply because the pending list emptied.
+                            approved_now |= accepted_paused_receipts(res.body, recovery)
                         handled = bool(approved_now)
                     if handled:
                         # Avoid race where run.wait(settled) reads stale paused snapshot before worker resumes:
@@ -580,7 +644,13 @@ class NofyHttpClient:
                         # `execution.status` is still "paused" and `run.status` is still "waiting" until the
                         # supervisor worker picks up `_continue_root`. Only break when the run leaves paused/waiting
                         # OR a *new* non-empty pending approval_id has already appeared.
-                        resume_deadline = min(deadline, time.monotonic() + 15.0)
+                        # Re-observing the same accepted receipt cannot
+                        # renew its original bounded resume window.
+                        resume_deadline = min(
+                            deadline,
+                            max((accepted_at[aid] + resume_window_sec for aid in approved_now),
+                                default=time.monotonic() + resume_window_sec),
+                        )
                         while time.monotonic() < resume_deadline:
                             st_check = self.run_inspect(run_id, view="status").body
                             exec_st = str((st_check.get("execution") or {}).get("status") or st_check.get("status") or "")

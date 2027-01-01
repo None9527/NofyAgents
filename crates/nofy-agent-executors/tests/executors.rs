@@ -63,6 +63,42 @@ async fn handler(
     if body["action"] == "status" {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
+    if body["action"] == "forbidden" {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"denied":true,"private":"must_not_escape"})),
+        )
+            .into_response();
+    }
+    if body["action"] == "unauthorized" {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if body["action"] == "forbidden_incomplete" {
+        let body = axum::body::Body::from_stream(futures::stream::unfold(0u8, |step| async move {
+            match step {
+                0 => Some((
+                    Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"partial")),
+                    1,
+                )),
+                1 => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    Some((
+                        Err(std::io::Error::other("injected response interruption")),
+                        2,
+                    ))
+                }
+                _ => None,
+            }
+        }));
+        return (StatusCode::FORBIDDEN, body).into_response();
+    }
+    if body["action"] == "forbidden_large" {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"data":"X".repeat(1000)})),
+        )
+            .into_response();
+    }
     if body["action"] == "large" {
         return Json(json!({"data":"X".repeat(1000)})).into_response();
     }
@@ -353,6 +389,78 @@ async fn http_effect_receipts_distinguish_presend_and_unconfirmed_delivery() {
     .unwrap_err();
     assert_eq!(read_error.details.as_ref().unwrap()["code"], "http_status");
     assert_eq!(server.calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn complete_authorization_refusals_are_known_failures_but_not_no_effect_proof() {
+    let server = server().await;
+    let resource = http_resource(&server, Arc::new(Secret(AtomicUsize::new(0))));
+    let mut config = http_config();
+    config["contract"]["effect"] = json!("non_idempotent");
+    let entry = build_http(&resource, config.clone());
+    use nofy_tool::runtime::ToolErrorKind;
+    for (action, status, kind) in [
+        ("forbidden", 403, ToolErrorKind::PermissionDenied),
+        ("unauthorized", 401, ToolErrorKind::Unauthorized),
+    ] {
+        let rejection = call(&entry, json!({"action":action}), Default::default())
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.kind, kind);
+        let details = rejection.details.as_ref().unwrap();
+        assert_eq!(details["code"], "http_status");
+        assert_eq!(details["http_status"], status);
+        assert_eq!(details["response_complete"], true);
+        assert_eq!(details["effect"], "unverified_partial_effects");
+        assert!(!details.to_string().contains("must_not_escape"));
+    }
+    let incomplete = call(
+        &entry,
+        json!({"action":"forbidden_incomplete"}),
+        Default::default(),
+    )
+    .await
+    .unwrap_err();
+    let details = incomplete.details.as_ref().unwrap();
+    assert_eq!(details["code"], "effect_unknown");
+    assert_eq!(details["cause_code"], "http_transport");
+    assert_eq!(details["cause_details"]["http_status"], 403);
+    let unavailable = call(&entry, json!({"action":"status"}), Default::default())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        unavailable.details.as_ref().unwrap()["code"],
+        "effect_unknown"
+    );
+    assert_eq!(
+        unavailable.details.as_ref().unwrap()["cause_details"]["http_status"],
+        503
+    );
+    config["contract"]["max_output_bytes"] = json!(100);
+    let oversized = call(
+        &build_http(&resource, config),
+        json!({"action":"forbidden_large"}),
+        Default::default(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        oversized.details.as_ref().unwrap()["code"],
+        "effect_unknown"
+    );
+    assert_eq!(
+        oversized.details.as_ref().unwrap()["cause_code"],
+        "output_limit"
+    );
+    assert_eq!(
+        oversized.details.as_ref().unwrap()["cause_details"]["http_status"],
+        403
+    );
+    assert_eq!(
+        server.calls.load(Ordering::SeqCst),
+        5,
+        "no underlying request retried"
+    );
 }
 
 struct ToolModel;

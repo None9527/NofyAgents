@@ -44,6 +44,33 @@ impl PlacementPermit {
         self.writable
     }
 }
+/// Only a still-held authoritative read-only permit can establish that a
+/// native READONLY is an intentional governance rejection. A writable permit
+/// encountering the same driver code is an actual storage fault. Extended
+/// READONLY_CANTLOCK/RECOVERY/etc. are not the plain query_only write denial.
+pub(super) fn classify_operation_failure(permit: &PlacementPermit, error: Error) -> Error {
+    use crate::{StorageFailureKind, StoragePhase};
+    match error {
+        Error::Storage(mut failure)
+            if !permit.writable
+                && failure.backend == "sqlite"
+                && failure.phase == StoragePhase::Operation
+                && failure.kind == StorageFailureKind::Fault
+                && failure
+                    .native_code
+                    .as_deref()
+                    .and_then(|code| code.parse::<i32>().ok())
+                    .is_some_and(|code| code == rusqlite::ffi::SQLITE_READONLY) =>
+        {
+            failure.kind = StorageFailureKind::PlacementReadOnly;
+            failure.diagnostic =
+                "runtime placement is administratively read-only; resolve pending storage maintenance before writing".into();
+            failure.into()
+        }
+        other => other,
+    }
+}
+
 fn failure() -> Error {
     Error::Checkpoint(
         "managed SQLite placement unavailable; use its original storage authority".into(),

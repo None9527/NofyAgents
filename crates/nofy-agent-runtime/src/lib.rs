@@ -86,6 +86,9 @@ pub enum StorageFailureKind {
     CommitUnknown,
     FenceLost,
     Conflict,
+    /// A trusted placement permit intentionally admitted only observation;
+    /// the attempted SQL write was rejected without changing durable state.
+    PlacementReadOnly,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]

@@ -718,10 +718,7 @@ fn apply_projected_messages(
     cap: usize,
 ) -> Result<(), Error> {
     use crate::models::native::NativeCodec;
-    let target = if matches!(
-        program.native_codec,
-        Some(NativeCodec::ResponsesV1 | NativeCodec::ResponsesV2)
-    ) {
+    let target = if matches!(program.native_codec, Some(NativeCodec::ResponsesV2)) {
         "input"
     } else {
         "messages"
@@ -733,10 +730,7 @@ fn apply_projected_messages(
         return Err(failure("request_message_projection_limit"));
     }
     count_encoded(&projected, cap)?;
-    if matches!(
-        program.native_codec,
-        Some(NativeCodec::MessagesV1 | NativeCodec::MessagesV2 | NativeCodec::MessagesV3)
-    ) {
+    if matches!(program.native_codec, Some(NativeCodec::MessagesV3)) {
         crate::models::native::structured_request::apply_messages(
             body,
             projected,
@@ -1111,7 +1105,7 @@ async fn execute(
             Mode::Sse => session.finish_stream().await?,
             Mode::Json => {
                 session
-                    .step(json!({"phase":if program.native_codec.is_some_and(|codec| codec.has_native_control()) {"finish_observed"} else {"finish"},"state":exchange.state}))
+                    .step(json!({"phase":"finish","state":exchange.state}))
                     .await?
             }
         };
@@ -1331,9 +1325,9 @@ mod media_wire_tests {
     fn native_wire_placeholder_size_matches_actual_payload_for_all_protocols() {
         use base64::{Engine, engine::general_purpose::STANDARD};
         for codec in [
-            NativeCodec::ChatCompletionsV1,
-            NativeCodec::ResponsesV1,
-            NativeCodec::MessagesV2,
+            NativeCodec::ChatCompletionsV2,
+            NativeCodec::ResponsesV2,
+            NativeCodec::MessagesV3,
         ] {
             let program = Protocol {
                 source: String::new(),

@@ -84,7 +84,6 @@ async fn c11_public_chart_reopens_exact_original() {
     doc["modules"][2]["config"]["text"] = json!(
         "Read the labels in the actual source image carefully. Return only the requested JSON, using integer tenths to avoid rounding."
     );
-    doc["modules"][3]["config"]["native_codec"] = json!("chat_completions_v1");
     doc["programs"]["chat"]["definition"]["settings"]["model"] =
         json!({"stream":false,"temperature":0,"max_output_tokens":16384});
     let release = import_value(&server, doc).await;

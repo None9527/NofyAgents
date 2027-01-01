@@ -123,7 +123,6 @@ async fn contract(real: Option<Vec<u8>>, network: Option<&str>) {
     doc["modules"][1]["config"]["model"] = json!(model);
     doc["modules"][2]["config"]["text"] =
         json!("Inspect the supplied image. Reply only with the requested color.");
-    doc["modules"][3]["config"]["native_codec"] = json!("chat_completions_v1");
     doc["programs"]["chat"]["definition"]["settings"]["model"] =
         json!({"stream":false,"temperature":0,"max_output_tokens":256});
     let release = import_value(&server, doc).await;
@@ -609,7 +608,6 @@ async fn mailbox_media_contract(a: Vec<u8>, b: Vec<u8>, live: bool, network: Opt
     doc["modules"][2]["config"]["text"] = json!(
         "Answer the user's latest visual question using the latest supplied image. Reply only with the requested color."
     );
-    doc["modules"][3]["config"]["native_codec"] = json!("chat_completions_v1");
     doc["programs"]["chat"]["definition"]["settings"]["model"] =
         json!({"stream":false,"temperature":0,"max_output_tokens":256});
     let release = import_value(&server, doc).await;
@@ -927,7 +925,6 @@ async fn mailbox_media_barrier_contract(a: Vec<u8>, b: Vec<u8>, live: bool, netw
         "When the user requests the effect tool, call it exactly once before answering. After its result, obey the most recent user question, using the newest image rather than an earlier image. Reply only with the color, without calling the tool again."
     );
     doc["modules"][0]["config"]["allow_private_networks"] = json!(true);
-    doc["modules"][3]["config"]["native_codec"] = json!("chat_completions_v1");
     doc["programs"]["chat"]["definition"]["settings"]["model"] =
         json!({"stream":false,"temperature":0,"max_output_tokens":256});
     doc["modules"].as_array_mut().unwrap().extend([
@@ -1143,7 +1140,6 @@ async fn child_media_contract(b: Vec<u8>, live: bool, network: Option<&str>) {
     doc["modules"][2]["config"]["text"] = json!(
         "Follow the most recent user message. If an image is supplied and the user asks its color, reply only with that color."
     );
-    doc["modules"][3]["config"]["native_codec"] = json!("chat_completions_v1");
     let def = json!({"name":"visual-worker","model":{"id":"model","version":"1"},"prompt":{"id":"prompt","version":"1"},"settings":{"model":{"stream":false,"temperature":0,"max_output_tokens":256}}});
     doc["programs"] = json!({"execute":{"kind":"workflow","input":{},"document":{
         "host":{"name":"visual-workflow"},"entry":{"id":"main","version":"1"},
@@ -1395,7 +1391,6 @@ async fn tool_original_media_contract(b: Vec<u8>, live: bool, network: Option<&s
     doc["modules"][2]["config"]["text"] = json!(
         "If the user asks to capture an image, call capture_image exactly once. Inspect its returned image and answer only its color. For later questions use the most recent image already in history, do not capture again."
     );
-    doc["modules"][3]["config"]["native_codec"] = json!("chat_completions_v1");
     doc["programs"]["chat"]["definition"]["settings"]["model"] =
         json!({"stream":false,"temperature":0,"max_output_tokens":256});
     doc["modules"].as_array_mut().unwrap().extend([
@@ -1512,7 +1507,6 @@ async fn tool_media_wrong_output_slot_cannot_publish_or_reach_model() {
     let server = serve(host.router()).await;
     let mut doc = serde_json::to_value(document(&service.url)).unwrap();
     doc["modules"][0]["config"]["allow_private_networks"] = json!(true);
-    doc["modules"][3]["config"]["native_codec"] = json!("chat_completions_v1");
     doc["programs"]["chat"]["definition"]["settings"]["model"] =
         json!({"stream":false,"temperature":0,"max_output_tokens":256});
     doc["modules"].as_array_mut().unwrap().push(
@@ -1676,7 +1670,6 @@ async fn native_tool_range_reads_only_its_exact_admitted_original() {
     let server = serve(host.router()).await;
     let mut doc = serde_json::to_value(document(&relay.url)).unwrap();
     doc["modules"][0]["config"]["allow_private_networks"] = json!(true);
-    doc["modules"][3]["config"]["native_codec"] = json!("chat_completions_v1");
     doc["programs"]["chat"]["definition"]["settings"]["model"] =
         json!({"stream":false,"temperature":0,"max_output_tokens":256});
     doc["modules"].as_array_mut().unwrap().push(

@@ -189,10 +189,11 @@ pub fn code_system_document() -> Value {
                 "factory": "resource.model_protocol",
                 "config": {
                     "source": {
-                        "kind": "artifact",
-                        "entries": ["common.rhai", "chat_completions.rhai"],
+                        "kind": "native",
                         "settings_schema": "parameters.schema.json"
                     },
+                    "native_codec": "chat_completions_v2",
+                    "request_message_projection": true,
                     "capabilities": {
                         "streaming": true,
                         "image_input": true,
@@ -211,8 +212,6 @@ pub fn code_system_document() -> Value {
                     "bundle": {
                         "schema_version": 1,
                         "files": {
-                            "common.rhai": include_str!("../../../modules/models/chat-completions/common.rhai"),
-                            "chat_completions.rhai": include_str!("../../../modules/models/chat-completions/chat_completions.rhai"),
                             "parameters.schema.json": include_str!("../../../modules/models/chat-completions/parameters.schema.json")
                         }
                     }

@@ -1052,7 +1052,8 @@ impl SqliteStore {
             if let Some(owner) = owner.as_ref() {
                 ensure_lease_authority(&tx, owner)?;
             }
-            let result = f(&tx)?;
+            let result =
+                f(&tx).map_err(|error| placement::classify_operation_failure(&location, error))?;
             let mut schema: i64 = tx
                 .pragma_query_value(None, "schema_version", |r| r.get(0))
                 .map_err(db_error)?;
@@ -2184,6 +2185,76 @@ mod storage_error_tests {
             assert!(!failure.to_string().contains("private fixture"));
         }
     }
+    #[test]
+    fn readonly_permit_does_not_hide_extended_native_storage_fault() {
+        let path = tempfile::tempdir().unwrap().path().canonicalize().unwrap();
+        let permit = placement::PlacementPermit::new(path, false, false, Box::new(())).unwrap();
+        let error = db_error(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY_CANTLOCK),
+            None,
+        ));
+        let error = placement::classify_operation_failure(&permit, error);
+        assert!(
+            matches!(&error, Error::Storage(failure)
+            if failure.kind == Kind::Fault
+                && failure.native_code.as_deref() == Some("520")),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn actual_readonly_with_writable_authority_remains_storage_fault() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("runtime.sqlite")).unwrap();
+        // Fault injection on the physical connection, while the logical
+        // placement permit is still writable; do not alter global READONLY
+        // classification or mistake this for a maintenance conflict.
+        let error = store
+            .transaction(|tx| {
+                tx.pragma_update(None, "query_only", true)
+                    .map_err(db_error)?;
+                tx.execute(
+                    "INSERT INTO agent_runtime_events(root_id,payload) VALUES('readonly','{}')",
+                    [],
+                )
+                .map_err(db_error)?;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::Storage(failure)
+            if failure.kind == Kind::Fault
+                && failure.phase == StoragePhase::Operation
+                && failure.native_code.as_deref() == Some("8")),
+            "{error}"
+        );
+        let count: u64 = store
+            .read_transaction(|tx| {
+                tx.query_row(
+                    "SELECT COUNT(*) FROM agent_runtime_events WHERE root_id='readonly'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(db_error)
+            })
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        // The next transaction restores query_only from the writable permit.
+        store
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO agent_runtime_events(root_id,payload) VALUES('readonly','{}')",
+                    [],
+                )
+                .map_err(db_error)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn actual_sqlite_contention_is_typed_and_retryable() {
         let dir = tempfile::tempdir().unwrap();

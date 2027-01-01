@@ -322,7 +322,6 @@ async fn mcp_image_uses_original_media_instead_of_inline_checkpoint_bytes() {
     let mut doc = source(&protocol.url, false, 1);
     let mut model = serde_json::to_value(document(&provider.url)).unwrap();
     model["modules"][0]["config"]["allow_private_networks"] = json!(true);
-    model["modules"][3]["config"]["native_codec"] = json!("chat_completions_v1");
     doc["modules"]
         .as_array_mut()
         .unwrap()

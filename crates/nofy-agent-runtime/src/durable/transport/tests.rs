@@ -120,26 +120,50 @@ async fn preparing_is_read_only_and_retired_writers_cannot_bypass_with_cached_ha
         })
         .await
         .unwrap();
+    let error = store
+        .transaction(|tx| {
+            tx.execute("INSERT INTO agent_runtime_leases VALUES('k','o',1,1)", [])
+                .map_err(db_error)?;
+            Ok(())
+        })
+        .await
+        .unwrap_err();
     assert!(
-        store
-            .transaction(|tx| {
-                tx.execute("INSERT INTO agent_runtime_leases VALUES('k','o',1,1)", [])
-                    .map_err(db_error)?;
-                Ok(())
-            })
-            .await
-            .is_err()
+        matches!(&error, Error::Storage(failure)
+        if failure.kind == crate::StorageFailureKind::PlacementReadOnly
+            && failure.phase == crate::StoragePhase::Operation
+            && failure.native_code.as_deref() == Some("8")),
+        "{error}"
     );
+    // Ordinary read/observation remains authorized; blocked mutation did
+    // not mint a lease or change the transfer source.
+    store
+        .transaction(|tx| {
+            let count: i64 = tx
+                .query_row("SELECT COUNT(*) FROM agent_runtime_leases", [], |r| {
+                    r.get(0)
+                })
+                .map_err(db_error)?;
+            assert_eq!(count, 0);
+            Ok(())
+        })
+        .await
+        .unwrap();
     let reopened = SqliteStore::open_placed(&path, location.clone(), None).unwrap();
+    let error = reopened
+        .transaction(|tx| {
+            tx.execute("DELETE FROM agent_runtime_budget_roots", [])
+                .map_err(db_error)?;
+            Ok(())
+        })
+        .await
+        .unwrap_err();
     assert!(
-        reopened
-            .transaction(|tx| {
-                tx.execute("DELETE FROM agent_runtime_budget_roots", [])
-                    .map_err(db_error)?;
-                Ok(())
-            })
-            .await
-            .is_err()
+        matches!(&error, Error::Storage(failure)
+        if failure.kind == crate::StorageFailureKind::PlacementReadOnly
+            && failure.phase == crate::StoragePhase::Operation
+            && failure.native_code.as_deref() == Some("8")),
+        "{error}"
     );
     location.path.write().unwrap().1 = true;
     let plan = inspect_snapshot(&path).unwrap();

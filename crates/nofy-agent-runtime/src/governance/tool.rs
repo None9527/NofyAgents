@@ -346,8 +346,8 @@ where
             let details = error.details.as_ref();
             let nested = details.and_then(|d| d.get("cause_details"));
             let status = details
-                .and_then(|d| d.get("status"))
-                .or_else(|| nested.and_then(|d| d.get("status")))
+                .and_then(|d| d.get("status").or_else(|| d.get("http_status")))
+                .or_else(|| nested.and_then(|d| d.get("status").or_else(|| d.get("http_status"))))
                 .and_then(Value::as_u64)
                 .filter(|status| (100..=599).contains(status));
             serde_json::json!({
@@ -599,7 +599,7 @@ mod recovery_tests {
                     .with_details(serde_json::json!({
                         "code":"effect_unknown", "effect":"unknown", "phase":"send_or_response",
                         "cause_code":"transport_timeout", "cause_details":{
-                            "status":503,"category":"transport","raw_body":"do_not_copy_raw_body"
+                            "http_status":503,"category":"transport","raw_body":"do_not_copy_raw_body"
                         }
                     })))),
                     Exit::PreDispatch => nofy_tool::runtime::terminal_only(Err(ToolError::custom(

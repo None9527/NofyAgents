@@ -55,7 +55,9 @@ impl IntoResponse for HostError {
                 StorageFailureKind::Unavailable => ErrorCode::Unavailable,
                 StorageFailureKind::Fault => ErrorCode::StorageFault,
                 StorageFailureKind::CommitUnknown => ErrorCode::ResultUnconfirmed,
-                StorageFailureKind::FenceLost => ErrorCode::RuntimeConflict,
+                StorageFailureKind::FenceLost | StorageFailureKind::PlacementReadOnly => {
+                    ErrorCode::RuntimeConflict
+                }
                 StorageFailureKind::Conflict => ErrorCode::Conflict,
             };
             let (status, code) = status_for_error_code(code);
@@ -468,6 +470,23 @@ mod tests {
                 answer(HostError::Control(ControlError::Runtime(fault.into()))).await;
             assert_eq!(wrapped, status);
             assert_eq!(body["error"]["code"], code);
+        }
+    }
+
+    #[tokio::test]
+    async fn contextual_placement_readonly_and_physical_readonly_remain_distinct() {
+        use nofy_agent_runtime::{StorageFailure, StorageFailureKind as Kind, StoragePhase};
+        for (kind, status, code) in [
+            (Kind::PlacementReadOnly, 409, "runtime_conflict"),
+            (Kind::Fault, 500, "storage_fault"),
+        ] {
+            let fault = StorageFailure::new(kind, StoragePhase::Operation, "sqlite", "fixture")
+                .with_native_code("8");
+            let (actual, body) = answer(HostError::Runtime(fault.into())).await;
+            assert_eq!(actual, status);
+            assert_eq!(body["error"]["code"], code);
+            assert_eq!(body["error"]["details"]["kind"], json!(kind));
+            assert_eq!(body["error"]["details"]["native_code"], "8");
         }
     }
 

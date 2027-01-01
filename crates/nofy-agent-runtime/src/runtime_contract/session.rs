@@ -49,6 +49,8 @@ pub struct SessionView {
     pub active_run_id: Option<String>,
 }
 
+/// A durable admitted member of a session (root enrollment or fenced
+/// execution begin), not a list entry for every attempted submission.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionTurn {

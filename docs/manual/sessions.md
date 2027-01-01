@@ -77,7 +77,7 @@ nofy --toolset build release deploy --mode activate --source '{"project_id":"cod
 ]
 ```
 
-模块输出仅具建议权：最终接纳、身份校验与并发不变量始终由内核裁决；缺失输出、非法 ID 或脚本超时一律返回 `policy_invalid`，绝不放行。
+模块输出仅具建议权：最终接纳、身份校验与并发不变量始终由内核裁决。非法输出/非法 ID 是 `policy_invalid`；纯策略执行器超时且未取得决策是可重新确认的执行失败，原命令保留，不能伪造策略 Deny。已观测到第三方策略效果无法确认且证据成功持久化时保留 `policy_evaluation_unconfirmed` 证据，不自动重放未知效果，也不放行 Agent。
 
 ## 5 项会话操作总览（`--toolset run`）
 
@@ -118,6 +118,14 @@ nofy --toolset run session inspect "$SESSION_ID" --view policy
 nofy --toolset run session inspect "$SESSION_ID" --view binding --run-id "$RUN_ID"
 nofy --toolset run session inspect "$SESSION_ID" --view command --command-id "$CMD_ID"
 ```
+
+**轮次历史和未开始的接纳审计是不同视图。** `view=turns` 只列持久核验过的会话执行成员（首根在创建时即完成接纳，随后轮次在持有租约开始执行且策略允许时接纳）。未开始的排队任务、明确 Deny 和 evaluator fault 都不应混入该历史；已接纳的成员后来取消仍会保留其真实历史。会话范围的 work list 同样按已接纳成员和 background work 组织，并非所有尝试提交的清单。
+
+如果在提交后收到失败或取消，保留原始 `SESSION_ID`、`RUN_ID` 和 `CMD_ID`：
+
+- 用 `view=command --command-id "$CMD_ID"` 查询原提交/控制命令回执；`phase=applied` 表示命令接纳或入队成功，并不表示其 Agent 已开始。
+- 用 `view=binding --run-id "$RUN_ID"` 查询该任务的独立持久接纳证据；明确拒绝是 `policy_admission.phase=rejected`，其中 `proposal.decision=deny`；评估失败是 `policy_admission.phase=evaluation_failed`，其中 `error.code` 为相应故障（如 `policy_evaluation_unconfirmed`），proposal 为空。二者都可有已取消的原 Job 且没有 ExecutionRecord。native_admission 可为空（例如直接 managed run 入队时没有 Session Turn 命令回执）。若首轮创建阶段已经拒绝且会话从未建立，则应使用原 `view=command`，而不是假定 `view=binding` 能查到不存在的会话。
+- 等价的 HTTP 是 `GET /api/v1/sessions/{id}?view=binding&run_id={run_id}`，MCP 是 `nofy_session_inspect` 并传 session_id、view=binding、run_id；原始 workspace run 也可通过 `run inspect` 或全局 `run list` 查明。暂缺 turn entry 不能证明没有提交或接纳故障。
 
 等价的 MCP `nofy_session_send` 调用参数为扁平原生 JSON 对象：
 

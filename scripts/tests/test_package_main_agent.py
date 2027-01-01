@@ -211,11 +211,33 @@ class ModuleSyncGateTests(unittest.TestCase):
             path = root / "crates/nofy-agent-host/examples/system.json"
             doc = json.loads(path.read_text(encoding="utf-8"))
             protocol = next(mod for mod in doc["system"]["modules"] if mod["reference"]["id"] == "protocol-code")
-            protocol["config"]["bundle"]["files"]["common.rhai"] += "\n// stale source"
+            protocol["config"]["bundle"]["files"]["parameters.schema.json"] += "\n "
             path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             problems, summary = sync_mod.verify_all(root)
             self.assertTrue(any("system.json: embedded model protocol differs" in p for p in problems), problems)
             self.assertEqual(summary["embedded_model_examples"], 7)
+
+    def test_embedded_model_example_cannot_restore_retired_codec(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            self._copy_minimal_repo(root)
+            path = root / "crates/nofy-agent-host/examples/system.json"
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            protocol = next(mod for mod in doc["system"]["modules"] if mod["factory"] == "resource.model_protocol")
+            protocol["config"]["native_codec"] = "chat_completions_v1"
+            path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            problems, summary = sync_mod.verify_all(root)
+            self.assertTrue(any("system.json: embedded model protocol must use" in p for p in problems), problems)
+            self.assertEqual(summary["embedded_model_examples"], 7)
+
+    def test_official_model_script_cannot_reenter_repository(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            self._copy_minimal_repo(root)
+            retired = root / "modules/models/chat-completions/common.rhai"
+            retired.write_text("// retired", encoding="utf-8")
+            problems, _ = sync_mod.verify_all(root)
+            self.assertTrue(any("retired official model protocol scripts" in p for p in problems), problems)
 
     def test_clean_fixture_passes_and_rejects_retired_artifacts(self):
         with tempfile.TemporaryDirectory() as tmp:

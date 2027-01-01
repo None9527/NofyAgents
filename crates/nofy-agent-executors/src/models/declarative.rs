@@ -68,6 +68,12 @@ impl ModuleFactory for ProtocolFactory {
         config: &Value,
         dependencies: &BTreeMap<String, ModuleInstance>,
     ) -> Result<ModuleInstance, Error> {
+        if matches!(
+            config["native_codec"].as_str(),
+            Some("chat_completions_v1" | "responses_v1" | "messages_v1" | "messages_v2")
+        ) {
+            return Err(crate::models::native::retired_error());
+        }
         nofy_agent_runtime::settings::validate_json_value(
             &self.descriptor().config_schema,
             config,

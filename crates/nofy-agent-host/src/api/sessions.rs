@@ -746,10 +746,10 @@ async fn branch(
             .ok_or(HostError::NotFound)?,
     };
 
-    let source_run_id = match input.source_run_id {
-        Some(id) => id,
-        None if prior_fork.is_some() => prior_fork.as_ref().unwrap().source.source_run_id.clone(),
-        None => {
+    let source_run_id = match (input.source_run_id, prior_fork.as_ref()) {
+        (Some(id), _) => id,
+        (None, Some(fork)) => fork.source.source_run_id.clone(),
+        (None, None) => {
             let source_state = source_state.as_ref().ok_or(HostError::NotFound)?;
             match source_state.active_run_id.clone() {
                 Some(active) => active,

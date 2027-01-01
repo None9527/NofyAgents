@@ -25,26 +25,31 @@ fn protocol_manifest() -> Value {
         "profiles": {
             "chat_completions": {
                 "protocol": {
-                    "source": {"kind": "artifact", "entries": ["common.rhai", "chat_completions.rhai"], "settings_schema": "parameters.schema.json"},
+                    "source": {"kind": "native", "settings_schema": "parameters.schema.json"},
+                    "native_codec": "chat_completions_v2",
                     "capabilities": {"streaming": true, "image_input": true, "structured_output": true},
-                    "limits": {"max_requests": 8, "max_eval_memory_bytes": 134217728},
+                    "limits": {"max_requests": 8},
                     "request_message_projection": true
                 },
                 "connection": {"headers": {}, "header_credentials": {"authorization": {"reference": "MODEL_KEY", "prefix": "Bearer "}}}
             },
             "responses": {
                 "protocol": {
-                    "source": {"kind": "artifact", "entries": ["common.rhai", "responses.rhai"], "settings_schema": "parameters.schema.json"},
+                    "source": {"kind": "native", "settings_schema": "parameters.schema.json"},
+                    "native_codec": "responses_v2",
                     "capabilities": {"streaming": true, "image_input": true, "structured_output": true},
-                    "limits": {"max_requests": 8}
+                    "limits": {"max_requests": 8},
+                    "request_message_projection": true
                 },
                 "connection": {"headers": {}, "header_credentials": {"authorization": {"reference": "MODEL_KEY", "prefix": "Bearer "}}}
             },
             "messages": {
                 "protocol": {
-                    "source": {"kind": "artifact", "entries": ["common.rhai", "messages.rhai"], "settings_schema": "parameters.schema.json"},
+                    "source": {"kind": "native", "settings_schema": "parameters.schema.json"},
+                    "native_codec": "messages_v3",
                     "capabilities": {"streaming": true, "image_input": true, "structured_output": true},
-                    "limits": {"max_requests": 8}
+                    "limits": {"max_requests": 8},
+                    "request_message_projection": true
                 },
                 "connection": {"headers": {"anthropic-version": "2023-06-01"}, "header_credentials": {"x-api-key": {"reference": "MODEL_KEY", "prefix": ""}}}
             }
@@ -54,10 +59,6 @@ fn protocol_manifest() -> Value {
 
 fn protocol_artifact() -> Value {
     json!({"schema_version":1,"files":{
-        "common.rhai":include_str!("../../../../modules/models/chat-completions/common.rhai"),
-        "chat_completions.rhai":include_str!("../../../../modules/models/chat-completions/chat_completions.rhai"),
-        "responses.rhai":include_str!("../../../../modules/models/responses/responses.rhai"),
-        "messages.rhai":include_str!("../../../../modules/models/messages/messages.rhai"),
         "parameters.schema.json":include_str!("../../../../modules/models/chat-completions/parameters.schema.json")
     }})
 }
@@ -133,14 +134,11 @@ fn packaged_model_examples_use_exact_external_artifacts_and_no_legacy_factories(
             "{name}"
         );
         let files = &get("protocol-code")["config"]["bundle"]["files"];
-        assert_eq!(files.as_object().unwrap().len(), 3, "{name}");
-        for file in [
-            "common.rhai",
-            "chat_completions.rhai",
-            "parameters.schema.json",
-        ] {
-            assert_eq!(files[file], artifact["files"][file], "{name}: {file}");
-        }
+        assert_eq!(
+            files, &artifact["files"],
+            "{name}: exact settings-only artifact"
+        );
+        assert_eq!(files.as_object().unwrap().len(), 1, "{name}");
     }
     assert_eq!(reads.load(Ordering::SeqCst), 0);
 }

@@ -1,3 +1,5 @@
+> **Superseded compatibility boundary:** the original C13 measurements below describe a historical migration. Current official Rhai provider execution has been deliberately retired; see [official-provider-retirement.md](official-provider-retirement.md). The frozen release identity and prior evidence are unchanged. Third-party script capabilities remain available.
+
 # C13 — Native official execution, replaceable script modules
 
 ## Decision and scope

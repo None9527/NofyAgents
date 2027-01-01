@@ -314,11 +314,24 @@ async fn native_session_contract(url: &str) {
         JobStatus::Cancelled
     );
     assert!(a.execution_record(&third).await.unwrap().is_none());
+    let denied_evidence = a
+        .session_policy_admission(&session, &third)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(denied_evidence["phase"], "rejected");
+    assert_eq!(denied_evidence["proposal"]["decision"], "deny");
+    assert!(denied_evidence["error"].is_null());
+    assert_eq!(
+        b.execution_job(&third).await.unwrap().unwrap().digest,
+        rejected.digest
+    );
 
     // An evaluator fault is not a policy Deny. Persist its own evidence,
     // cancel only the unstarted affected job, and observe it across pools.
     let faulted = format!("{base}-faulted-policy");
-    a.enqueue_program_job(submit(&faulted, "faulted policy"))
+    let faulted_job = a
+        .enqueue_program_job(submit(&faulted, "faulted policy"))
         .await
         .unwrap();
     let intent = b
@@ -356,6 +369,24 @@ async fn native_session_contract(url: &str) {
         JobStatus::Cancelled
     );
     assert!(b.execution_record(&faulted).await.unwrap().is_none());
+    let retained_faulted = b.execution_job(&faulted).await.unwrap().unwrap();
+    assert_eq!(retained_faulted.digest, faulted_job.digest);
+    assert_eq!(
+        retained_faulted.submission.input.unwrap().text,
+        "faulted policy"
+    );
+    // A queued job, explicit policy denial, and evaluator fault do not
+    // establish execution membership. Only the enrolled root exists so far.
+    // Both cancelled jobs remain independently inspectable by original IDs.
+    let admitted = a.session_turns(&session, 0, 20).await.unwrap();
+    assert_eq!(
+        admitted
+            .iter()
+            .map(|t| t.run_id.as_str())
+            .collect::<Vec<_>>(),
+        [root.as_str()]
+    );
+    assert_eq!(admitted[0].submission_digest, root_job.digest);
 
     let record = |job: &ProgramJobRecord| ExecutionRecord {
         submission: Some(job.digest.clone()),
@@ -721,11 +752,58 @@ async fn native_session_contract(url: &str) {
     let tree = a.session_tree(&branch_session).await.unwrap();
     assert_eq!(tree["root_session_id"], session);
     assert_eq!(tree["branches"].as_array().unwrap().len(), 1);
-    // Includes the additional explicitly faulted (unstarted) turn above.
-    assert_eq!(b.session_turns(&session, 0, 20).await.unwrap().len(), 4);
+    // Turns is the admitted execution-member history, not every job ever
+    // submitted. Both policy-rejected and evaluator-faulted jobs remained
+    // unstarted. The original and upgraded admitted members are retained.
+    let turns = b.session_turns(&session, 0, 20).await.unwrap();
     assert_eq!(
-        b.session_turns(&branch_session, 0, 20).await.unwrap().len(),
-        1
+        turns.iter().map(|t| t.run_id.as_str()).collect::<Vec<_>>(),
+        [root.as_str(), second.as_str(), upgraded_root.as_str()]
+    );
+    assert_eq!(turns[0].submission_digest, root_job.digest);
+    assert_eq!(turns[1].submission_digest, next.digest);
+    assert_eq!(turns[2].submission_digest, job.digest);
+    let page = a
+        .session_turns(&session, turns[0].sequence, 1)
+        .await
+        .unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].run_id, second);
+    let page = a
+        .session_turns(&session, turns[1].sequence, 1)
+        .await
+        .unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].run_id, upgraded_root);
+    assert!(
+        a.session_turns(&session, turns[2].sequence, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        b.session_policy_admission(&session, &third)
+            .await
+            .unwrap()
+            .unwrap(),
+        denied_evidence,
+    );
+    assert_eq!(
+        a.session_policy_admission(&session, &faulted)
+            .await
+            .unwrap()
+            .unwrap(),
+        evidence,
+    );
+    assert!(b.execution_record(&third).await.unwrap().is_none());
+    assert!(a.execution_record(&faulted).await.unwrap().is_none());
+    let branch_turns = b.session_turns(&branch_session, 0, 20).await.unwrap();
+    assert_eq!(
+        branch_turns
+            .iter()
+            .map(|t| t.run_id.as_str())
+            .collect::<Vec<_>>(),
+        [branch_root.as_str()]
     );
     assert_eq!(
         b.session_turn_receipt(&branch_session, &branch_root)

@@ -156,9 +156,10 @@ fn manifest() -> Value {
         "profiles": {
             "chat_completions": {
                 "protocol": {
-                    "source": {"kind": "artifact", "entries": ["common.rhai", "chat_completions.rhai"], "settings_schema": "parameters.schema.json"},
-                    "stream_retained_keys": ["request","trail"],
+                    "source": {"kind":"native","settings_schema":"parameters.schema.json"},
+                    "native_codec":"chat_completions_v2",
                     "request_message_projection":true,
+                    "stream_retained_keys": ["request","trail"],
                     "capabilities": {"streaming": true, "image_input": true, "structured_output": true},
                     "limits": {"max_requests": 8,"max_eval_memory_bytes":134217728}
                 },
@@ -166,7 +167,9 @@ fn manifest() -> Value {
             },
             "responses": {
                 "protocol": {
-                    "source": {"kind": "artifact", "entries": ["common.rhai", "responses.rhai"], "settings_schema": "parameters.schema.json"},
+                    "source": {"kind":"native","settings_schema":"parameters.schema.json"},
+                    "native_codec":"responses_v2",
+                    "request_message_projection":true,
                     "capabilities": {"streaming": true, "image_input": true, "structured_output": true},
                     "limits": {"max_requests": 8}
                 },
@@ -174,7 +177,9 @@ fn manifest() -> Value {
             },
             "messages": {
                 "protocol": {
-                    "source": {"kind": "artifact", "entries": ["common.rhai", "messages.rhai"], "settings_schema": "parameters.schema.json"},
+                    "source": {"kind":"native","settings_schema":"parameters.schema.json"},
+                    "native_codec":"messages_v3",
+                    "request_message_projection":true,
                     "capabilities": {"streaming": true, "image_input": true, "structured_output": true},
                     "limits": {"max_requests": 8}
                 },
@@ -185,60 +190,17 @@ fn manifest() -> Value {
 }
 fn declarations(profile: &str) -> (Value, Value) {
     let bundle = json!({"schema_version":1,"files":{
-        "common.rhai":include_str!("../../../modules/models/chat-completions/common.rhai"),
-        "chat_completions.rhai":include_str!("../../../modules/models/chat-completions/chat_completions.rhai"),
-        "responses.rhai":include_str!("../../../modules/models/responses/responses.rhai"),
-        "messages.rhai":include_str!("../../../modules/models/messages/messages.rhai"),
         "parameters.schema.json":include_str!("../../../modules/models/chat-completions/parameters.schema.json")}});
     (
         json!({"bundle":bundle}),
         manifest()["profiles"][profile]["protocol"].clone(),
     )
 }
-fn select_native_control(profile: &str, artifact: &mut Value, config: &mut Value) {
-    if std::env::var_os("NOFY_TEST_NATIVE_CONTROL").is_some()
-        || (profile == "chat_completions"
-            && std::env::var_os("NOFY_TEST_CHAT_CONTROL_NATIVE").is_some())
-    {
-        let schema = artifact["bundle"]["files"]["parameters.schema.json"].clone();
-        artifact["bundle"]["files"] = json!({"parameters.schema.json":schema});
-        config["source"] = json!({"kind":"native","settings_schema":"parameters.schema.json"});
-        config["native_codec"] = json!(match profile {
-            "chat_completions" => "chat_completions_v2",
-            "responses" => "responses_v2",
-            "messages" => "messages_v3",
-            _ => unreachable!("test profile"),
-        });
-        config["request_message_projection"] = json!(true);
-    }
-}
 fn model(url: &str, profile: &str) -> Arc<dyn Model> {
     model_with_endpoint(url, profile, None)
 }
 fn model_with_endpoint(url: &str, profile: &str, endpoint: Option<(u64, u64)>) -> Arc<dyn Model> {
-    model_with_control(url, profile, endpoint, false)
-}
-fn model_with_control(
-    url: &str,
-    profile: &str,
-    endpoint: Option<(u64, u64)>,
-    force_native: bool,
-) -> Arc<dyn Model> {
-    let (mut artifact, mut config) = declarations(profile);
-    if force_native {
-        let schema = artifact["bundle"]["files"]["parameters.schema.json"].clone();
-        artifact["bundle"]["files"] = json!({"parameters.schema.json":schema});
-        config["source"] = json!({"kind":"native","settings_schema":"parameters.schema.json"});
-        config["native_codec"] = json!(match profile {
-            "chat_completions" => "chat_completions_v2",
-            "responses" => "responses_v2",
-            "messages" => "messages_v3",
-            _ => unreachable!("test profile"),
-        });
-        config["request_message_projection"] = json!(true);
-    } else {
-        select_native_control(profile, &mut artifact, &mut config);
-    }
+    let (artifact, config) = declarations(profile);
     let artifact = ArtifactFactory.build(&artifact, &BTreeMap::new()).unwrap();
     let protocol = ProtocolFactory::trusted()
         .build(&config, &BTreeMap::from([("artifact".into(), artifact)]))
@@ -1471,7 +1433,14 @@ async fn messages_none_disables_tools_cache_usage_is_counted_and_signed_history_
 }
 #[test]
 fn protocol_source_selection_requires_the_exact_declared_artifact_and_closed_paths() {
-    let (artifact, mut config) = declarations("chat_completions");
+    let (mut artifact, mut config) = declarations("chat_completions");
+    artifact["bundle"]["files"]["fixture.rhai"] = json!("return true;");
+    config["source"] = json!({"kind":"artifact","entries":["fixture.rhai"],"settings_schema":"parameters.schema.json"});
+    config.as_object_mut().unwrap().remove("native_codec");
+    config
+        .as_object_mut()
+        .unwrap()
+        .remove("request_message_projection");
     assert!(
         ProtocolFactory::trusted()
             .build(&config, &BTreeMap::new())
@@ -1489,7 +1458,7 @@ fn protocol_source_selection_requires_the_exact_declared_artifact_and_closed_pat
     for paths in [
         json!(["../escape"]),
         json!(["/etc/passwd"]),
-        json!(["common.rhai", "common.rhai"]),
+        json!(["fixture.rhai", "fixture.rhai"]),
         json!(["missing.rhai"]),
     ] {
         config["source"]["entries"] = paths;
@@ -1617,7 +1586,7 @@ async fn native_invalid_terminal_never_yields_an_executable_tool_call() {
                     terminal.clone()
                 };
                 let server = server(vec![Wire::Json(raw)]).await;
-                let result = model_with_control(&server.url, profile, None, true)
+                let result = model(&server.url, profile)
                     .complete(request(json!({"stream":false})), &RunContext::default())
                     .await;
                 assert!(
@@ -1647,7 +1616,7 @@ async fn native_invalid_terminal_never_yields_an_executable_tool_call() {
                 _ => unreachable!(),
             }
             let server = server(vec![Wire::Json(raw)]).await;
-            let result = model_with_control(&server.url, profile, None, true)
+            let result = model(&server.url, profile)
                 .complete(request(json!({"stream":false})), &RunContext::default())
                 .await;
             assert!(
@@ -1670,14 +1639,14 @@ async fn native_stream_requires_consistent_terminal_state_and_final_usage() {
             f.retain(|(name, _)| name != "message_delta");
             let bad = server(vec![Wire::Sse(f)]).await;
             assert!(
-                model_with_control(&bad.url, profile, None, true)
+                model(&bad.url, profile)
                     .complete(request(json!({"stream":true})), &RunContext::default())
                     .await
                     .is_err()
             );
             let good = server(vec![frames(profile, raw)]).await;
             assert_eq!(
-                model_with_control(&good.url, profile, None, true)
+                model(&good.url, profile)
                     .complete(request(json!({"stream":true})), &RunContext::default())
                     .await
                     .unwrap()
@@ -1689,7 +1658,7 @@ async fn native_stream_requires_consistent_terminal_state_and_final_usage() {
         };
         let good = server(vec![frames(profile, raw.clone())]).await;
         assert_eq!(
-            model_with_control(&good.url, profile, None, true)
+            model(&good.url, profile)
                 .complete(request(json!({"stream":true})), &RunContext::default())
                 .await
                 .unwrap()
@@ -1717,7 +1686,7 @@ async fn native_stream_requires_consistent_terminal_state_and_final_usage() {
         }
         let bad = server(vec![invalid_wire]).await;
         assert!(
-            model_with_control(&bad.url, profile, None, true)
+            model(&bad.url, profile)
                 .complete(request(json!({"stream":true})), &RunContext::default())
                 .await
                 .is_err()
@@ -1759,7 +1728,7 @@ async fn native_semantic_failure_settles_every_independently_observed_usage() {
         let mut parts = Components::default();
         parts.models.insert(
             "m".into(),
-            model_with_control(&provider.url, protocol, Some((128, 64)), true),
+            model_with_endpoint(&provider.url, protocol, Some((128, 64))),
         );
         parts
             .prompts
@@ -1819,7 +1788,7 @@ async fn native_explicit_zero_and_missing_usage_have_distinct_diagnostics() {
         let mut missing = reported_zero.clone();
         missing.as_object_mut().unwrap().remove("usage");
         let provider = server(vec![Wire::Json(reported_zero), Wire::Json(missing)]).await;
-        let m = model_with_control(&provider.url, protocol, None, true);
+        let m = model(&provider.url, protocol);
         let first = m
             .complete(request(json!({"stream":false})), &RunContext::default())
             .await
@@ -2495,12 +2464,25 @@ async fn confirmed_length_discard_recovers_as_new_semantic_operation() {
         };
         let server = server(plans).await;
         let (artifact, mut config) = declarations(protocol);
-        if scenario != "custom" {
-            config["native_codec"] = json!(match protocol {
-                "chat_completions" => "chat_completions_v1",
-                "responses" => "responses_v1",
-                _ => "messages_v2",
-            });
+        if scenario == "custom" {
+            // Deliberately independent third-party script fixture. It makes a
+            // single explicit failed response, but may not authorize native-only
+            // semantic discard/replan even though its code matches.
+            config.as_object_mut().unwrap().remove("native_codec");
+            config
+                .as_object_mut()
+                .unwrap()
+                .remove("request_message_projection");
+            config["source"] = json!({"kind":"inline","text":r#"
+                if args.phase == "admit" { return #{max_requests:1,max_output_tokens:64}; }
+                if args.phase == "history" { return true; }
+                if args.phase == "request" { return #{path:"chat/completions",mode:"json",state:#{},body:#{model:args.model,messages:args.request.messages,stream:false}}; }
+                if args.phase == "event" { return #{state:json_parse(args.frame.data),deltas:[],finished:true}; }
+                if args.phase == "finish" {
+                    return #{failure:#{category:"protocol",message:"custom truncated response",status:(),retryable:false,retry_after_ms:(),code:"completion_length",details:()},input_tokens:args.state.usage.prompt_tokens,output_tokens:args.state.usage.completion_tokens};
+                }
+                ()
+            "#});
         }
         let artifact = ArtifactFactory.build(&artifact, &BTreeMap::new()).unwrap();
         let protocol_module = ProtocolFactory::trusted()
@@ -3889,7 +3871,7 @@ async fn installed_native_route_policy_enables_exact_fresh_retry_without_fixture
         };
         let server = server(vec![first, winner]).await;
         let (artifact, mut config) = declarations("chat_completions");
-        config["native_codec"] = json!("chat_completions_v1");
+        config["native_codec"] = json!("chat_completions_v2");
         let artifact = ArtifactFactory.build(&artifact, &BTreeMap::new()).unwrap();
         let protocol = ProtocolFactory::trusted()
             .build(&config, &BTreeMap::from([("artifact".into(), artifact)]))
@@ -3902,7 +3884,7 @@ async fn installed_native_route_policy_enables_exact_fresh_retry_without_fixture
         let grant = TrustedGenerationRoute {
             base_url: server.url.clone(),
             model: "model".into(),
-            codec: NativeCodec::ChatCompletionsV1,
+            codec: NativeCodec::ChatCompletionsV2,
             credential_reference: Some("MODEL_KEY".into()),
         };
         let policy = GenerationRoutePolicy::with_trusted_routes(if trusted {
@@ -4265,17 +4247,16 @@ async fn media_job_fixture_questions(
             Some(server(vec![first, second]).await)
         };
         let model_name = if live { "qwen4-35b-a3b" } else { "model" };
-        let (mut artifact, mut config) = declarations(profile);
+        let (artifact, mut config) = declarations(profile);
         config["native_codec"] = json!(match profile {
-            "chat_completions" => "chat_completions_v1",
-            "responses" => "responses_v1",
-            _ => "messages_v2",
+            "chat_completions" => "chat_completions_v2",
+            "responses" => "responses_v2",
+            _ => "messages_v3",
         });
         config["request_message_projection"] = json!(true);
-        if compact {
+        if compact && profile == "chat_completions" {
             config["native_epoch"] = json!(true);
         }
-        select_native_control(profile, &mut artifact, &mut config);
         let artifact = ArtifactFactory.build(&artifact, &BTreeMap::new()).unwrap();
         let protocol = ProtocolFactory::trusted()
             .build(&config, &BTreeMap::from([("artifact".into(), artifact)]))

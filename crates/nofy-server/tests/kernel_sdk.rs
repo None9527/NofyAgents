@@ -143,6 +143,35 @@ fn private_tempdir() -> tempfile::TempDir {
 }
 
 #[tokio::test]
+async fn native_sdk_worker_shutdown_does_not_require_a_process_daemon() {
+    let dir = private_tempdir();
+    let reg = native::registry(Arc::new(NoCredentials)).unwrap();
+    let kernel = ServerBuilder::new(dir.path(), auth())
+        .with_registry(reg)
+        .build()
+        .await
+        .unwrap();
+    let server = serve(kernel.router()).await;
+    // Non-terminal API remains available without requiring a process daemon.
+    assert_eq!(
+        reqwest::Client::new()
+            .get(format!("{}/api/v1/runs", server.url))
+            .bearer_auth(ADMIN)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    let stop = CancellationToken::new();
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(10), kernel.run_worker(stop, 1))
+        .await
+        .expect("native worker must drain without a process daemon")
+        .unwrap();
+}
+
+#[tokio::test]
 async fn authoring_routes_metadata_schema_deploy_and_legacy_404() {
     let dir = private_tempdir();
     let presets_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../presets");

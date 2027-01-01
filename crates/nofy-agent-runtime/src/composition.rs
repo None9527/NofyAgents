@@ -421,7 +421,7 @@ impl ToolDispatch for ChildAgent {
                                 "child_thread_id": child_context.thread_id
                             });
                             if let Some(phase)=content.get("phase") {
-                                details["phase"]=phase.clone();
+                                details.as_object_mut().ok_or_else(|| nofy_tool::runtime::ToolError::custom("attached_result", "invalid attached error details"))?.insert("phase".into(), phase.clone());
                             }
                             return Err(nofy_tool::runtime::ToolError::new(
                                 tool_error_kind(content.get("kind").and_then(serde_json::Value::as_str)),
@@ -454,17 +454,18 @@ impl ToolDispatch for ChildAgent {
                     }
                     // Attach actual runtime-assigned lineage rather than
                     // accepting an origin supplied by a provider/tool.
-                    failure.details["_nofy_child_scope"] = serde_json::json!({
+                    let fields = failure.details.as_object_mut().ok_or_else(|| nofy_tool::runtime::ToolError::custom("child_receipt", "invalid child failure details"))?;
+                    fields.insert("_nofy_child_scope".into(), serde_json::json!({
                         "run_id":child_context.run_id,
                         "thread_id":child_context.thread_id,
                         "agent":child.name()
-                    });
+                    }));
                     // A workflow may declare a whole-node retry. Only the
                     // runtime's own exact settled-failure ticket supplies that
                     // authorization predicate, not a provider status or hint.
                     match child.model_retry_ticket(&child_context.thread_id, &child_context.run_id).await {
                         Ok(ticket) => {
-                            failure.details["_nofy_child_retry_ticket"] = serde_json::json!(ticket);
+                            fields.insert("_nofy_child_retry_ticket".into(), serde_json::json!(ticket));
                             ChildOutcome::ModelFailure(failure)
                         }
                         Err(Error::Storage(error)) => ChildOutcome::Storage(error),

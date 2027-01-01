@@ -398,7 +398,14 @@ fn validate_write_receipt(operation: &str, input: &Value, data: &Value, status: 
         "session.send" | "session.branch" | "session.mutate" => {
             has("/session_id") && (has("/command_id") || has("/idempotency_key"))
         }
-        "run.start" => has("/run_id") || has("/run/request/run_id") || has("/work_id"),
+        "run.start" => {
+            has("/run_id")
+                || data
+                    .pointer("/run/request/run_id")
+                    .and_then(identity)
+                    .is_some_and(|v| !v.is_empty())
+                || has("/work_id")
+        }
         "run.input" => has("/envelope/input_id") && has("/status"),
         "run.control" => {
             has("/run_id")

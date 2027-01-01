@@ -461,6 +461,7 @@ mod heartbeat_error_tests {
             (Kind::Fault, false),
             (Kind::FenceLost, false),
             (Kind::Conflict, false),
+            (Kind::PlacementReadOnly, false),
         ] {
             let fault =
                 StorageFailure::new(kind, StoragePhase::Operation, "network", "fixture").into();

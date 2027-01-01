@@ -250,7 +250,11 @@ impl AgentHost<'_> {
                     let (reason, cause) = match action {
                         StageAction::Limit { reason } => (reason, None),
                         StageAction::Stalled { reason, cause } => (reason, Some(cause)),
-                        _ => unreachable!(),
+                        _ => {
+                            return Err(Error::Composition(
+                                "unexpected nonterminal recipe action in halt branch".into(),
+                            ));
+                        }
                     };
                     // Keep the historical lifecycle outcome, but persist the
                     // actual semantic cause for exact recovery/diagnostics.

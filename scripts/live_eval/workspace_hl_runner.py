@@ -103,6 +103,124 @@ def _gateway_attempt_evidence(gateway: LocalCampaignGateway, before: dict, after
     return out
 
 
+def _diagnostic_identifier(value: Any, scrubber: SecretScrubber) -> str | None:
+    if (not isinstance(value, str) or not 0 < len(value) <= 128
+            or not value.isascii() or not all(c.isalnum() or c in "-_:." for c in value)):
+        return None
+    return scrubber.scrub_text(value)
+
+
+def _terminal_observation(result: dict, terminal_event: dict | None, timed_out: bool,
+                          scrubber: SecretScrubber) -> dict[str, Any]:
+    """Persist bounded terminal metadata, never raw provider bodies or tool arguments."""
+    def identifier(value: Any) -> str | None:
+        return _diagnostic_identifier(value, scrubber)
+
+    def reason_view(reason: Any) -> dict | None:
+        if reason is None:
+            return None
+        if not isinstance(reason, dict):
+            return {"kind": "opaque_reason", "error_present": True}
+        view: dict[str, Any] = {}
+        for key in ("kind", "code", "operation_id"):
+            if (value := identifier(reason.get(key))) is not None:
+                view[key] = value
+        for key in ("attempt", "generation"):
+            if type(reason.get(key)) is int:
+                view[key] = reason[key]
+        approval = reason
+        for _ in range(64):
+            if not isinstance(approval, dict) or approval.get("kind") != "child_paused":
+                break
+            approval = approval.get("reason")
+        if (isinstance(approval, dict) and approval.get("kind") == "approval"
+                and isinstance(request := approval.get("request"), dict)):
+            call = request.get("call") or {}
+            call = call if isinstance(call, dict) else {}
+            view["approval_request"] = {
+                "run_id": identifier(request.get("run_id")),
+                "thread_id": identifier(request.get("thread_id")),
+                "policy_id": identifier(request.get("policy_id")),
+                "step": request.get("step") if type(request.get("step")) is int else None,
+                "call_id": identifier(call.get("id")),
+                "tool": identifier(call.get("name")),
+            }
+        if isinstance(failure := reason.get("model_failure"), dict):
+            view["model_failure"] = {
+                "category": identifier(failure.get("category")),
+                "code": identifier(failure.get("code")),
+                "http_status": failure.get("status") if type(failure.get("status")) is int else None,
+                "retryable": failure.get("retryable") if type(failure.get("retryable")) is bool else None,
+            }
+        if isinstance(stop := reason.get("budget_stop"), dict):
+            view["budget_stop"] = {"kind": identifier(stop.get("kind"))}
+            if isinstance(cause := stop.get("cause"), dict):
+                view["budget_stop"]["cause"] = {
+                    "kind": identifier(cause.get("kind")),
+                    "tool": identifier(cause.get("tool")),
+                    "attempts": cause.get("attempts") if type(cause.get("attempts")) is int else None,
+                }
+        # Hash only this bounded, field-selected view. Do not walk or
+        # serialize arbitrary reason/tool argument/media data even to hash it.
+        view["error_present"] = reason.get("error") is not None
+        view["reason_projection_sha256"] = sha256_text(canonical_json(view))
+        return view
+
+    output = result.get("outcome") or {}
+    output = output if isinstance(output, dict) else {}
+    observed_reason = output.get("reason")
+    if observed_reason is None and (result.get("model_failure") is not None or result.get("error") is not None):
+        observed_reason = {"model_failure": result.get("model_failure"), "error": result.get("error")}
+    root_event = None
+    if terminal_event is not None:
+        event = terminal_event.get("event") or terminal_event
+        root_event = {
+            "cursor": terminal_event.get("cursor") if type(terminal_event.get("cursor")) is int else None,
+            "timestamp_ms": terminal_event.get("timestamp_ms") if type(terminal_event.get("timestamp_ms")) is int else None,
+            "status": identifier(event.get("status")),
+            "reason": reason_view(event.get("reason")),
+        }
+    return {
+        "status": identifier(result.get("status")),
+        "job_status": identifier(result.get("job_status")),
+        "observer_timeout": bool(timed_out),
+        "inspect_reason": reason_view(observed_reason),
+        "latest_root_terminal_event": root_event,
+    }
+
+
+def _failed_turn_evidence(record: dict, scrubber: SecretScrubber) -> dict[str, Any]:
+    """Save only independent attribution and receipt identities before teardown."""
+    fields = ("turn_id", "run_id", "session_id", "checks", "attribution", "terminal_observation",
+              "physical_model_calls", "tool_calls", "attached_command_starts", "wall_ms",
+              "input_tokens", "output_tokens")
+    receipt_fields = ("attempt_id", "status", "http_status", "input_tokens", "output_tokens",
+                      "diagnostic_kind", "downstream_delivery_incomplete")
+    evidence = {key: record[key] for key in fields if key in record}
+    for key in ("run_id", "session_id", "turn_id"):
+        if key in evidence:
+            evidence[key] = _diagnostic_identifier(evidence[key], scrubber)
+    if isinstance(attribution := evidence.get("attribution"), dict):
+        evidence["attribution"] = {**attribution, **{
+            key: _diagnostic_identifier(attribution.get(key), scrubber)
+            for key in ("terminal_kind", "status", "terminal_model_failure_code")
+        }}
+    receipts = []
+    for attempt in record.get("provider_attempts", []):
+        receipt = {}
+        for key in receipt_fields:
+            if key not in attempt:
+                continue
+            value = attempt[key]
+            receipt[key] = (
+                value if value is None or type(value) in (int, bool)
+                else _diagnostic_identifier(value, scrubber)
+            )
+        receipts.append(receipt)
+    evidence["provider_receipts"] = receipts
+    return scrubber.scrub_obj(evidence)
+
+
 def classify_turn(checks: dict, attempts: list[dict], *, terminal_kind: str | None,
                   observer_timeout: bool, status: str | None,
                   terminal_model_failure_code: str | None = None) -> dict[str, Any]:
@@ -1050,12 +1168,15 @@ class RealNofyHostExecutor:
         }
         terminal_kind = None
         terminal_model_failure_code = None
+        last_root_terminal = None
         for raw in events:
             ev = raw.get("event") or raw
             scope = raw.get("scope") or {}
             if ev.get("type") == "terminated" and scope.get("run_id") == scope.get("root_run_id") == run_id:
+                last_root_terminal = raw
                 reason = ev.get("reason")
-                terminal_kind = reason.get("kind") if isinstance(reason, dict) else reason
+                terminal_kind = _diagnostic_identifier(
+                    reason.get("kind") if isinstance(reason, dict) else reason, self.scrubber)
                 stop = reason.get("budget_stop") if isinstance(reason, dict) else None
                 cause = stop.get("cause") if isinstance(stop, dict) and stop.get("kind") == "recipe_stalled" else None
                 if (isinstance(cause, dict) and cause.get("kind") in ("malformed_tool_arguments", "repeated_action")
@@ -1084,6 +1205,7 @@ class RealNofyHostExecutor:
         return {
             "turn_id": turn_id,
             "attribution": attribution,
+            "terminal_observation": _terminal_observation(result, last_root_terminal, timed_out, self.scrubber),
             "provider_attempts": attempts,
             "first_tool_call_observed": bool(stats["tool_calls"]),
             "session_id": self.session_id,
@@ -1269,6 +1391,7 @@ def run_offline_closed_loop(
     calibration_report: dict[str, Any] = {}
     executor: LoopbackWorkspaceExecutor | RealNofyHostExecutor | None = None
     failure: str | None = None
+    failed_turn: dict[str, Any] | None = None
     gateway_summary: dict[str, Any] = {}
 
     manifest = {
@@ -1360,6 +1483,9 @@ def run_offline_closed_loop(
 
                 provider.arm_turn(turn_id, script[turn_id])
                 turn_record = executor.run_turn(turn_id, prompt_text)
+                if provider.error is not None or not all(turn_record["checks"].values()):
+                    failed_turn = _failed_turn_evidence(turn_record, scrub)
+                    write_once(out / f"{turn_id}.failed-turn.json", failed_turn)
                 if provider.error is not None:
                     raise RuntimeError(f"scripted provider error in {turn_id}: {provider.error}")
                 if not all(turn_record["checks"].values()):
@@ -1499,6 +1625,7 @@ def run_offline_closed_loop(
         "gateway": gateway_summary,
         "cleanup": cleanup,
         "failure": failure,
+        "failed_turn": failed_turn,
         "operator_live_command": format_live_campaign_command(),
     }
     write_once(out / "summary.json", scrub.scrub_obj(summary))
@@ -1671,6 +1798,7 @@ def run_live_campaign(
                                     "same_session": same_session,
                                     "checks": rec["checks"],
                                     "attribution": rec["attribution"],
+                                    "terminal_observation": rec["terminal_observation"],
                                     "provider_attempts": rec["provider_attempts"],
                                     "first_tool_call_observed": rec["first_tool_call_observed"],
                                     "candidate_snapshot_at_turn_receipt": False,

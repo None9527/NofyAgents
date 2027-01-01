@@ -79,3 +79,88 @@ Implementation in progress. Record each scope's red/green results and exact cove
 - Final Session integration **22/22** (including temporary missing registry -> prepared original command -> one applied result, and persisted unknown-policy evaluation fault -> no Agent dispatch, exact retained evidence across reopen). Agent Client protocol **8/8** after final uncertain-policy receipt mapping. Frontend 28/28. All scope owners are frozen; no background source changes expected.
 - First strict workspace Clippy run found one collapsible-if lint in validation of SessionAdmissionIntent.evaluation_error. Consolidated equivalent boolean conditions without weakening validation; re-run in progress. Format and module-inventory gate passed before this lint-only change.
 - Final strict project CI lint command `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` **PASS** (final rerun 33.25s). Four prior lint-only boolean/if-expression suggestions were applied as equivalent rewrites (session evidence, MCP code preservation, Host admission guard, SDK live wait). Product behavior tests above precede these mechanical no-semantics changes; final source is compiled/checked by Clippy. Final format and diff checks pass. This completes the local error-execution convergence candidate, not remote CI or the residual scope listed above.
+
+
+## CI failure attribution and official protocol retirement (follow-up to 1244e0ab)
+
+The first remote candidate failed. Do not describe the prior local targeted
+regressions as full platform acceptance. [CI](https://github.com/None9527/NofyAgents/actions/runs/53112747136)
+and [storage CI](https://github.com/None9527/NofyAgents/actions/runs/53112747135)
+report actual failure, rather than an upstream model outage.
+
+| Observed failure | Boundary and correction |
+|---|---|
+| Native SDK whole-envelope comparison | Old official Rhai lane did not project independently observed physical usage; retire the old official execution paths rather than weaken receipt validation. See [official provider retirement](official-provider-retirement.md). |
+| PostgreSQL/MySQL session contract, expected 4 / actual 3 | Only admitted session execution members belong in turns. Rejected and evaluator-faulted unstarted jobs have independent binding evidence and original identity, are not executions. Test exact members, digests, pagination, evidence, subsequent valid turn, and SQLite reopen. |
+| Windows worker shutdown, 16 SDK failures | Non-Unix platforms cannot own this Unix daemon's sessions. Its explicit empty lifecycle cleanup is a no-op; unsupported execution stays unsupported and Unix cleanup errors remain real errors. |
+| Six Runtime crash/fault assertions on Linux and macOS | The injected SQLite trigger error is now typed Storage/Fault/Operation/native 1811. Assert exact native category and retain earlier recovery, process-exit, no-replay and accounting tests. |
+| Workflow escalation 403 | A fully received 401/403 is an observed authorization rejection, not proof of no partial effects. Explicit consent for a separately declared wider action still required; truncated/oversized response, 5xx, timeout remain unconfirmed, no speculative replay or escalation. |
+| Prepared SQLite migration HTTP 500 vs 409 | Only a held authority read-only placement permit plus actual plain SQLITE_READONLY 8 is intentional placement conflict; a writable permit or extended read-only native storage fault remains storage_fault. Existing exact replay/read remains permitted. |
+| Reserved runtime environment forgery exact output | Assert the full structured projection including code, kind, phase, sanitized native message; no forged file and no supplied path or value disclosure. |
+
+The official three native provider package manifests and their source digests
+are unchanged; no new crate, scheduler, dual protocol runtime or fixed model
+budget. Historical evidence is inspectable; no silent source/codec migration
+or stale grant upgrade.
+
+Local acceptance: independently recomputed all 36 direct official historical
+script identities from Git; the expanded 48-fingerprint retirement registry
+covers them. Actual nofyd release/check rejects old no-codec script and old
+explicit codec (both HTTP 422) and accepts current native (HTTP 200), without
+provider calls. Module gate 18 packages/15 imports/8 native examples,
+package tests 18/18, external SDK Python 6/6; native three-protocol/transport
+118 pass/5 ignored, Host protocol 13/13, media 16 pass/28 explicit ignores,
+MCP 5/5. Runtime recovery suites 53/53, actual HTTP tool 10/10, actual
+escalation positive/refusal 2/2; Session SQLite22/22 and Host admission 1/1;
+actual migration/placement and directory-forgery regression passed.
+Native Windows, PostgreSQL, and MySQL remain remote-CI acceptance, not local
+passes.
+
+Additional local gate evidence: both truly independent downstream SDK consumers
+compiled and passed; dependency graph remains native-only/no Rhai, fs2 or
+database drivers for the model SDK, and no Rhai/fs2/SQLite for network SDK
+(explicit database tests ignored locally). The 48 archived official source
+forms were each checked in original, trailing-LF and CRLF variants against
+both direct validation and evaluation: 144 forms rejected; temporary old source
+files removed. No history rewriting.
+
+The previously unrun ratchet found seven production panic/indexing proof
+obligations introduced by the earlier error work; all seven were removed by
+structured checks/safe object insertion rather than raising the baseline.
+Both lint ratchet and platform weld checks report none added. The fake daemon
+lost-ACK test uses the available Unix socket implementation on Linux/macOS,
+not a Linux-only gate; a portable actual SDK worker-drain regression covers
+the absence of this daemon on Windows. Strict workspace all-targets,
+all-features Clippy passed after the production and test cleanup. Actual
+Main CLI/Host project-deploy/session-send/SIGKILL-reopen smoke passed.
+
+The Windows whole-workspace log later showed the same Unix-daemon shutdown
+failure across Host/CLI/Server (including downstream structural timeout),
+as well as the already addressed SDK receipt, SQLite trigger, migration and
+403 semantic failures. It does not demonstrate the revised Windows candidate
+passes; that requires the next unified CI.
+
+The full Python acceptance also exposed one real offline HL observer failure:
+terminal=false while the ledger, known usage, physical dispatch and gateway
+settlement checks all passed. A persistent same-shape replay showed an
+accepted exact approval, then a paused view at event cursor 39 followed by
+finished(40), run_started(41), tool_started(42), tool_completed(43),
+model_started(44), and cancellation from test cleanup. This proves the
+reproduced failure is an observation/resume race, not failed model service
+or failed kernel execution. The original temporary failure was not retained,
+so it is not retroactively claimed as independently proven.
+
+The Python client now tracks the exact accepted approval request and receipt
+through the pre-existing bounded resume observation window. It never renews
+a window for a stale snapshot, reissues an approval, or hides an unrelated
+new approval, human gate or other pause. A deterministic red-to-green test
+covers root/nested cases, optional policy identity, unrelated prompts,
+human/new denied gates, and expiry. Failure summaries retain bounded typed
+terminal/receipt identity without arguments or raw provider payload.
+
+### Final local unified acceptance
+
+- All-feature Linux/WSL full workspace (the two CI-style groups): **2,006 passed, 0 failed, 128 explicitly ignored** (core 1,520/0/80; Host/Eval/Server 486/0/48). Actual Server HTTP 108/108, Kernel SDK 21/0/8 ignored, real process tree 15/15; exact readonly_permit_does_not_hide_extended_native_storage_fault and Unix lost-start ACK regression included. Both commands exited zero.
+- Python full suite first reproduced the observer failure, then final suite **250 passed, 0 failed, 4 skipped (254 total)**. The real repaired HL closed-loop separately completed 4 turns and 34 local scripted HTTP 200 attempts with all ledger/terminal gates, independent final blind retention 4/4, no paid inference/orphans/zombies. Exact prior failing unittest passed in isolation and again in the final full Python suite.
+- Strict all-targets/all-features Clippy, Rust formatting, diff check, lint ratchet (zero new panic/unsafe/indexing), platform gate, module sync, public contract (43 SDK / 41 MCP / 22 error codes), native and network downstream dependency gates, and real Host/CLI hard restart smoke passed.
+- Latest failed remote candidate 1244e0ab remains an immutable failed result. This local convergence candidate must still run the unified Windows/macOS/Linux and actual SQLite/PostgreSQL/MySQL CI before main activation. No remote push or main merge was performed as part of this local closure.

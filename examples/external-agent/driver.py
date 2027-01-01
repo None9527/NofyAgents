@@ -1054,7 +1054,7 @@ def build_deployment_document(
     has_api_key: bool = False,
     allow_private: bool = False,
     reasoning_effort: str | None = "low",
-    native_provider: bool = False,
+    native_provider: bool = True,
     profile: str = "chat_completions",
 ) -> dict[str, Any]:
     """Construct a 100% self-contained `nofy.deployment/v1` declaration with zero Omni/preset references."""
@@ -1074,28 +1074,17 @@ def build_deployment_document(
         protocol_files["model.rhai"] = (PROTOCOL_DIR / "model.rhai").read_text(encoding="utf-8")
         protocol_source["entries"] = ["model.rhai"]
     if profile != "chat_completions":
-        source_dir = REPO_ROOT / "modules" / "models" / profile
-        protocol_files = {"parameters.schema.json": (source_dir / "parameters.schema.json").read_text()}
         if not native_provider:
-            protocol_files["common.rhai"] = (
-                REPO_ROOT / "modules" / "models" / "chat-completions" / "common.rhai"
-            ).read_text(encoding="utf-8")
-            protocol_files[f"{profile}.rhai"] = (source_dir / f"{profile}.rhai").read_text(encoding="utf-8")
-            protocol_source["entries"] = ["common.rhai", f"{profile}.rhai"]
+            raise ValueError("The independent custom protocol demo supports Chat Completions only; official Responses/Messages are native.")
+        source_dir = REPO_ROOT / "modules" / "models" / profile
+        protocol_files = {"parameters.schema.json": (source_dir / "parameters.schema.json").read_text(encoding="utf-8")}
     protocol_version = "2" if native_provider else "1"
-    native_config = {
-        "native_codec": "chat_completions_v2",
-        "native_epoch": True,
+    native_config = ({
+        "native_codec": {"chat_completions":"chat_completions_v2","responses":"responses_v2","messages":"messages_v3"}[profile],
+        "native_epoch": profile == "chat_completions",
         "request_message_projection": True,
         "native_wire_input": True,
-    } if native_provider else {}
-    if profile != "chat_completions":
-        native_config = {
-            "native_codec": {"responses": "responses_v2" if native_provider else "responses_v1",
-                             "messages": "messages_v3" if native_provider else "messages_v2"}[profile],
-            "request_message_projection": True,
-            "native_wire_input": True,
-        }
+    } if native_provider else {})
 
     conn_cfg: dict[str, Any] = {
         "headers": {"anthropic-version": "2023-06-01"} if profile == "messages" else {},
@@ -1766,7 +1755,7 @@ def run_all_checks(
     nofyd_bin: Path | None = None,
     nofy_bin: Path | None = None,
     keep_state: bool = False,
-    native_provider: bool = False,
+    native_provider: bool = True,
     profile: str = "chat_completions",
 ) -> dict[str, Any]:
     scrubber = SecretScrubber()
@@ -2556,7 +2545,7 @@ def run_all_checks(
         {
             "ok": all_passed,
             "mode": mode,
-            "protocol_control": ("native_" + profile if native_provider else "rhai_" + profile),
+            "protocol_control": ("native_" + profile if native_provider else "custom_rhai_" + profile),
             "model": effective_model,
             "passed_checks": passed_count,
             "total_checks": 6,
@@ -2612,10 +2601,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional path to `nofy` CLI binary (default: target/debug/nofy).",
     )
-    parser.add_argument(
-        "--native-provider",
-        action="store_true",
-        help="Use the versioned native Chat Completions control, with no Rhai protocol source.",
+    provider_mode = parser.add_mutually_exclusive_group()
+    provider_mode.add_argument(
+        "--native-provider", dest="native_provider", action="store_true", default=True,
+        help="Use the current native provider (default).",
+    )
+    provider_mode.add_argument(
+        "--custom-protocol", dest="native_provider", action="store_false",
+        help="Use the independent third-party Chat Completions script example, not a retired official provider.",
     )
     parser.add_argument("--protocol", choices=("chat_completions", "responses", "messages"),
                         default="chat_completions", help="Deterministic provider wire for this acceptance run.")

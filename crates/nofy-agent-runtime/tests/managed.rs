@@ -618,7 +618,11 @@ async fn managed_resume_non_closed_crash_before_action_result_is_atomic_and_repl
         .execute_managed_action(&registry, "resume-step-1")
         .await;
     assert!(
-        matches!(failed, Err(Error::Checkpoint(_))),
+        matches!(failed, Err(Error::Storage(ref fault))
+                    if fault.kind == StorageFailureKind::Fault
+                        && fault.phase == StoragePhase::Operation
+                        && fault.backend == "sqlite"
+                        && fault.native_code.as_deref() == Some("1811")),
         "expected atomic transaction rollback on action result failure: {failed:?}"
     );
     assert_eq!(std::fs::read_to_string(&effect_path).unwrap(), "effect\n");
@@ -862,7 +866,11 @@ async fn managed_human_non_closed_crash_before_action_result_replays_without_dup
         supervisor
             .execute_managed_action(&registry, "answer-one")
             .await,
-        Err(Error::Checkpoint(_))
+        Err(Error::Storage(ref fault))
+                    if fault.kind == StorageFailureKind::Fault
+                        && fault.phase == StoragePhase::Operation
+                        && fault.backend == "sqlite"
+                        && fault.native_code.as_deref() == Some("1811")
     ));
     assert_eq!(std::fs::read_to_string(&effect_path).unwrap(), "effect\n");
     assert!(

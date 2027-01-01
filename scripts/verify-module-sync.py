@@ -22,7 +22,7 @@ REQUIRED_TYPED_OBJECTS = (
 )
 # Tracked support files deliberately outside current package manifests. These
 # are documentation, standalone semantic-memory sources, or compatibility
-# sources referenced by the older protocol/compaction regression tests.
+# sources referenced by the older context-compaction regression tests.
 AUXILIARY_MODULE_SOURCES = frozenset({
     "README.md",
     "agent-foundation/文件说明.md",
@@ -30,12 +30,12 @@ AUXILIARY_MODULE_SOURCES = frozenset({
     "embedding/embeddings.rhai",
     "embedding/parameters.schema.json",
     "embedding/文件说明.md",
-    "models/chat-completions/chat_completions.rhai",
-    "models/chat-completions/common.rhai",
-    "models/messages/messages.rhai",
-    "models/responses/responses.rhai",
 })
 FORBIDDEN_PATHS = (
+    ("modules/models/chat-completions/chat_completions.rhai", "retired official model protocol scripts must not re-enter the repository"),
+    ("modules/models/chat-completions/common.rhai", "retired official model protocol scripts must not re-enter the repository"),
+    ("modules/models/messages/messages.rhai", "retired official model protocol scripts must not re-enter the repository"),
+    ("modules/models/responses/responses.rhai", "retired official model protocol scripts must not re-enter the repository"),
     ("presets/coding", "retired `coding` preset must not re-enter the repository"),
     ("presets/omni", "retired Omni source must not coexist with the canonical main-agent preset"),
     (
@@ -461,11 +461,11 @@ def verify_forbidden_artifacts(root: Path, problems: list[str]) -> None:
 
 
 def verify_embedded_model_examples(root: Path, problems: list[str]) -> int:
-    # Standalone examples intentionally embed their executable protocol
-    # files. Treat these as packaged artifacts, not independent sources.
+    # Standalone native examples embed only the canonical settings schema.
+    # The executable protocol is the one source-free native codec.
     examples = root / "crates/nofy-agent-host/examples"
     canonical = root / "modules/models/chat-completions"
-    names = ("common.rhai", "chat_completions.rhai", "parameters.schema.json")
+    names = ("parameters.schema.json",)
     try:
         expected = {
             name: ensure_regular_no_symlink(canonical / name, root).read_text(encoding="utf-8")
@@ -489,6 +489,17 @@ def verify_embedded_model_examples(root: Path, problems: list[str]) -> int:
             ]
             if len(modules) != 1 or modules[0]["config"]["bundle"]["files"] != expected:
                 raise ValueError("embedded model protocol differs from canonical module")
+            protocols = [
+                mod for mod in doc["system"]["modules"]
+                if mod["factory"] == "resource.model_protocol" and mod["reference"].get("id") == "protocol"
+            ]
+            if len(protocols) != 1:
+                raise ValueError("expected exactly one native protocol in the standalone example")
+            cfg = protocols[0]["config"]
+            if (cfg.get("source") != {"kind": "native", "settings_schema": "parameters.schema.json"}
+                    or cfg.get("native_codec") != "chat_completions_v2"
+                    or cfg.get("request_message_projection") is not True):
+                raise ValueError("embedded model protocol must use the current source-free native codec")
         except (OSError, KeyError, TypeError, ValueError) as exc:
             problems.append(f"{path.relative_to(root)}: {exc}")
         else:
