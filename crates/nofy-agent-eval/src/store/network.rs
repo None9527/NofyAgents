@@ -1,8 +1,13 @@
 //! PostgreSQL/MySQL evaluation persistence. SQL is private to this storage role;
 //! the engine sees exactly the same business transaction contract as SQLite.
+use super::codec::{
+    self, GateAbortDecision, NewGateParams, build_initial_eval_record, build_initial_gate_record,
+    compact_diagnosis as compact, decode_redacted as decode, encode_generation_i64,
+    encode_redacted as encode, encode_timestamp_ms, ensure_matching_request_digest,
+    next_promoted_gate_state, validate_active_gate_capacity, validate_gate_abort,
+    validate_pending_eval_capacity,
+};
 use super::*;
-use crate::diagnosis::EvalVerdict;
-use serde::de::DeserializeOwned;
 use sqlx::{Any, AnyPool, Row, Transaction, any::AnyPoolOptions};
 use std::time::Duration;
 
@@ -45,24 +50,6 @@ fn db_error(error: sqlx::Error) -> EvalError {
         _ => "database operation failed".into(),
     };
     EvalError::Storage(format!("eval network storage: {detail}"))
-}
-
-fn encode<T: Serialize>(value: &T) -> Result<String> {
-    serde_json::to_string(value).map_err(|_| EvalError::Storage("encode evaluation data".into()))
-}
-fn decode<T: DeserializeOwned>(value: &str) -> Result<T> {
-    serde_json::from_str(value).map_err(|_| EvalError::Storage("decode evaluation data".into()))
-}
-fn compact(value: &EvalDiagnosis) -> Result<EvalDiagnosis> {
-    decode(&value.to_compact_json()?)
-}
-fn generation(value: Option<u64>) -> Result<Option<u64>> {
-    if value.is_some_and(|v| i64::try_from(v).is_err()) {
-        return Err(EvalError::Storage(
-            "generation exceeds durable integer range".into(),
-        ));
-    }
-    Ok(value)
 }
 
 impl NetworkEvalBackend {
@@ -230,29 +217,9 @@ impl NetworkEvalBackend {
         .fetch_one(&mut **tx)
         .await
         .map_err(db_error)?;
-        if row.try_get::<i64, _>(0).map_err(db_error)? >= MAX_PENDING_EVALS as i64 {
-            return Err(EvalError::Unavailable(format!(
-                "evaluation queue capacity exceeded (max {MAX_PENDING_EVALS} pending)"
-            )));
-        }
+        validate_pending_eval_capacity(row.try_get::<i64, _>(0).map_err(db_error)?)?;
         let now = now_ms();
-        let record = EvalRunRecord {
-            eval_id: id,
-            request_digest: digest,
-            system: request.system.clone(),
-            program: request.program.clone(),
-            candidate_release: request.candidate_release.clone(),
-            baseline_release: baseline,
-            status: "queued".into(),
-            verdict: Some(EvalVerdict::Running.as_str().into()),
-            stage: EvalStage::Queued.as_str().into(),
-            primary_failure_class: None,
-            request,
-            diagnosis: Some(compact(&diagnosis)?),
-            error_message: None,
-            created_at_ms: now,
-            updated_at_ms: now,
-        };
+        let record = build_initial_eval_record(id, digest, baseline, request, diagnosis, now)?;
         let stmt = self.sql(
             "INSERT INTO nofy_eval_runs_v1 (id,status,created_ms,payload) VALUES (?,?,?,?)",
             concat!(
@@ -263,7 +230,7 @@ impl NetworkEvalBackend {
         sqlx::query(stmt)
             .bind(&record.eval_id)
             .bind(&record.status)
-            .bind(now as i64)
+            .bind(encode_timestamp_ms(now))
             .bind(encode(&record)?)
             .execute(&mut **tx)
             .await
@@ -298,12 +265,7 @@ impl NetworkEvalBackend {
         .fetch_one(&mut **tx)
         .await
         .map_err(db_error)?;
-        if row.try_get::<i64, _>(0).map_err(db_error)? >= MAX_ACTIVE_GATES as i64 {
-            return Err(EvalError::Unavailable(format!(
-                "promotion gate queue capacity exceeded (max {MAX_ACTIVE_GATES} active)"
-            )));
-        }
-        Ok(())
+        validate_active_gate_capacity(row.try_get::<i64, _>(0).map_err(db_error)?)
     }
     async fn add_gate(
         &self,
@@ -318,28 +280,17 @@ impl NetworkEvalBackend {
         request: GatePromoteRequest,
     ) -> Result<PromotionGateRecord> {
         let now = now_ms();
-        let record = PromotionGateRecord {
+        let record = build_initial_gate_record(NewGateParams {
             gate_id,
             request_digest: digest,
-            system: request.system.clone(),
-            candidate_release: request.candidate_release.clone(),
             baseline_release: baseline,
-            expected_generation: generation(expected)?,
-            promoted_generation: None,
-            rolled_back_generation: None,
+            expected_generation: expected,
             eval_id,
             owns_eval: owns,
             state,
-            abort_requested: false,
-            abort_reason: None,
             request,
-            apply_receipt: None,
-            rollback_receipt: None,
-            guard_diagnosis: None,
-            error_message: None,
-            created_at_ms: now,
-            updated_at_ms: now,
-        };
+            now_ms: now,
+        })?;
         let stmt = self.sql(
             concat!(
                 "INSERT INTO nofy_eval_gates_v1 ",
@@ -358,7 +309,7 @@ impl NetworkEvalBackend {
             .bind(&record.eval_id)
             .bind(i64::from(owns))
             .bind(0i64)
-            .bind(now as i64)
+            .bind(encode_timestamp_ms(now))
             .bind(encode(&record)?)
             .execute(&mut **tx)
             .await
@@ -406,11 +357,7 @@ impl EvalPersistence for NetworkEvalBackend {
     ) -> Result<(EvalRunRecord, bool)> {
         let mut tx = self.write().await?;
         if let Some(record) = self.eval_in(&mut tx, &eval_id).await? {
-            if record.request_digest != request_digest {
-                return Err(EvalError::Conflict(
-                    "eval_id already exists with a different request".into(),
-                ));
-            }
+            ensure_matching_request_digest(&record.request_digest, &request_digest, "eval_id")?;
             return Ok((record, false));
         }
         let record = self
@@ -658,11 +605,7 @@ impl EvalPersistence for NetworkEvalBackend {
     ) -> Result<(PromotionGateRecord, bool)> {
         let mut tx = self.write().await?;
         if let Some(record) = self.gate_in(&mut tx, &gate_id).await? {
-            if record.request_digest != request_digest {
-                return Err(EvalError::Conflict(
-                    "gate_id already exists with a different request".into(),
-                ));
-            }
+            ensure_matching_request_digest(&record.request_digest, &request_digest, "gate_id")?;
             return Ok((record, false));
         }
         self.gate_capacity(&mut tx).await?;
@@ -695,22 +638,18 @@ impl EvalPersistence for NetworkEvalBackend {
     ) -> Result<(PromotionGateRecord, bool)> {
         let mut tx = self.write().await?;
         if let Some(record) = self.gate_in(&mut tx, &gate_id).await? {
-            if record.request_digest != gate_request_digest {
-                return Err(EvalError::Conflict(
-                    "gate_id already exists with a different request".into(),
-                ));
-            }
+            ensure_matching_request_digest(
+                &record.request_digest,
+                &gate_request_digest,
+                "gate_id",
+            )?;
             return Ok((record, false));
         }
         self.gate_capacity(&mut tx).await?;
         let owns = inline_eval.is_some();
         if let Some((digest, req, diag)) = inline_eval {
             if let Some(record) = self.eval_in(&mut tx, &eval_id).await? {
-                if record.request_digest != digest {
-                    return Err(EvalError::Conflict(
-                        "inline eval_id already exists with a different request".into(),
-                    ));
-                }
+                ensure_matching_request_digest(&record.request_digest, &digest, "inline eval_id")?;
             } else {
                 self.add_eval(
                     &mut tx,
@@ -802,30 +741,15 @@ impl EvalPersistence for NetworkEvalBackend {
     async fn record_gate_promoted(&self, gate_id: &str, receipt: &ApplyReceipt) -> Result<()> {
         let mut tx = self.write().await?;
         if let Some(mut row) = self.gate_in(&mut tx, gate_id).await? {
-            row.state = if receipt.previous.is_none() {
-                PromotionGateState::Accepted
-            } else if row.abort_requested {
-                PromotionGateState::RollingBack
-            } else if row.request.guard_before_activation == Some(true) {
-                if row
-                    .guard_diagnosis
-                    .as_ref()
-                    .is_some_and(|d| d.verdict == crate::EvalVerdict::Passed)
-                {
-                    PromotionGateState::Accepted
-                } else {
-                    PromotionGateState::RollingBack
-                }
-            } else {
-                PromotionGateState::GuardCheck
-            };
-            row.promoted_generation = generation(Some(receipt.active.generation))?;
+            let _ = encode_generation_i64(receipt.active.generation)?;
+            row.state = next_promoted_gate_state(&row, receipt.previous.is_none());
+            row.promoted_generation = Some(receipt.active.generation);
             row.apply_receipt = Some(receipt.clone());
             if row.abort_requested && row.error_message.is_none() {
                 row.error_message = Some(
                     row.abort_reason
                         .clone()
-                        .unwrap_or_else(|| "aborted after activation; initiating rollback".into()),
+                        .unwrap_or_else(|| codec::DEFAULT_ABORT_AFTER_ACTIVATION_MSG.into()),
                 );
             }
             self.replace_gate(&mut tx, &mut row).await?;
@@ -873,8 +797,9 @@ impl EvalPersistence for NetworkEvalBackend {
     async fn record_gate_rolled_back(&self, gate_id: &str, receipt: &ApplyReceipt) -> Result<()> {
         let mut tx = self.write().await?;
         if let Some(mut row) = self.gate_in(&mut tx, gate_id).await? {
+            let _ = encode_generation_i64(receipt.active.generation)?;
             row.state = PromotionGateState::RolledBack;
-            row.rolled_back_generation = generation(Some(receipt.active.generation))?;
+            row.rolled_back_generation = Some(receipt.active.generation);
             row.rollback_receipt = Some(receipt.clone());
             self.replace_gate(&mut tx, &mut row).await?;
         }
@@ -889,27 +814,8 @@ impl EvalPersistence for NetworkEvalBackend {
         let Some(mut row) = self.gate_in(&mut tx, gate_id).await? else {
             return Err(EvalError::NotFound(format!("gate not found: {gate_id}")));
         };
-        if matches!(
-            row.state,
-            PromotionGateState::Aborted | PromotionGateState::RolledBack
-        ) {
+        if validate_gate_abort(gate_id, &row)? == GateAbortDecision::AlreadyTerminated {
             return Ok((row, true));
-        }
-        if row.state == PromotionGateState::Promoting
-            && row.expected_generation.is_none()
-            && (row.request.guard_cases.is_empty()
-                || row
-                    .guard_diagnosis
-                    .as_ref()
-                    .is_some_and(|d| d.verdict == EvalVerdict::Passed))
-        {
-            return Err(EvalError::Conflict("first activation is committing".into()));
-        }
-        if row.state.is_terminal() {
-            return Err(EvalError::Conflict(format!(
-                "gate {gate_id} is already in terminal state {}",
-                row.state.as_str()
-            )));
         }
         row.abort_requested = true;
         if reason.is_some() {

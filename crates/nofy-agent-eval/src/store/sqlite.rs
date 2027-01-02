@@ -1,5 +1,11 @@
 //! SQLite implementation of the evaluation persistence contract.
 //! The existing schema, journal policy and transactions are preserved.
+use super::codec::{
+    self, GateAbortDecision, RawEvalRow, RawGateRow, decode_json, encode_generation_i64,
+    encode_generation_opt_i64, encode_json, encode_timestamp_ms, ensure_matching_request_digest,
+    project_eval_row, project_gate_row, validate_active_gate_capacity, validate_gate_abort,
+    validate_pending_eval_capacity,
+};
 use super::*;
 use crate::diagnosis::EvalVerdict;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -211,19 +217,18 @@ impl EvalPersistence for SqliteEvalBackend {
         initial_diagnosis: EvalDiagnosis,
     ) -> Result<(EvalRunRecord, bool)> {
         let diag_json = initial_diagnosis.to_compact_json()?;
-        let req_json = serde_json::to_string(&request)
-            .map_err(|e| EvalError::Storage(format!("serialize eval request: {e}")))?;
+        let req_json = encode_json(&request, "eval request")?;
         let now = now_ms();
         self.run_db(move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(storage_err)?;
             if let Some(existing) = read_eval_run_tx(&tx, &eval_id)? {
-                if existing.request_digest != request_digest {
-                    return Err(EvalError::Conflict(
-                        "eval_id already exists with a different request".into(),
-                    ));
-                }
+                ensure_matching_request_digest(
+                    &existing.request_digest,
+                    &request_digest,
+                    "eval_id",
+                )?;
                 return Ok((existing, false));
             }
             check_pending_eval_capacity(&tx)?;
@@ -241,7 +246,7 @@ impl EvalPersistence for SqliteEvalBackend {
                     EvalStage::Queued.as_str(),
                     req_json,
                     diag_json,
-                    i64::try_from(now).unwrap_or(i64::MAX),
+                    encode_timestamp_ms(now),
                 ],
             )
             .map_err(storage_err)?;
@@ -266,7 +271,7 @@ impl EvalPersistence for SqliteEvalBackend {
                 .map_err(storage_err)?
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(storage_err)?;
-            rows.into_iter().map(parse_eval_row).collect()
+            rows.into_iter().map(project_eval_row).collect()
         })
         .await
     }
@@ -298,7 +303,7 @@ impl EvalPersistence for SqliteEvalBackend {
                     stage_str,
                     baseline_release,
                     diag_json,
-                    i64::try_from(now).unwrap_or(i64::MAX),
+                    encode_timestamp_ms(now),
                     id,
                 ],
             )
@@ -340,7 +345,7 @@ impl EvalPersistence for SqliteEvalBackend {
                     primary,
                     diag_json,
                     error_message,
-                    i64::try_from(now).unwrap_or(i64::MAX),
+                    encode_timestamp_ms(now),
                     id,
                 ],
             )
@@ -365,8 +370,7 @@ impl EvalPersistence for SqliteEvalBackend {
         let passed = i64::from(result.passed);
         let class_str = classification.map(|c| c.as_str().to_owned());
         let status = result.status.clone();
-        let json = serde_json::to_string(result)
-            .map_err(|e| EvalError::Storage(format!("serialize case result: {e}")))?;
+        let json = encode_json(result, "case result")?;
         let now = now_ms();
         let incoming = result.clone();
         self.run_db(move |conn| {
@@ -393,7 +397,7 @@ impl EvalPersistence for SqliteEvalBackend {
                     class_str,
                     status,
                     json,
-                    i64::try_from(now).unwrap_or(i64::MAX),
+                    encode_timestamp_ms(now),
                 ],
             )
             .map_err(storage_err)?;
@@ -426,8 +430,7 @@ impl EvalPersistence for SqliteEvalBackend {
                 .map_err(storage_err)?;
             let mut out = BTreeMap::new();
             for (case_id, payload) in rows {
-                let parsed: CaseExecutionResult = serde_json::from_str(&payload)
-                    .map_err(|e| EvalError::Storage(format!("decode case result: {e}")))?;
+                let parsed: CaseExecutionResult = decode_json(&payload, "case result")?;
                 out.insert(case_id, parsed);
             }
             Ok(out)
@@ -450,13 +453,7 @@ impl EvalPersistence for SqliteEvalBackend {
                 .optional()
                 .map_err(storage_err)?;
             match raw {
-                Some(payload) => {
-                    let parsed: BTreeMap<String, CaseExecutionResult> =
-                        serde_json::from_str(&payload).map_err(|e| {
-                            EvalError::Storage(format!("decode baseline cache: {e}"))
-                        })?;
-                    Ok(Some(parsed))
-                }
+                Some(payload) => Ok(Some(decode_json(&payload, "baseline cache")?)),
                 None => Ok(None),
             }
         })
@@ -473,8 +470,7 @@ impl EvalPersistence for SqliteEvalBackend {
         model_identity: String,
         results: &BTreeMap<String, CaseExecutionResult>,
     ) -> Result<()> {
-        let payload = serde_json::to_string(results)
-            .map_err(|e| EvalError::Storage(format!("serialize baseline cache: {e}")))?;
+        let payload = encode_json(results, "baseline cache")?;
         let now = now_ms();
         self.run_db(move |conn| {
             conn.execute(
@@ -493,7 +489,7 @@ impl EvalPersistence for SqliteEvalBackend {
                     fixture_digest,
                     model_identity,
                     payload,
-                    i64::try_from(now).unwrap_or(i64::MAX),
+                    encode_timestamp_ms(now),
                 ],
             )
             .map_err(storage_err)?;
@@ -512,25 +508,22 @@ impl EvalPersistence for SqliteEvalBackend {
         initial_state: PromotionGateState,
         request: GatePromoteRequest,
     ) -> Result<(PromotionGateRecord, bool)> {
-        let req_json = serde_json::to_string(&request)
-            .map_err(|e| EvalError::Storage(format!("serialize gate request: {e}")))?;
+        let req_json = encode_json(&request, "gate request")?;
         let now = now_ms();
         self.run_db(move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(storage_err)?;
             if let Some(existing) = read_gate_tx(&tx, &gate_id)? {
-                if existing.request_digest != request_digest {
-                    return Err(EvalError::Conflict(
-                        "gate_id already exists with a different request".into(),
-                    ));
-                }
+                ensure_matching_request_digest(
+                    &existing.request_digest,
+                    &request_digest,
+                    "gate_id",
+                )?;
                 return Ok((existing, false));
             }
             check_active_gate_capacity(&tx)?;
-            let expected_gen_i64 = expected_generation
-                .map(|g| i64::try_from(g).map_err(storage_err))
-                .transpose()?;
+            let expected_gen_i64 = encode_generation_opt_i64(expected_generation)?;
             tx.execute(
                 INSERT_GATE_SQL,
                 params![
@@ -544,7 +537,7 @@ impl EvalPersistence for SqliteEvalBackend {
                     0i64,
                     initial_state.as_str(),
                     req_json,
-                    i64::try_from(now).unwrap_or(i64::MAX),
+                    encode_timestamp_ms(now),
                 ],
             )
             .map_err(storage_err)?;
@@ -567,13 +560,10 @@ impl EvalPersistence for SqliteEvalBackend {
         gate_request: GatePromoteRequest,
         inline_eval: Option<(String, EvalRunRequest, EvalDiagnosis)>,
     ) -> Result<(PromotionGateRecord, bool)> {
-        let gate_req_json = serde_json::to_string(&gate_request)
-            .map_err(|e| EvalError::Storage(format!("serialize gate request: {e}")))?;
+        let gate_req_json = encode_json(&gate_request, "gate request")?;
         let inline_prepared = match inline_eval {
             Some((eval_req_digest, eval_req, eval_diag)) => {
-                let eval_req_json = serde_json::to_string(&eval_req).map_err(|e| {
-                    EvalError::Storage(format!("serialize inline eval request: {e}"))
-                })?;
+                let eval_req_json = encode_json(&eval_req, "inline eval request")?;
                 let eval_diag_json = eval_diag.to_compact_json()?;
                 Some((
                     eval_req_digest,
@@ -592,11 +582,11 @@ impl EvalPersistence for SqliteEvalBackend {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(storage_err)?;
             if let Some(existing) = read_gate_tx(&tx, &gate_id)? {
-                if existing.request_digest != gate_request_digest {
-                    return Err(EvalError::Conflict(
-                        "gate_id already exists with a different request".into(),
-                    ));
-                }
+                ensure_matching_request_digest(
+                    &existing.request_digest,
+                    &gate_request_digest,
+                    "gate_id",
+                )?;
                 return Ok((existing, false));
             }
             check_active_gate_capacity(&tx)?;
@@ -611,11 +601,11 @@ impl EvalPersistence for SqliteEvalBackend {
             )) = inline_prepared
             {
                 if let Some(existing_eval) = read_eval_run_tx(&tx, &eval_id)? {
-                    if existing_eval.request_digest != eval_req_digest {
-                        return Err(EvalError::Conflict(
-                            "inline eval_id already exists with a different request".into(),
-                        ));
-                    }
+                    ensure_matching_request_digest(
+                        &existing_eval.request_digest,
+                        &eval_req_digest,
+                        "inline eval_id",
+                    )?;
                 } else {
                     check_pending_eval_capacity(&tx)?;
                     tx.execute(
@@ -632,15 +622,13 @@ impl EvalPersistence for SqliteEvalBackend {
                             EvalStage::Queued.as_str(),
                             eval_req_json,
                             eval_diag_json,
-                            i64::try_from(now).unwrap_or(i64::MAX),
+                            encode_timestamp_ms(now),
                         ],
                     )
                     .map_err(storage_err)?;
                 }
             }
-            let expected_gen_i64 = expected_generation
-                .map(|g| i64::try_from(g).map_err(storage_err))
-                .transpose()?;
+            let expected_gen_i64 = encode_generation_opt_i64(expected_generation)?;
             tx.execute(
                 INSERT_GATE_SQL,
                 params![
@@ -654,7 +642,7 @@ impl EvalPersistence for SqliteEvalBackend {
                     i64::from(owns_eval),
                     initial_state.as_str(),
                     gate_req_json,
-                    i64::try_from(now).unwrap_or(i64::MAX),
+                    encode_timestamp_ms(now),
                 ],
             )
             .map_err(storage_err)?;
@@ -697,7 +685,7 @@ impl EvalPersistence for SqliteEvalBackend {
                 .map_err(storage_err)?
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(storage_err)?;
-            rows.into_iter().map(parse_gate_row).collect()
+            rows.into_iter().map(project_gate_row).collect()
         })
         .await
     }
@@ -718,12 +706,7 @@ impl EvalPersistence for SqliteEvalBackend {
                      error_message = COALESCE(?2, error_message),
                      updated_at_ms = ?3
                  WHERE gate_id = ?4",
-                params![
-                    state_str,
-                    error_message,
-                    i64::try_from(now).unwrap_or(i64::MAX),
-                    id,
-                ],
+                params![state_str, error_message, encode_timestamp_ms(now), id,],
             )
             .map_err(storage_err)?;
             Ok(())
@@ -734,10 +717,9 @@ impl EvalPersistence for SqliteEvalBackend {
 
     async fn record_gate_promoted(&self, gate_id: &str, receipt: &ApplyReceipt) -> Result<()> {
         let id = gate_id.to_owned();
-        let promoted_gen = i64::try_from(receipt.active.generation).map_err(storage_err)?;
+        let promoted_gen = encode_generation_i64(receipt.active.generation)?;
         let first_activation = receipt.previous.is_none();
-        let receipt_json = serde_json::to_string(receipt)
-            .map_err(|e| EvalError::Storage(format!("serialize apply receipt: {e}")))?;
+        let receipt_json = encode_json(receipt, "apply receipt")?;
         let now = now_ms();
         self.run_db(move |conn| {
             conn.execute(
@@ -751,7 +733,7 @@ impl EvalPersistence for SqliteEvalBackend {
                      promoted_generation = ?3,
                      apply_receipt_json = ?4,
                      error_message = CASE
-                         WHEN abort_requested = 1 AND error_message IS NULL THEN COALESCE(abort_reason, 'aborted after activation; initiating rollback')
+                         WHEN abort_requested = 1 AND error_message IS NULL THEN COALESCE(abort_reason, ?8)
                          ELSE error_message
                      END,
                      updated_at_ms = ?5
@@ -761,9 +743,10 @@ impl EvalPersistence for SqliteEvalBackend {
                     PromotionGateState::GuardCheck.as_str(),
                     promoted_gen,
                     receipt_json,
-                    i64::try_from(now).unwrap_or(i64::MAX),
+                    encode_timestamp_ms(now),
                     id,
                     first_activation,
+                    codec::DEFAULT_ABORT_AFTER_ACTIVATION_MSG,
                 ],
             )
             .map_err(storage_err)?;
@@ -794,7 +777,7 @@ impl EvalPersistence for SqliteEvalBackend {
                     params![
                         PromotionGateState::Accepted.as_str(),
                         diag_json,
-                        i64::try_from(now).unwrap_or(i64::MAX),
+                        encode_timestamp_ms(now),
                         id,
                     ],
                 )
@@ -827,7 +810,7 @@ impl EvalPersistence for SqliteEvalBackend {
                     state_str,
                     diag_json,
                     error_message,
-                    i64::try_from(now).unwrap_or(i64::MAX),
+                    encode_timestamp_ms(now),
                     id,
                 ],
             )
@@ -840,9 +823,8 @@ impl EvalPersistence for SqliteEvalBackend {
 
     async fn record_gate_rolled_back(&self, gate_id: &str, receipt: &ApplyReceipt) -> Result<()> {
         let id = gate_id.to_owned();
-        let rolled_gen = i64::try_from(receipt.active.generation).map_err(storage_err)?;
-        let receipt_json = serde_json::to_string(receipt)
-            .map_err(|e| EvalError::Storage(format!("serialize rollback receipt: {e}")))?;
+        let rolled_gen = encode_generation_i64(receipt.active.generation)?;
+        let receipt_json = encode_json(receipt, "rollback receipt")?;
         let now = now_ms();
         self.run_db(move |conn| {
             conn.execute(
@@ -856,7 +838,7 @@ impl EvalPersistence for SqliteEvalBackend {
                     PromotionGateState::RolledBack.as_str(),
                     rolled_gen,
                     receipt_json,
-                    i64::try_from(now).unwrap_or(i64::MAX),
+                    encode_timestamp_ms(now),
                     id,
                 ],
             )
@@ -881,29 +863,8 @@ impl EvalPersistence for SqliteEvalBackend {
             let Some(existing) = read_gate_tx(&tx, &id)? else {
                 return Err(EvalError::NotFound(format!("gate not found: {id}")));
             };
-            if matches!(
-                existing.state,
-                PromotionGateState::Aborted | PromotionGateState::RolledBack
-            ) {
+            if validate_gate_abort(&id, &existing)? == GateAbortDecision::AlreadyTerminated {
                 return Ok((existing, true));
-            }
-            // After first-release guards pass, activation is the commit point.
-            // There is no previous activation to restore after a committed apply.
-            if existing.state == PromotionGateState::Promoting
-                && existing.expected_generation.is_none()
-                && (existing.request.guard_cases.is_empty()
-                    || existing
-                        .guard_diagnosis
-                        .as_ref()
-                        .is_some_and(|d| d.verdict == crate::diagnosis::EvalVerdict::Passed))
-            {
-                return Err(EvalError::Conflict("first activation is committing".into()));
-            }
-            if existing.state.is_terminal() {
-                return Err(EvalError::Conflict(format!(
-                    "gate {id} is already in terminal state {}",
-                    existing.state.as_str()
-                )));
             }
             tx.execute(
                 "UPDATE promotion_gates
@@ -911,7 +872,7 @@ impl EvalPersistence for SqliteEvalBackend {
                          abort_reason = COALESCE(?1, abort_reason),
                          updated_at_ms = ?2
                      WHERE gate_id = ?3",
-                params![reason, i64::try_from(now).unwrap_or(i64::MAX), id],
+                params![reason, encode_timestamp_ms(now), id],
             )
             .map_err(storage_err)?;
             let updated = read_gate_tx(&tx, &id)?
@@ -950,12 +911,7 @@ fn check_pending_eval_capacity(tx: &rusqlite::Transaction<'_>) -> Result<()> {
             |row| row.get(0),
         )
         .map_err(storage_err)?;
-    if usize::try_from(pending).unwrap_or(usize::MAX) >= MAX_PENDING_EVALS {
-        return Err(EvalError::Unavailable(format!(
-            "evaluation queue capacity exceeded (max {MAX_PENDING_EVALS} pending)"
-        )));
-    }
-    Ok(())
+    validate_pending_eval_capacity(pending)
 }
 
 fn check_active_gate_capacity(tx: &rusqlite::Transaction<'_>) -> Result<()> {
@@ -967,34 +923,11 @@ fn check_active_gate_capacity(tx: &rusqlite::Transaction<'_>) -> Result<()> {
             |row| row.get(0),
         )
         .map_err(storage_err)?;
-    if usize::try_from(active).unwrap_or(usize::MAX) >= MAX_ACTIVE_GATES {
-        return Err(EvalError::Unavailable(format!(
-            "promotion gate queue capacity exceeded (max {MAX_ACTIVE_GATES} active)"
-        )));
-    }
-    Ok(())
+    validate_active_gate_capacity(active)
 }
 
 fn storage_err(err: impl std::fmt::Display) -> EvalError {
     EvalError::Storage(format!("eval sqlite: {err}"))
-}
-
-struct RawEvalRow {
-    eval_id: String,
-    request_digest: String,
-    system: String,
-    program: String,
-    candidate_release: String,
-    baseline_release: Option<String>,
-    status: String,
-    verdict: Option<String>,
-    stage: String,
-    primary_failure_class: Option<String>,
-    request_json: String,
-    diagnosis_json: Option<String>,
-    error_message: Option<String>,
-    created_at_ms: i64,
-    updated_at_ms: i64,
 }
 
 fn decode_eval_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawEvalRow> {
@@ -1017,40 +950,12 @@ fn decode_eval_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawEvalRow> {
     })
 }
 
-fn parse_eval_row(raw: RawEvalRow) -> Result<EvalRunRecord> {
-    let request: EvalRunRequest = serde_json::from_str(&raw.request_json)
-        .map_err(|e| EvalError::Storage(format!("decode eval request: {e}")))?;
-    let diagnosis = raw
-        .diagnosis_json
-        .as_deref()
-        .map(serde_json::from_str::<EvalDiagnosis>)
-        .transpose()
-        .map_err(|e| EvalError::Storage(format!("decode eval diagnosis: {e}")))?;
-    Ok(EvalRunRecord {
-        eval_id: raw.eval_id,
-        request_digest: raw.request_digest,
-        system: raw.system,
-        program: raw.program,
-        candidate_release: raw.candidate_release,
-        baseline_release: raw.baseline_release,
-        status: raw.status,
-        verdict: raw.verdict,
-        stage: raw.stage,
-        primary_failure_class: raw.primary_failure_class,
-        request,
-        diagnosis,
-        error_message: raw.error_message,
-        created_at_ms: u64::try_from(raw.created_at_ms).unwrap_or(0),
-        updated_at_ms: u64::try_from(raw.updated_at_ms).unwrap_or(0),
-    })
-}
-
 fn read_eval_run_tx(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<Option<EvalRunRecord>> {
     let raw = tx
         .query_row(SELECT_EVAL_SQL, [id], decode_eval_row)
         .optional()
         .map_err(storage_err)?;
-    raw.map(parse_eval_row).transpose()
+    raw.map(project_eval_row).transpose()
 }
 
 fn read_eval_run_conn(conn: &Connection, id: &str) -> Result<Option<EvalRunRecord>> {
@@ -1058,30 +963,7 @@ fn read_eval_run_conn(conn: &Connection, id: &str) -> Result<Option<EvalRunRecor
         .query_row(SELECT_EVAL_SQL, [id], decode_eval_row)
         .optional()
         .map_err(storage_err)?;
-    raw.map(parse_eval_row).transpose()
-}
-
-struct RawGateRow {
-    gate_id: String,
-    request_digest: String,
-    system: String,
-    candidate_release: String,
-    baseline_release: Option<String>,
-    expected_generation: Option<i64>,
-    promoted_generation: Option<i64>,
-    rolled_back_generation: Option<i64>,
-    eval_id: Option<String>,
-    owns_eval: i64,
-    state: String,
-    abort_requested: i64,
-    abort_reason: Option<String>,
-    request_json: String,
-    apply_receipt_json: Option<String>,
-    rollback_receipt_json: Option<String>,
-    guard_diagnosis_json: Option<String>,
-    error_message: Option<String>,
-    created_at_ms: i64,
-    updated_at_ms: i64,
+    raw.map(project_eval_row).transpose()
 }
 
 fn decode_gate_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawGateRow> {
@@ -1109,59 +991,12 @@ fn decode_gate_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawGateRow> {
     })
 }
 
-fn parse_gate_row(raw: RawGateRow) -> Result<PromotionGateRecord> {
-    let request: GatePromoteRequest = serde_json::from_str(&raw.request_json)
-        .map_err(|e| EvalError::Storage(format!("decode gate request: {e}")))?;
-    let apply_receipt = raw
-        .apply_receipt_json
-        .as_deref()
-        .map(serde_json::from_str::<ApplyReceipt>)
-        .transpose()
-        .map_err(|e| EvalError::Storage(format!("decode apply receipt: {e}")))?;
-    let rollback_receipt = raw
-        .rollback_receipt_json
-        .as_deref()
-        .map(serde_json::from_str::<ApplyReceipt>)
-        .transpose()
-        .map_err(|e| EvalError::Storage(format!("decode rollback receipt: {e}")))?;
-    let guard_diagnosis = raw
-        .guard_diagnosis_json
-        .as_deref()
-        .map(serde_json::from_str::<EvalDiagnosis>)
-        .transpose()
-        .map_err(|e| EvalError::Storage(format!("decode guard diagnosis: {e}")))?;
-    Ok(PromotionGateRecord {
-        gate_id: raw.gate_id,
-        request_digest: raw.request_digest,
-        system: raw.system,
-        candidate_release: raw.candidate_release,
-        baseline_release: raw.baseline_release,
-        expected_generation: raw.expected_generation.and_then(|v| u64::try_from(v).ok()),
-        promoted_generation: raw.promoted_generation.and_then(|v| u64::try_from(v).ok()),
-        rolled_back_generation: raw
-            .rolled_back_generation
-            .and_then(|v| u64::try_from(v).ok()),
-        eval_id: raw.eval_id,
-        owns_eval: raw.owns_eval != 0,
-        state: PromotionGateState::parse(&raw.state)?,
-        abort_requested: raw.abort_requested != 0,
-        abort_reason: raw.abort_reason,
-        request,
-        apply_receipt,
-        rollback_receipt,
-        guard_diagnosis,
-        error_message: raw.error_message,
-        created_at_ms: u64::try_from(raw.created_at_ms).unwrap_or(0),
-        updated_at_ms: u64::try_from(raw.updated_at_ms).unwrap_or(0),
-    })
-}
-
 fn read_gate_tx(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<Option<PromotionGateRecord>> {
     let raw = tx
         .query_row(SELECT_GATE_SQL, [id], decode_gate_row)
         .optional()
         .map_err(storage_err)?;
-    raw.map(parse_gate_row).transpose()
+    raw.map(project_gate_row).transpose()
 }
 
 fn read_gate_conn(conn: &Connection, id: &str) -> Result<Option<PromotionGateRecord>> {
@@ -1169,5 +1004,5 @@ fn read_gate_conn(conn: &Connection, id: &str) -> Result<Option<PromotionGateRec
         .query_row(SELECT_GATE_SQL, [id], decode_gate_row)
         .optional()
         .map_err(storage_err)?;
-    raw.map(parse_gate_row).transpose()
+    raw.map(project_gate_row).transpose()
 }

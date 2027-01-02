@@ -17,6 +17,7 @@ use std::{
 };
 use tokio::sync::{Notify, watch};
 
+mod codec;
 mod sqlite;
 pub use sqlite::SqliteEvalBackend;
 #[cfg(feature = "network-storage")]
