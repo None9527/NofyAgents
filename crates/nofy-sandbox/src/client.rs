@@ -4,76 +4,45 @@
 //! exclusively through `DaemonClient` to `nofy-proc-daemon`. There is no Host-local
 //! direct spawn fallback.
 
+mod helper;
+mod manager;
+mod sessions;
+#[cfg(test)]
+mod tests;
+mod workers;
+
+pub use helper::HelperBinding;
+pub use manager::ProcessTreeManager;
+pub use workers::QuiesceGuard;
+
+#[cfg(unix)]
+use crate::protocol::{StreamControl, read_frame, read_frame_sync, write_frame, write_frame_sync};
 use crate::{
     confine, fs_util,
-    protocol::{
-        self, DaemonRequest, DaemonResponse, StreamControl, read_frame, read_frame_sync,
-        write_frame, write_frame_sync,
-    },
+    protocol::{self, DaemonRequest, DaemonResponse},
     types::{
-        Bootstrap, CgroupConfig, ExecOutput, Invocation, NamespaceLimits, Result, SandboxError,
-        SandboxSpec, SessionInputReceipt, SessionSnapshot, SessionSummary, SingleProcessProfile,
-        WriteAck,
+        CgroupConfig, ExecOutput, Invocation, NamespaceLimits, Result, SandboxError, SandboxSpec,
+        SingleProcessProfile,
     },
 };
-use nofy_fs::path::{FileIdentity, FileKind};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::time::Instant;
 use std::{
     collections::BTreeMap,
-    fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::{Duration, Instant},
+    sync::Arc,
+    time::Duration,
 };
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::sync::CancellationToken;
 
-fn decode_input_receipts(
-    receipts: Vec<(u64, SessionInputReceipt)>,
-) -> Result<BTreeMap<u64, SessionInputReceipt>> {
-    let count = receipts.len();
-    let map: BTreeMap<_, _> = receipts.into_iter().collect();
-    if map.len() != count || map.contains_key(&0) {
-        return Err(SandboxError::Unavailable(
-            "invalid duplicate or zero input receipt sequence".into(),
-        ));
-    }
-    Ok(map)
-}
-
-#[cfg(test)]
-#[test]
-fn duplicate_exact_receipt_wire_entries_are_rejected() {
-    use crate::types::InputDeliveryState;
-    let pending = SessionInputReceipt {
-        digest: "one".into(),
-        state: InputDeliveryState::Prepared,
-    };
-    let committed = SessionInputReceipt {
-        digest: "other".into(),
-        state: InputDeliveryState::Committed,
-    };
-    assert!(decode_input_receipts(vec![(7, pending.clone()), (7, committed)]).is_err());
-    assert!(decode_input_receipts(vec![(0, pending.clone())]).is_err());
-    assert_eq!(
-        decode_input_receipts(vec![(7, pending.clone())])
-            .unwrap()
-            .get(&7),
-        Some(&pending)
-    );
-}
-
-const MAX_HELPER_BYTES: u64 = 512 * 1024 * 1024;
-const HASH_CHUNK_BYTES: usize = 64 * 1024;
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
+#[cfg(unix)]
 const DEFAULT_LEASE_TTL_MS: u64 = 60_000;
+#[cfg(unix)]
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
-const MAX_TREE_OWNERS: u32 = 2;
 
 /// Reply to an idle-only shutdown observation. Requested is not a
 /// confirmation of physical daemon exit; NotListening is not process proof.
@@ -82,316 +51,6 @@ pub enum IdleShutdownOutcome {
     Requested,
     Busy,
     NotListening,
-}
-
-/// Immutable pinned binding for the `nofy-proc-daemon` executable.
-/// Verified via full streaming SHA-256 and pinned by FD (`/proc/self/fd/<fd>`)
-/// on Linux so atomic on-disk binary upgrades never break running hosts.
-#[derive(Clone, Default)]
-pub struct HelperBinding(Arc<OnceLock<InstalledHelper>>);
-
-struct PinnedHelper {
-    file: File,
-    exec_path: PathBuf,
-    verified: Option<FileStamp>,
-}
-
-enum BindingKind {
-    Pinned(Mutex<PinnedHelper>),
-    Path {
-        path: PathBuf,
-        verified: Mutex<Option<FileStamp>>,
-    },
-}
-
-struct InstalledHelper {
-    digest: String,
-    binding: BindingKind,
-    #[cfg(test)]
-    reads: std::sync::atomic::AtomicUsize,
-}
-
-#[derive(PartialEq, Eq)]
-struct FileStamp(FileIdentity);
-
-impl FileStamp {
-    fn of(identity: FileIdentity) -> Result<Self> {
-        if identity.kind() != FileKind::File || identity.len() > MAX_HELPER_BYTES {
-            return Err(helper_changed());
-        }
-        Ok(Self(identity))
-    }
-
-    fn of_file(file: &File) -> Result<Self> {
-        Self::of(FileIdentity::of_file(file).map_err(|_| helper_changed())?)
-    }
-
-    fn of_path(path: &Path) -> Result<Self> {
-        Self::of(FileIdentity::of_path(path).map_err(|_| helper_changed())?)
-    }
-}
-
-fn helper_changed() -> SandboxError {
-    SandboxError::Unavailable("loader helper binary changed or is unavailable".into())
-}
-
-fn hash_file(file: &mut File) -> Result<(String, FileStamp)> {
-    let before = FileStamp::of_file(file)?;
-    file.seek(SeekFrom::Start(0))
-        .map_err(|_| helper_changed())?;
-    let mut hasher = Sha256::new();
-    let mut chunk = vec![0u8; HASH_CHUNK_BYTES];
-    let mut total = 0u64;
-    loop {
-        let count = file.read(&mut chunk).map_err(|_| helper_changed())?;
-        if count == 0 {
-            break;
-        }
-        total = total.saturating_add(count as u64);
-        if total > MAX_HELPER_BYTES {
-            return Err(helper_changed());
-        }
-        let slice = chunk.get(..count).ok_or_else(helper_changed)?;
-        hasher.update(slice);
-    }
-    if before != FileStamp::of_file(file)? {
-        return Err(helper_changed());
-    }
-    Ok((format!("{:x}", hasher.finalize()), before))
-}
-
-fn open_and_hash(path: &Path) -> Result<(File, String, FileStamp)> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    let mut file = nofy_fs::path::open_no_follow(&options, path).map_err(|_| helper_changed())?;
-    let (digest, stamp) = hash_file(&mut file)?;
-    if stamp != FileStamp::of_path(path)? {
-        return Err(helper_changed());
-    }
-    Ok((file, digest, stamp))
-}
-
-impl HelperBinding {
-    pub fn install(&self, path: &Path) -> Result<()> {
-        let path = std::fs::canonicalize(path).map_err(fs_util::unavailable)?;
-        let (file, digest, stamp) = open_and_hash(&path)?;
-        let binding = match nofy_fs::path::pinned_executable_path(&file) {
-            Some(exec_path) => BindingKind::Pinned(Mutex::new(PinnedHelper {
-                file,
-                exec_path,
-                verified: Some(stamp),
-            })),
-            None => BindingKind::Path {
-                path,
-                verified: Mutex::new(Some(stamp)),
-            },
-        };
-        self.0
-            .set(InstalledHelper {
-                digest,
-                binding,
-                #[cfg(test)]
-                reads: std::sync::atomic::AtomicUsize::new(1),
-            })
-            .map_err(|_| SandboxError::Invalid("loader helper is already bound".into()))
-    }
-
-    pub fn bound(&self) -> bool {
-        self.0.get().is_some()
-    }
-
-    /// Content identity of the actual pinned helper, not a path-only check.
-    pub fn digest(&self) -> Option<&str> {
-        self.0.get().map(|helper| helper.digest.as_str())
-    }
-
-    pub fn path(&self) -> Result<PathBuf> {
-        let installed = self.0.get().ok_or_else(|| {
-            SandboxError::Invalid("isolated process helper is not installed".into())
-        })?;
-        match &installed.binding {
-            BindingKind::Pinned(pinned) => {
-                let mut pinned = pinned.lock().map_err(|_| helper_changed())?;
-                let current = FileStamp::of_file(&pinned.file)?;
-                if pinned.verified.as_ref() == Some(&current) {
-                    return Ok(pinned.exec_path.clone());
-                }
-                pinned.verified = None;
-                #[cfg(test)]
-                installed.reads.fetch_add(1, Ordering::SeqCst);
-                let (digest, stamp) = hash_file(&mut pinned.file)?;
-                if digest != installed.digest {
-                    return Err(helper_changed());
-                }
-                pinned.verified = Some(stamp);
-                Ok(pinned.exec_path.clone())
-            }
-            BindingKind::Path { path, verified } => {
-                let current = FileStamp::of_path(path)?;
-                let mut verified = verified.lock().map_err(|_| helper_changed())?;
-                if verified.as_ref() == Some(&current) {
-                    return Ok(path.clone());
-                }
-                *verified = None;
-                #[cfg(test)]
-                installed.reads.fetch_add(1, Ordering::SeqCst);
-                let (_, digest, stamp) = open_and_hash(path)?;
-                if digest != installed.digest {
-                    return Err(helper_changed());
-                }
-                *verified = Some(stamp);
-                Ok(path.clone())
-            }
-        }
-    }
-}
-
-/// Exclusive maintenance hold over one-shot process-tree supervision.
-pub struct QuiesceGuard {
-    _permits: OwnedSemaphorePermit,
-    state: Arc<WorkerState>,
-}
-
-impl Drop for QuiesceGuard {
-    fn drop(&mut self) {
-        self.state.quiescing.store(false, Ordering::Release);
-    }
-}
-
-struct QuiesceFlagReset(Arc<WorkerState>);
-impl Drop for QuiesceFlagReset {
-    fn drop(&mut self) {
-        self.0.quiescing.store(false, Ordering::Release);
-    }
-}
-
-struct WorkerState {
-    gate: Mutex<()>,
-    stop: CancellationToken,
-    quiescing: AtomicBool,
-    maintenance: Notify,
-    tasks: TaskTracker,
-    slots: Arc<Semaphore>,
-}
-
-#[derive(Clone)]
-struct Workers(Arc<WorkerState>);
-
-impl Default for Workers {
-    fn default() -> Self {
-        Self(Arc::new(WorkerState {
-            gate: Mutex::new(()),
-            stop: CancellationToken::new(),
-            quiescing: AtomicBool::new(false),
-            maintenance: Notify::new(),
-            tasks: TaskTracker::new(),
-            slots: Arc::new(Semaphore::new(MAX_TREE_OWNERS as usize)),
-        }))
-    }
-}
-
-fn tree_unavailable(message: impl std::fmt::Display) -> SandboxError {
-    SandboxError::Unavailable(format!("process-tree supervision: {message}"))
-}
-
-impl Workers {
-    fn stopped(&self) -> bool {
-        self.0.stop.is_cancelled()
-    }
-
-    fn check_admission(&self, cancel: &CancellationToken) -> Result<()> {
-        if self.stopped() {
-            return Err(tree_unavailable("manager is shutting down"));
-        }
-        if self.0.quiescing.load(Ordering::Acquire) {
-            return Err(tree_unavailable("manager is quiescing for maintenance"));
-        }
-        if cancel.is_cancelled() {
-            return Err(tree_unavailable("cancelled before acquisition"));
-        }
-        Ok(())
-    }
-
-    /// Capacity is a recyclable physical owner slot, not a command failure.
-    /// A queued caller holds no owner task and cannot cross a maintenance fence.
-    async fn spawn(
-        &self,
-        cancel: &CancellationToken,
-        future: impl std::future::Future<Output = ()> + Send + 'static,
-    ) -> Result<()> {
-        let maintenance = self.0.maintenance.notified();
-        tokio::pin!(maintenance);
-        maintenance.as_mut().enable();
-        {
-            let _gate = self.0.gate.lock().map_err(tree_unavailable)?;
-            self.check_admission(cancel)?;
-        }
-        let slot = tokio::select! {
-            biased;
-            _ = self.0.stop.cancelled() => return Err(tree_unavailable("manager is shutting down")),
-            _ = cancel.cancelled() => return Err(tree_unavailable("cancelled before acquisition")),
-            _ = &mut maintenance => return Err(tree_unavailable("manager is quiescing for maintenance")),
-            permit = self.0.slots.clone().acquire_owned() =>
-                permit.map_err(|_| tree_unavailable("manager is shutting down"))?,
-        };
-        let _gate = self.0.gate.lock().map_err(tree_unavailable)?;
-        self.check_admission(cancel)?;
-        self.0.tasks.spawn(async move {
-            let _slot = slot;
-            future.await;
-        });
-        Ok(())
-    }
-
-    fn stop(&self) -> Result<()> {
-        let gate = self.0.gate.lock().map_err(tree_unavailable);
-        self.0.stop.cancel();
-        self.0.tasks.close();
-        drop(gate?);
-        Ok(())
-    }
-
-    async fn drain(&self) -> Result<()> {
-        self.stop()?;
-        tokio::time::timeout(Duration::from_secs(15), self.0.tasks.wait())
-            .await
-            .map_err(|_| {
-                tree_unavailable("physical owners have not drained; records and resources retained")
-            })
-    }
-
-    async fn quiesce(&self) -> Result<QuiesceGuard> {
-        {
-            let _gate = self.0.gate.lock().map_err(tree_unavailable)?;
-            if self.stopped() {
-                return Err(tree_unavailable("manager is shutting down"));
-            }
-            if self.0.quiescing.swap(true, Ordering::AcqRel) {
-                return Err(tree_unavailable("manager is already quiescing"));
-            }
-            // Reject already-queued admissions before maintenance acquires
-            // all permits: their held scratch/cache leases must be released.
-            self.0.maintenance.notify_waiters();
-        }
-        let reset = QuiesceFlagReset(self.0.clone());
-        let permits = tokio::time::timeout(
-            Duration::from_secs(15),
-            self.0.slots.clone().acquire_many_owned(MAX_TREE_OWNERS),
-        )
-        .await
-        .map_err(|_| {
-            tree_unavailable("physical owners have not quiesced; records and resources retained")
-        })?
-        .map_err(|_| tree_unavailable("manager is shutting down"))?;
-        if self.stopped() {
-            return Err(tree_unavailable("manager is shutting down"));
-        }
-        std::mem::forget(reset);
-        Ok(QuiesceGuard {
-            _permits: permits,
-            state: self.0.clone(),
-        })
-    }
 }
 
 struct ClientInner {
@@ -414,15 +73,17 @@ pub struct SessionStartFailure {
     pub error: SandboxError,
     pub acknowledgement_unknown: bool,
 }
+
 impl SessionStartFailure {
-    fn rejected(error: SandboxError) -> Self {
+    pub(super) fn rejected(error: SandboxError) -> Self {
         Self {
             error,
             acknowledgement_unknown: false,
         }
     }
+
     #[cfg(unix)]
-    fn unknown(error: SandboxError) -> Self {
+    pub(super) fn unknown(error: SandboxError) -> Self {
         Self {
             error,
             acknowledgement_unknown: true,
@@ -520,6 +181,7 @@ impl DaemonClient {
         self.0.helper.digest()
     }
 
+    #[cfg(unix)]
     fn resolve_helper_path(&self) -> Result<PathBuf> {
         if self.0.helper.bound() {
             return self.0.helper.path();
@@ -533,6 +195,7 @@ impl DaemonClient {
         }
     }
 
+    #[cfg(unix)]
     fn verify_bound_helper(&self) -> Result<()> {
         if self.0.helper.bound() {
             let _ = self.0.helper.path()?;
@@ -541,7 +204,7 @@ impl DaemonClient {
     }
 
     #[cfg(unix)]
-    fn verify_socket_path(&self) -> std::io::Result<()> {
+    pub(super) fn verify_socket_path(&self) -> std::io::Result<()> {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
         let meta = std::fs::symlink_metadata(&self.0.socket_path)?;
         if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
@@ -562,7 +225,9 @@ impl DaemonClient {
     }
 
     #[cfg(unix)]
-    fn try_connect_existing_sync(&self) -> std::io::Result<std::os::unix::net::UnixStream> {
+    pub(super) fn try_connect_existing_sync(
+        &self,
+    ) -> std::io::Result<std::os::unix::net::UnixStream> {
         use std::os::fd::AsRawFd;
         self.verify_socket_path()?;
         let stream = std::os::unix::net::UnixStream::connect(&self.0.socket_path)?;
@@ -704,7 +369,7 @@ impl DaemonClient {
     }
 
     #[cfg(unix)]
-    async fn connect_or_spawn(&self) -> Result<tokio::net::UnixStream> {
+    pub(super) async fn connect_or_spawn(&self) -> Result<tokio::net::UnixStream> {
         use std::os::fd::AsRawFd;
         self.verify_bound_helper()?;
         if self.verify_socket_path().is_ok()
@@ -747,7 +412,7 @@ impl DaemonClient {
     }
 
     #[cfg(unix)]
-    async fn rpc(&self, request: &DaemonRequest) -> Result<DaemonResponse> {
+    pub(super) async fn rpc(&self, request: &DaemonRequest) -> Result<DaemonResponse> {
         let mut stream = self.connect_or_spawn().await?;
         write_frame(&mut stream, request)
             .await
@@ -766,80 +431,10 @@ impl DaemonClient {
     }
 
     #[cfg(not(unix))]
-    async fn rpc(&self, _request: &DaemonRequest) -> Result<DaemonResponse> {
+    pub(super) async fn rpc(&self, _request: &DaemonRequest) -> Result<DaemonResponse> {
         Err(SandboxError::Unavailable(
             "isolation_unavailable: nofy-proc-daemon requires Unix Domain Sockets".into(),
         ))
-    }
-
-    /// Queries an already-running daemon without spawning a new one.
-    /// Returns `Ok(None)` if no daemon is currently listening on the socket.
-    #[cfg(unix)]
-    pub fn session_list_if_running_sync(&self) -> Result<Option<Vec<SessionSummary>>> {
-        let mut stream = match self.try_connect_existing_sync() {
-            Ok(s) => s,
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                ) =>
-            {
-                return Ok(None);
-            }
-            Err(err) => return Err(fs_util::unavailable(err)),
-        };
-        write_frame_sync(&mut stream, &DaemonRequest::SessionList).map_err(fs_util::unavailable)?;
-        match read_frame_sync(&mut stream).map_err(fs_util::unavailable)? {
-            DaemonResponse::Sessions { sessions } => Ok(Some(sessions)),
-            DaemonResponse::Error {
-                error_kind,
-                message,
-            } => Err(DaemonResponse::into_error(error_kind, message)),
-            other => Err(SandboxError::Unavailable(format!(
-                "unexpected daemon response: {other:?}"
-            ))),
-        }
-    }
-
-    #[cfg(not(unix))]
-    pub fn session_list_if_running_sync(&self) -> Result<Option<Vec<SessionSummary>>> {
-        Ok(None)
-    }
-
-    /// Synchronously terminates any non-surviving (`survive_host_restart == false`)
-    /// sessions on an already-running daemon without spawning a new daemon.
-    /// Returns `Ok(true)` if an active daemon was contacted and cleaned up.
-    #[cfg(unix)]
-    pub fn cleanup_ephemeral_if_running_sync(&self) -> Result<bool> {
-        let mut stream = match self.try_connect_existing_sync() {
-            Ok(s) => s,
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                ) =>
-            {
-                return Ok(false);
-            }
-            Err(err) => return Err(fs_util::unavailable(err)),
-        };
-        write_frame_sync(&mut stream, &DaemonRequest::CleanupEphemeral)
-            .map_err(fs_util::unavailable)?;
-        match read_frame_sync(&mut stream).map_err(fs_util::unavailable)? {
-            DaemonResponse::Ok => Ok(true),
-            DaemonResponse::Error {
-                error_kind,
-                message,
-            } => Err(DaemonResponse::into_error(error_kind, message)),
-            other => Err(SandboxError::Unavailable(format!(
-                "unexpected cleanup_ephemeral response: {other:?}"
-            ))),
-        }
-    }
-
-    #[cfg(not(unix))]
-    pub fn cleanup_ephemeral_if_running_sync(&self) -> Result<bool> {
-        Ok(false)
     }
 
     pub async fn ping(&self) -> Result<(u32, String)> {
@@ -916,34 +511,15 @@ impl DaemonClient {
         }
     }
 
-    /// Executes a confined single-process command via `nofy-proc-daemon`.
     #[cfg(unix)]
-    #[allow(clippy::too_many_arguments)]
-    pub async fn run_single_process(
+    async fn run_oneshot_exec(
         &self,
-        profile: SingleProcessProfile,
-        program: PathBuf,
-        arguments: Vec<String>,
-        cwd: PathBuf,
-        input: Vec<u8>,
-        timeout: Duration,
-        stdout_limit: usize,
-        stderr_limit: usize,
+        req: &DaemonRequest,
         cancel: CancellationToken,
+        response_label: &str,
     ) -> Result<ExecOutput> {
         let mut stream = self.connect_or_spawn().await?;
-        let req = DaemonRequest::RunSingleProcess {
-            profile,
-            program,
-            arguments,
-            cwd,
-            input,
-            timeout_ms: timeout.as_millis().clamp(1, 600_000) as u64,
-            stdout_limit,
-            stderr_limit,
-            lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
-        };
-        write_frame(&mut stream, &req)
+        write_frame(&mut stream, req)
             .await
             .map_err(fs_util::unavailable)?;
         let (mut reader, mut writer) = stream.into_split();
@@ -995,9 +571,38 @@ impl DaemonClient {
                 message,
             } => Err(DaemonResponse::into_error(error_kind, message)),
             other => Err(SandboxError::Unavailable(format!(
-                "unexpected single-process daemon response: {other:?}"
+                "unexpected {response_label} daemon response: {other:?}"
             ))),
         }
+    }
+
+    /// Executes a confined single-process command via `nofy-proc-daemon`.
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_single_process(
+        &self,
+        profile: SingleProcessProfile,
+        program: PathBuf,
+        arguments: Vec<String>,
+        cwd: PathBuf,
+        input: Vec<u8>,
+        timeout: Duration,
+        stdout_limit: usize,
+        stderr_limit: usize,
+        cancel: CancellationToken,
+    ) -> Result<ExecOutput> {
+        let req = DaemonRequest::RunSingleProcess {
+            profile,
+            program,
+            arguments,
+            cwd,
+            input,
+            timeout_ms: timeout.as_millis().clamp(1, 600_000) as u64,
+            stdout_limit,
+            stderr_limit,
+            lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
+        };
+        self.run_oneshot_exec(&req, cancel, "single-process").await
     }
 
     #[cfg(not(unix))]
@@ -1038,7 +643,6 @@ impl DaemonClient {
                 "invalid supervised IO or launch bounds".into(),
             ));
         }
-        let mut stream = self.connect_or_spawn().await?;
         let req = DaemonRequest::RunProcessTree {
             cgroup: None,
             program: invocation.program,
@@ -1052,61 +656,8 @@ impl DaemonClient {
             namespace_limits: Some(limits),
             lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
         };
-        write_frame(&mut stream, &req)
+        self.run_oneshot_exec(&req, cancel, "namespace one-shot")
             .await
-            .map_err(fs_util::unavailable)?;
-        let (mut reader, mut writer) = stream.into_split();
-
-        let heartbeat = async {
-            let mut ticker = tokio::time::interval(HEARTBEAT_INTERVAL);
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        let _ = write_frame(&mut writer, &StreamControl::Cancel).await;
-                        break;
-                    }
-                    _ = ticker.tick() => {
-                        if write_frame(&mut writer, &StreamControl::Heartbeat).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        };
-
-        let response = tokio::select! {
-            res = read_frame::<_, DaemonResponse>(&mut reader) => res,
-            _ = async {
-                heartbeat.await;
-                std::future::pending::<()>().await
-            } => Err(std::io::Error::other("daemon heartbeat terminated unexpectedly")),
-        }
-        .map_err(fs_util::unavailable)?;
-
-        match response {
-            DaemonResponse::Exec {
-                exit_code,
-                signal,
-                stdout,
-                stderr,
-                stderr_truncated,
-            } => Ok(ExecOutput {
-                exit_code,
-                signal,
-                stdout,
-                stderr,
-                stderr_truncated,
-            }),
-            DaemonResponse::Error {
-                error_kind,
-                message,
-            } => Err(DaemonResponse::into_error(error_kind, message)),
-            other => Err(SandboxError::Unavailable(format!(
-                "unexpected namespace one-shot daemon response: {other:?}"
-            ))),
-        }
     }
 
     #[cfg(not(unix))]
@@ -1120,336 +671,6 @@ impl DaemonClient {
         Err(SandboxError::Unavailable(
             "isolation_unavailable: namespace process execution requires Linux".into(),
         ))
-    }
-
-    /// Starts a long-lived interactive PTY or stdio session inside `nofy-proc-daemon`.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn session_start(
-        &self,
-        session_id: String,
-        program: PathBuf,
-        arguments: Vec<String>,
-        environment: BTreeMap<String, String>,
-        cwd: PathBuf,
-        sandbox: Option<SandboxSpec>,
-        limits: NamespaceLimits,
-        timeout: Duration,
-        output_limit: usize,
-        terminal: bool,
-        rows: u16,
-        columns: u16,
-        survive_host_restart: bool,
-    ) -> Result<SessionSnapshot> {
-        self.session_start_observed(
-            session_id,
-            program,
-            arguments,
-            environment,
-            cwd,
-            sandbox,
-            limits,
-            timeout,
-            output_limit,
-            terminal,
-            rows,
-            columns,
-            survive_host_restart,
-        )
-        .await
-        .map_err(|failure| failure.error)
-    }
-
-    /// Starts a session while observing whether its acknowledgement was lost.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn session_start_observed(
-        &self,
-        session_id: String,
-        program: PathBuf,
-        arguments: Vec<String>,
-        environment: BTreeMap<String, String>,
-        cwd: PathBuf,
-        sandbox: Option<SandboxSpec>,
-        limits: NamespaceLimits,
-        timeout: Duration,
-        output_limit: usize,
-        terminal: bool,
-        rows: u16,
-        columns: u16,
-        survive_host_restart: bool,
-    ) -> std::result::Result<SessionSnapshot, SessionStartFailure> {
-        let expected_session = session_id.clone();
-        let req = DaemonRequest::SessionStart {
-            session_id,
-            program,
-            arguments,
-            environment,
-            cwd,
-            sandbox,
-            limits,
-            timeout_ms: timeout.as_millis().clamp(1, 86_400_000) as u64,
-            output_limit,
-            terminal,
-            rows,
-            columns,
-            survive_host_restart,
-        };
-        #[cfg(unix)]
-        {
-            let mut stream = self
-                .connect_or_spawn()
-                .await
-                .map_err(SessionStartFailure::rejected)?;
-            // Even a write/flush error may mean the daemon received the frame.
-            write_frame(&mut stream, &req)
-                .await
-                .map_err(|err| SessionStartFailure::unknown(fs_util::unavailable(err)))?;
-            let response: DaemonResponse = read_frame(&mut stream)
-                .await
-                .map_err(|err| SessionStartFailure::unknown(fs_util::unavailable(err)))?;
-            match response {
-                DaemonResponse::Session(snapshot) if snapshot.session_id == expected_session => {
-                    Ok(snapshot)
-                }
-                DaemonResponse::Error {
-                    error_kind,
-                    message,
-                } => Err(SessionStartFailure::rejected(DaemonResponse::into_error(
-                    error_kind, message,
-                ))),
-                _ => Err(SessionStartFailure::unknown(SandboxError::Unavailable(
-                    "unexpected session_start acknowledgement; exact session must be queried"
-                        .into(),
-                ))),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (req, expected_session);
-            Err(SessionStartFailure::rejected(SandboxError::Unavailable(
-                "isolation_unavailable: nofy-proc-daemon requires Unix Domain Sockets".into(),
-            )))
-        }
-    }
-
-    /// Attaches to an existing session and reads buffered output after the given cursors.
-    pub async fn session_attach(
-        &self,
-        session_id: &str,
-        stdout_after: u64,
-        stderr_after: u64,
-        limit: usize,
-        wait_ms: u64,
-    ) -> Result<SessionSnapshot> {
-        let req = DaemonRequest::SessionAttach {
-            session_id: session_id.into(),
-            stdout_after,
-            stderr_after,
-            limit,
-            wait_ms,
-        };
-        match self.rpc(&req).await? {
-            DaemonResponse::Session(snapshot) => Ok(snapshot),
-            other => Err(SandboxError::Unavailable(format!(
-                "unexpected session_attach response: {other:?}"
-            ))),
-        }
-    }
-
-    /// Writes input bytes with monotonic `input_seq` deduplication.
-    pub async fn session_write(
-        &self,
-        session_id: &str,
-        input_seq: u64,
-        bytes: Vec<u8>,
-        eof: bool,
-    ) -> Result<WriteAck> {
-        let digest =
-            fs_util::hash(&serde_json::to_vec(&(&bytes, eof)).map_err(fs_util::unavailable)?);
-        let req = DaemonRequest::SessionWrite {
-            session_id: session_id.into(),
-            input_seq,
-            bytes,
-            eof,
-        };
-        match self.rpc(&req).await? {
-            DaemonResponse::WriteAck(ack)
-                if ack.session_id == session_id
-                    && ack.input_seq == input_seq
-                    && ack.confirmed_digest.as_deref() == Some(digest.as_str()) =>
-            {
-                Ok(ack)
-            }
-            DaemonResponse::WriteAck(_) => Err(SandboxError::Unavailable(
-                "input acknowledgement lacked exact committed delivery proof; do not resend".into(),
-            )),
-            other => Err(SandboxError::Unavailable(format!(
-                "unexpected session_write response: {other:?}"
-            ))),
-        }
-    }
-
-    pub async fn session_resize(&self, session_id: &str, rows: u16, columns: u16) -> Result<()> {
-        let req = DaemonRequest::SessionResize {
-            session_id: session_id.into(),
-            rows,
-            columns,
-        };
-        match self.rpc(&req).await? {
-            DaemonResponse::Ok => Ok(()),
-            other => Err(SandboxError::Unavailable(format!(
-                "unexpected session_resize response: {other:?}"
-            ))),
-        }
-    }
-
-    pub async fn session_close(&self, session_id: &str) -> Result<SessionSnapshot> {
-        let req = DaemonRequest::SessionClose {
-            session_id: session_id.into(),
-        };
-        match self.rpc(&req).await? {
-            DaemonResponse::Session(snapshot) => Ok(snapshot),
-            other => Err(SandboxError::Unavailable(format!(
-                "unexpected session_close response: {other:?}"
-            ))),
-        }
-    }
-
-    pub async fn session_remove(&self, session_id: &str) -> Result<()> {
-        let req = DaemonRequest::SessionRemove {
-            session_id: session_id.into(),
-        };
-        match self.rpc(&req).await? {
-            DaemonResponse::Ok => Ok(()),
-            other => Err(SandboxError::Unavailable(format!(
-                "unexpected session_remove response: {other:?}"
-            ))),
-        }
-    }
-
-    pub async fn session_input_receipts(
-        &self,
-        session_id: &str,
-        input_seqs: Vec<u64>,
-    ) -> Result<BTreeMap<u64, SessionInputReceipt>> {
-        let req = DaemonRequest::SessionInputReceipts {
-            session_id: session_id.into(),
-            input_seqs,
-        };
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            self.verify_socket_path().map_err(fs_util::unavailable)?;
-            let mut stream = tokio::net::UnixStream::connect(self.socket_path())
-                .await
-                .map_err(fs_util::unavailable)?;
-            protocol::verify_peer_uid(stream.as_raw_fd()).map_err(fs_util::unavailable)?;
-            // A read-only reconciliation query must not start a replacement daemon.
-            write_frame(&mut stream, &req)
-                .await
-                .map_err(fs_util::unavailable)?;
-            match read_frame(&mut stream)
-                .await
-                .map_err(fs_util::unavailable)?
-            {
-                DaemonResponse::SessionInputReceipts { receipts } => {
-                    decode_input_receipts(receipts)
-                }
-                DaemonResponse::Error {
-                    error_kind,
-                    message,
-                } => Err(DaemonResponse::into_error(error_kind, message)),
-                _ => Err(SandboxError::Unavailable(
-                    "exact input receipt query unavailable".into(),
-                )),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = req;
-            Err(SandboxError::Unavailable(
-                "exact input receipt query unavailable on this platform".into(),
-            ))
-        }
-    }
-
-    /// Startup recovery asks only for unresolved sequences of this session.
-    /// Legacy daemon cannot provide the new proof; the caller keeps uncertainty.
-    #[cfg(unix)]
-    pub fn session_input_receipts_if_running_sync(
-        &self,
-        session_id: &str,
-        input_seqs: Vec<u64>,
-    ) -> Result<BTreeMap<u64, SessionInputReceipt>> {
-        let mut stream = self
-            .try_connect_existing_sync()
-            .map_err(fs_util::unavailable)?;
-        let req = DaemonRequest::SessionInputReceipts {
-            session_id: session_id.into(),
-            input_seqs,
-        };
-        write_frame_sync(&mut stream, &req).map_err(fs_util::unavailable)?;
-        match read_frame_sync(&mut stream).map_err(fs_util::unavailable)? {
-            DaemonResponse::SessionInputReceipts { receipts } => decode_input_receipts(receipts),
-            DaemonResponse::Error {
-                error_kind,
-                message,
-            } => Err(DaemonResponse::into_error(error_kind, message)),
-            _ => Err(SandboxError::Unavailable(
-                "exact input receipt query unavailable".into(),
-            )),
-        }
-    }
-
-    #[cfg(not(unix))]
-    pub fn session_input_receipts_if_running_sync(
-        &self,
-        _session_id: &str,
-        _input_seqs: Vec<u64>,
-    ) -> Result<BTreeMap<u64, SessionInputReceipt>> {
-        Err(SandboxError::Unavailable(
-            "exact input receipt query unavailable on this platform".into(),
-        ))
-    }
-
-    pub async fn session_list(&self) -> Result<Vec<SessionSummary>> {
-        match self.rpc(&DaemonRequest::SessionList).await? {
-            DaemonResponse::Sessions { sessions } => Ok(sessions),
-            other => Err(SandboxError::Unavailable(format!(
-                "unexpected session_list response: {other:?}"
-            ))),
-        }
-    }
-
-    /// Terminates all non-surviving (`survive_host_restart == false`) sessions on
-    /// the daemon while leaving `survive_host_restart: true` PTYs running untouched.
-    #[cfg(unix)]
-    pub async fn cleanup_ephemeral(&self) -> Result<()> {
-        match self.try_connect_existing_sync() {
-            Ok(_) => {}
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                ) =>
-            {
-                return Ok(());
-            }
-            Err(err) => return Err(fs_util::unavailable(err)),
-        }
-        match self.rpc(&DaemonRequest::CleanupEphemeral).await? {
-            DaemonResponse::Ok => Ok(()),
-            other => Err(SandboxError::Unavailable(format!(
-                "unexpected cleanup_ephemeral response: {other:?}"
-            ))),
-        }
-    }
-
-    /// This backend cannot admit any daemon sessions on non-Unix platforms.
-    /// Lifecycle cleanup therefore has nothing to terminate; actual operations
-    /// still reject unsupported isolation through the normal RPC boundary.
-    #[cfg(not(unix))]
-    pub async fn cleanup_ephemeral(&self) -> Result<()> {
-        Ok(())
     }
 
     /// Ask an existing daemon to stop only if it can atomically prove
@@ -1524,661 +745,5 @@ impl DaemonClient {
                 "unexpected shutdown response: {other:?}"
             ))),
         }
-    }
-}
-
-/// Process-tree supervision facade backed exclusively by `DaemonClient`.
-/// Preserves detached ownership of `hold: H` until `nofy-proc-daemon` confirms
-/// physical cgroup teardown and journal erasure.
-#[derive(Clone)]
-pub struct ProcessTreeManager {
-    daemon: DaemonClient,
-    workers: Workers,
-    journal_dir: Option<PathBuf>,
-}
-
-impl ProcessTreeManager {
-    pub fn from_daemon(daemon: DaemonClient, journal_dir: Option<PathBuf>) -> Self {
-        Self {
-            daemon,
-            workers: Workers::default(),
-            journal_dir,
-        }
-    }
-
-    /// Opens a standalone process-tree manager backed by `nofy-proc-daemon`.
-    pub fn open(private_directory: &Path) -> Result<Self> {
-        let daemon = DaemonClient::open_for_cgroup_journal(private_directory)?;
-        let manager = Self {
-            daemon,
-            workers: Workers::default(),
-            journal_dir: Some(private_directory.to_path_buf()),
-        };
-        if has_pending_journal_entries(private_directory) {
-            let _ = manager.recover();
-        }
-        Ok(manager)
-    }
-
-    pub fn daemon(&self) -> &DaemonClient {
-        &self.daemon
-    }
-
-    pub fn pending(&self) -> Result<usize> {
-        #[cfg(unix)]
-        if self.daemon.try_connect_existing_sync().is_err()
-            && self
-                .journal_dir
-                .as_deref()
-                .is_some_and(|dir| !has_pending_journal_entries(dir))
-        {
-            return Ok(0);
-        }
-        self.daemon.cgroup_pending_sync()
-    }
-
-    pub fn recover(&self) -> Result<()> {
-        #[cfg(unix)]
-        if self.daemon.try_connect_existing_sync().is_err()
-            && self
-                .journal_dir
-                .as_deref()
-                .is_some_and(|dir| !has_pending_journal_entries(dir))
-        {
-            return Ok(());
-        }
-        self.daemon.cgroup_recover_sync()
-    }
-
-    pub fn shutdown(&self) {
-        if let Err(err) = self.workers.stop() {
-            eprintln!("nofy-sandbox: {err}");
-        }
-    }
-
-    pub fn active(&self) -> usize {
-        self.workers.0.tasks.len()
-    }
-
-    pub async fn quiesce(&self) -> Result<QuiesceGuard> {
-        let guard = self.workers.quiesce().await?;
-        let daemon = self.daemon.clone();
-        let has_entries = self
-            .journal_dir
-            .as_deref()
-            .is_none_or(has_pending_journal_entries);
-        if has_entries || daemon.session_list_if_running_sync()?.is_some() {
-            tokio::task::spawn_blocking(move || {
-                daemon.cgroup_recover_sync()?;
-                if daemon.cgroup_pending_sync()? != 0 {
-                    return Err(tree_unavailable(
-                        "durable physical owners remain; quiesce is not complete",
-                    ));
-                }
-                Ok(())
-            })
-            .await
-            .map_err(tree_unavailable)??;
-        }
-        Ok(guard)
-    }
-
-    pub async fn drain(&self) -> Result<()> {
-        self.workers.drain().await?;
-        let daemon = self.daemon.clone();
-        let has_entries = self
-            .journal_dir
-            .as_deref()
-            .is_none_or(has_pending_journal_entries);
-        if has_entries || daemon.session_list_if_running_sync()?.is_some() {
-            tokio::task::spawn_blocking(move || {
-                daemon.cgroup_recover_sync()?;
-                if daemon.cgroup_pending_sync()? != 0 {
-                    return Err(tree_unavailable(
-                        "durable physical owners remain; drain is not complete",
-                    ));
-                }
-                Ok(())
-            })
-            .await
-            .map_err(tree_unavailable)??;
-        }
-        Ok(())
-    }
-
-    pub async fn supervise<H: Send + 'static>(
-        &self,
-        config: CgroupConfig,
-        helper: PathBuf,
-        invocation: Invocation,
-        cancel: CancellationToken,
-        hold: H,
-    ) -> Result<ExecOutput> {
-        self.supervise_inner(config, helper, invocation, cancel, hold, None)
-            .await
-    }
-
-    pub async fn supervise_confined<H: Send + 'static>(
-        &self,
-        config: CgroupConfig,
-        helper: PathBuf,
-        invocation: Invocation,
-        cancel: CancellationToken,
-        hold: H,
-        sandbox: SandboxSpec,
-    ) -> Result<ExecOutput> {
-        self.supervise_inner(config, helper, invocation, cancel, hold, Some(sandbox))
-            .await
-    }
-
-    /// Runs a one-shot namespace process tree through `nofy-proc-daemon` inside
-    /// a detached owner task so `hold` stays alive until physical teardown completes.
-    pub async fn supervise_namespace<H: Send + 'static>(
-        &self,
-        invocation: Invocation,
-        sandbox: SandboxSpec,
-        limits: NamespaceLimits,
-        cancel: CancellationToken,
-        hold: H,
-    ) -> Result<ExecOutput> {
-        limits.validate()?;
-        if !(Duration::from_millis(1)..=Duration::from_secs(600)).contains(&invocation.timeout)
-            || invocation.input.len() > 8 * 1024 * 1024
-            || !(1..=8 * 1024 * 1024).contains(&invocation.output_limit)
-        {
-            return Err(SandboxError::Invalid(
-                "invalid supervised IO or launch bounds".into(),
-            ));
-        }
-        let (tx, rx) = oneshot::channel();
-        let dropped = CancellationToken::new();
-        let _drop = dropped.clone().drop_guard();
-        let daemon = self.daemon.clone();
-        let stop_token = self.workers.0.stop.clone();
-
-        let admission_cancel = cancel.clone();
-        self.workers
-            .spawn(&admission_cancel, async move {
-                let _hold = hold;
-                let combined_cancel = CancellationToken::new();
-                let combined_watch = combined_cancel.clone();
-                let monitor = tokio::spawn(async move {
-                    tokio::select! {
-                        biased;
-                        _ = dropped.cancelled() => combined_watch.cancel(),
-                        _ = cancel.cancelled() => combined_watch.cancel(),
-                        _ = stop_token.cancelled() => combined_watch.cancel(),
-                    }
-                });
-                let result = daemon
-                    .run_namespace_one_shot(invocation, sandbox, limits, combined_cancel)
-                    .await;
-                monitor.abort();
-                let _ = tx.send(result);
-            })
-            .await?;
-
-        rx.await.map_err(|_| {
-            tree_unavailable("namespace supervision owner stopped without a receipt")
-        })?
-    }
-
-    #[cfg(unix)]
-    async fn supervise_inner<H: Send + 'static>(
-        &self,
-        config: CgroupConfig,
-        helper: PathBuf,
-        invocation: Invocation,
-        cancel: CancellationToken,
-        hold: H,
-        sandbox: Option<SandboxSpec>,
-    ) -> Result<ExecOutput> {
-        config.validate()?;
-        if !helper.is_absolute()
-            || !(Duration::from_millis(1)..=Duration::from_secs(600)).contains(&invocation.timeout)
-            || invocation.input.len() > 8 * 1024 * 1024
-            || !(1..=8 * 1024 * 1024).contains(&invocation.output_limit)
-        {
-            return Err(SandboxError::Invalid(
-                "invalid supervised IO or launch bounds".into(),
-            ));
-        }
-        if !self.daemon.helper_ready() {
-            let _ = self.daemon.install_helper(&helper);
-        }
-
-        // Validate Bootstrap structure eagerly before spawning a worker slot.
-        let check_profile = Bootstrap {
-            parent_pid: std::process::id(),
-            program: invocation.program.clone(),
-            arguments: invocation.arguments.clone(),
-            environment: invocation.environment.clone(),
-            cwd: invocation.cwd.clone(),
-            sandbox: sandbox.clone(),
-            session: None,
-        };
-        let _ = check_profile.encode()?;
-
-        let (sender, receiver) = oneshot::channel();
-        let dropped = CancellationToken::new();
-        let _drop = dropped.clone().drop_guard();
-        let manager = self.clone();
-
-        let admission_cancel = cancel.clone();
-        self.workers.spawn(&admission_cancel, async move {
-            let _hold = hold;
-            let mut sender = Some(sender);
-
-            if dropped.is_cancelled() || cancel.is_cancelled() || manager.workers.stopped() {
-                respond_once(
-                    &mut sender,
-                    Err(tree_unavailable("cancelled before acquisition")),
-                );
-                return;
-            }
-
-            let mut stream = match manager.daemon.connect_or_spawn().await {
-                Ok(s) => s,
-                Err(err) => {
-                    respond_once(&mut sender, Err(err));
-                    return;
-                }
-            };
-
-            let req = DaemonRequest::RunProcessTree {
-                cgroup: Some(config),
-                program: invocation.program,
-                arguments: invocation.arguments,
-                environment: invocation.environment,
-                cwd: invocation.cwd,
-                input: invocation.input,
-                timeout_ms: invocation.timeout.as_millis().clamp(1, 600_000) as u64,
-                output_limit: invocation.output_limit,
-                sandbox,
-                namespace_limits: None,
-                lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
-            };
-            if let Err(err) = write_frame(&mut stream, &req).await {
-                respond_once(&mut sender, Err(tree_unavailable(err)));
-                return;
-            }
-
-            let (mut reader, mut writer) = stream.into_split();
-            let stop_token = manager.workers.0.stop.clone();
-            let cancel_sent = Arc::new(AtomicBool::new(false));
-            let cancel_sent_writer = cancel_sent.clone();
-            let writer_done = CancellationToken::new();
-            let writer_done_child = writer_done.clone();
-
-            let control_task = tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(HEARTBEAT_INTERVAL);
-                ticker.tick().await;
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = writer_done_child.cancelled() => break,
-                        _ = dropped.cancelled() => {
-                            if !cancel_sent_writer.swap(true, Ordering::AcqRel) {
-                                let _ = write_frame(&mut writer, &StreamControl::Cancel).await;
-                            }
-                            break;
-                        }
-                        _ = cancel.cancelled() => {
-                            if !cancel_sent_writer.swap(true, Ordering::AcqRel) {
-                                let _ = write_frame(&mut writer, &StreamControl::Cancel).await;
-                            }
-                            break;
-                        }
-                        _ = stop_token.cancelled() => {
-                            if !cancel_sent_writer.swap(true, Ordering::AcqRel) {
-                                let _ = write_frame(&mut writer, &StreamControl::Cancel).await;
-                            }
-                            break;
-                        }
-                        _ = ticker.tick() => {
-                            if write_frame(&mut writer, &StreamControl::Heartbeat).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
-
-            loop {
-                match read_frame::<_, DaemonResponse>(&mut reader).await {
-                    Ok(DaemonResponse::Exec {
-                        exit_code,
-                        signal,
-                        stdout,
-                        stderr,
-                        stderr_truncated,
-                    }) => {
-                        respond_once(
-                            &mut sender,
-                            Ok(ExecOutput {
-                                exit_code,
-                                signal,
-                                stdout,
-                                stderr,
-                                stderr_truncated,
-                            }),
-                        );
-                        break;
-                    }
-                    Ok(DaemonResponse::CleanupFailed { message }) => {
-                        // Notify caller immediately while continuing to hold `_hold`
-                        // until daemon finishes retrying physical cleanup.
-                        respond_once(&mut sender, Err(SandboxError::Unavailable(message)));
-                    }
-                    Ok(DaemonResponse::CleanupDone) => {
-                        break;
-                    }
-                    Ok(DaemonResponse::Error {
-                        error_kind,
-                        message,
-                    }) => {
-                        respond_once(
-                            &mut sender,
-                            Err(DaemonResponse::into_error(error_kind, message)),
-                        );
-                        break;
-                    }
-                    Ok(other) => {
-                        respond_once(
-                            &mut sender,
-                            Err(tree_unavailable(format!(
-                                "unexpected daemon response: {other:?}"
-                            ))),
-                        );
-                        break;
-                    }
-                    Err(err) => {
-                        respond_once(&mut sender, Err(tree_unavailable(err)));
-                        break;
-                    }
-                }
-            }
-
-            writer_done.cancel();
-            let _ = control_task.await;
-        }).await?;
-
-        receiver
-            .await
-            .map_err(|_| tree_unavailable("supervision owner stopped without a receipt"))?
-    }
-
-    #[cfg(not(unix))]
-    async fn supervise_inner<H: Send + 'static>(
-        &self,
-        _config: CgroupConfig,
-        _helper: PathBuf,
-        _invocation: Invocation,
-        _cancel: CancellationToken,
-        _hold: H,
-        _sandbox: Option<SandboxSpec>,
-    ) -> Result<ExecOutput> {
-        Err(SandboxError::Unavailable(
-            "isolation_unavailable: process-tree supervision requires Linux".into(),
-        ))
-    }
-}
-
-fn respond_once(
-    sender: &mut Option<oneshot::Sender<Result<ExecOutput>>>,
-    value: Result<ExecOutput>,
-) {
-    if let Some(tx) = sender.take() {
-        let _ = tx.send(value);
-    }
-}
-
-fn has_pending_journal_entries(journal_dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(journal_dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        if entry.file_name() != "catalog.lock" {
-            return true;
-        }
-    }
-    false
-}
-
-#[cfg(test)]
-mod owner_queue_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn physical_capacity_waits_and_recycles_without_extra_owner() {
-        let workers = Workers::default();
-        let cancel = CancellationToken::new();
-        let release = CancellationToken::new();
-        for _ in 0..MAX_TREE_OWNERS {
-            let release = release.clone();
-            workers
-                .spawn(&cancel, async move { release.cancelled().await })
-                .await
-                .unwrap();
-        }
-        assert_eq!(workers.0.tasks.len(), MAX_TREE_OWNERS as usize);
-        let (sent, received) = oneshot::channel();
-        let queued = workers.spawn(&cancel, async move {
-            sent.send(()).unwrap();
-        });
-        tokio::pin!(queued);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), &mut queued)
-                .await
-                .is_err()
-        );
-        assert_eq!(workers.0.tasks.len(), MAX_TREE_OWNERS as usize);
-        release.cancel();
-        tokio::time::timeout(Duration::from_secs(2), &mut queued)
-            .await
-            .unwrap()
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), received)
-            .await
-            .unwrap()
-            .unwrap();
-        workers.drain().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn cancel_and_shutdown_prevent_queued_dispatch() {
-        for shutdown in [false, true] {
-            let workers = Workers::default();
-            let cancel = CancellationToken::new();
-            let held = workers
-                .0
-                .slots
-                .clone()
-                .acquire_many_owned(MAX_TREE_OWNERS)
-                .await
-                .unwrap();
-            let observed = Arc::new(AtomicBool::new(false));
-            let witness = observed.clone();
-            let queued = workers.spawn(&cancel, async move {
-                witness.store(true, Ordering::Release);
-            });
-            tokio::pin!(queued);
-            assert!(
-                tokio::time::timeout(Duration::from_millis(20), &mut queued)
-                    .await
-                    .is_err()
-            );
-            if shutdown {
-                workers.stop().unwrap();
-            } else {
-                cancel.cancel();
-            }
-            assert!(
-                tokio::time::timeout(Duration::from_secs(2), &mut queued)
-                    .await
-                    .unwrap()
-                    .is_err()
-            );
-            drop(held);
-            workers.drain().await.unwrap();
-            assert!(!observed.load(Ordering::Acquire));
-        }
-    }
-
-    #[tokio::test]
-    async fn maintenance_rejects_queued_admission_before_holding_all_permits() {
-        let workers = Workers::default();
-        let cancel = CancellationToken::new();
-        let held = workers
-            .0
-            .slots
-            .clone()
-            .acquire_many_owned(MAX_TREE_OWNERS)
-            .await
-            .unwrap();
-        let observed = Arc::new(AtomicBool::new(false));
-        let witness = observed.clone();
-        let queued = workers.spawn(&cancel, async move {
-            witness.store(true, Ordering::Release);
-        });
-        tokio::pin!(queued);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), &mut queued)
-                .await
-                .is_err()
-        );
-        let maintenance = workers.quiesce();
-        tokio::pin!(maintenance);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), &mut maintenance)
-                .await
-                .is_err()
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_secs(2), &mut queued)
-                .await
-                .unwrap()
-                .is_err()
-        );
-        drop(held);
-        let guard = tokio::time::timeout(Duration::from_secs(2), &mut maintenance)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(workers.spawn(&cancel, async {}).await.is_err());
-        drop(guard);
-        workers.spawn(&cancel, async {}).await.unwrap();
-        workers.drain().await.unwrap();
-        assert!(!observed.load(Ordering::Acquire));
-    }
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn streaming_hash_matches_whole_buffer_hash_across_multiple_chunks() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("chunked-helper");
-        let payload: Vec<u8> = (0..(HASH_CHUNK_BYTES * 3 + 1234))
-            .map(|i| (i % 251) as u8)
-            .collect();
-        std::fs::write(&path, &payload).unwrap();
-        let (_, digest, _) = open_and_hash(&path).unwrap();
-        assert_eq!(digest, fs_util::hash(&payload));
-    }
-
-    #[test]
-    fn pinned_helper_survives_atomic_replacement_and_symlink_swap_but_rejects_inode_tamper() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("helper");
-        std::fs::write(&path, b"original-helper").unwrap();
-        let helper = HelperBinding::default();
-        helper.install(&path).unwrap();
-        let resolved = helper.path().unwrap();
-        assert_eq!(helper.path().unwrap(), resolved);
-        let reads = || helper.0.get().unwrap().reads.load(Ordering::SeqCst);
-        assert_eq!(reads(), 1);
-
-        std::fs::write(&path, b"replaced-helper").unwrap();
-        assert!(helper.path().is_err());
-        assert_eq!(reads(), 2);
-
-        std::fs::write(&path, b"original-helper").unwrap();
-        assert!(helper.path().is_ok());
-        assert_eq!(reads(), 3);
-
-        let upgrade = dir.path().join("helper-v2");
-        std::fs::write(&upgrade, b"upgraded-v2-binary").unwrap();
-        std::fs::rename(&upgrade, &path).unwrap();
-        if matches!(helper.0.get().unwrap().binding, BindingKind::Pinned(_)) {
-            let pinned_path = helper.path().unwrap();
-            assert_eq!(std::fs::read(&pinned_path).unwrap(), b"original-helper");
-            let after_upgrade_reads = reads();
-            assert_eq!(helper.path().unwrap(), pinned_path);
-            assert_eq!(reads(), after_upgrade_reads);
-
-            std::fs::remove_file(&path).unwrap();
-            std::os::unix::fs::symlink(dir.path().join("outside"), &path).unwrap();
-            let still_pinned = helper.path().unwrap();
-            assert_eq!(std::fs::read(&still_pinned).unwrap(), b"original-helper");
-        } else {
-            assert!(helper.path().is_err());
-        }
-    }
-
-    #[test]
-    fn path_fallback_rechecks_overwrites_replacements_and_rejects_symlinks() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("helper");
-        std::fs::write(&path, b"original-helper").unwrap();
-        let canonical = std::fs::canonicalize(&path).unwrap();
-        let (_, digest, stamp) = open_and_hash(&canonical).unwrap();
-        let helper = HelperBinding::default();
-        helper
-            .0
-            .set(InstalledHelper {
-                digest,
-                binding: BindingKind::Path {
-                    path: canonical.clone(),
-                    verified: Mutex::new(Some(stamp)),
-                },
-                reads: std::sync::atomic::AtomicUsize::new(1),
-            })
-            .ok()
-            .unwrap();
-        let reads = || helper.0.get().unwrap().reads.load(Ordering::SeqCst);
-        assert_eq!(helper.path().unwrap(), canonical);
-        assert_eq!(reads(), 1);
-        std::fs::write(&path, b"replaced-helper").unwrap();
-        assert!(helper.path().is_err());
-        assert_eq!(reads(), 2);
-        std::fs::write(&path, b"original-helper").unwrap();
-        assert!(helper.path().is_ok());
-        assert_eq!(reads(), 3);
-        let replacement = dir.path().join("new");
-        std::fs::write(&replacement, b"original-helper").unwrap();
-        std::fs::rename(replacement, &path).unwrap();
-        assert!(helper.path().is_ok());
-        assert_eq!(reads(), 4);
-        std::fs::remove_file(&path).unwrap();
-        std::os::unix::fs::symlink(dir.path().join("outside"), &path).unwrap();
-        assert!(helper.path().is_err());
-    }
-
-    #[test]
-    fn workers_stop_reports_poisoned_gate_and_still_cancels() {
-        let workers = Workers::default();
-        let state = workers.0.clone();
-        let _ = std::thread::spawn(move || {
-            let _guard = state.gate.lock().unwrap();
-            panic!("intentional gate poison");
-        })
-        .join();
-        let err = workers.stop().unwrap_err();
-        assert!(matches!(err, SandboxError::Unavailable(_)));
-        assert!(workers.stopped());
-        assert!(workers.0.tasks.is_closed());
     }
 }
