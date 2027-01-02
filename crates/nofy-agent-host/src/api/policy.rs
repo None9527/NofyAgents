@@ -4,7 +4,7 @@
 
 use super::*;
 use nofy_agent_runtime::runtime_contract::ApprovalLifecycle;
-use nofy_protocol::{ExactU64, PolicyInspectInput, PolicyInspectMode};
+use nofy_protocol::{PolicyInspectInput, PolicyInspectMode, PolicyRevokeInput};
 
 pub(super) fn router() -> Router<KernelHost> {
     Router::new()
@@ -46,32 +46,24 @@ async fn inspect(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PolicyRevokeWire {
-    #[serde(default)]
-    grant_id: Option<String>,
-    expected_revision: ExactU64,
-    #[serde(default)]
-    idempotency_key: Option<String>,
-}
-
 async fn revoke(
     State(host): State<KernelHost>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(request): Json<PolicyRevokeWire>,
+    Json(wire): Json<PathBody<PolicyRevokeInput>>,
 ) -> Result<Json<Value>> {
     host.auth.require(&headers, Scope::Execute)?;
-    if let Some(body_id) = &request.grant_id {
-        sessions::same_id(&id, body_id)?;
-    }
+    let request = wire.into_with_path_id(id)?;
     let command_id = request
         .idempotency_key
         .unwrap_or_else(|| format!("revoke-{}", uuid::Uuid::now_v7()));
     let grant = host
         .runtime
-        .revoke_approval(&id, request.expected_revision.value(), &command_id)
+        .revoke_approval(
+            &request.grant_id,
+            request.expected_revision.value(),
+            &command_id,
+        )
         .await?;
     serde_json::to_value(grant)
         .map(Json)

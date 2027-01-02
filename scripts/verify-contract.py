@@ -163,6 +163,7 @@ SINGLE_TRACK_PREFIX_SCAN_ROOTS: tuple[str, ...] = (
     "crates/nofy-agent-client/src",
     "crates/nofy-cli/src",
     "crates/nofy-server/src/extensions/kernel_sdk.rs",
+    "crates/nofy-server/src/extensions/kernel_sdk",
 )
 
 TOOL_SCHEMA_SCAN_GLOBS: tuple[tuple[str, str], ...] = (

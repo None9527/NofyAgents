@@ -12,11 +12,10 @@ use nofy_agent_runtime::{
     supervisor::{ApprovalMode, jobs::*},
 };
 use nofy_protocol::{
-    ExactU64, JsonAny, PinModeDto, PolicySelectionDto, SessionBranchInput, SessionInspectView,
-    SessionMutateAction, SessionSendInput,
+    ExactU64, JsonAny, PinModeDto, SessionBranchInput, SessionInspectView, SessionMutateAction,
+    SessionMutateInput, SessionSendInput,
 };
 use std::{
-    collections::BTreeMap,
     convert::Infallible,
     sync::{
         Arc,
@@ -543,14 +542,6 @@ struct SessionInspectQuery {
     command_id: Option<String>,
 }
 
-fn parse_session_view(raw: Option<&str>) -> Result<SessionInspectView> {
-    match raw {
-        None => Ok(SessionInspectView::Summary),
-        Some(value) => serde_json::from_value(Value::String(value.to_owned()))
-            .map_err(|_| HostError::Invalid(format!("invalid session inspect view: {value}"))),
-    }
-}
-
 async fn inspect(
     State(host): State<KernelHost>,
     headers: HeaderMap,
@@ -558,7 +549,7 @@ async fn inspect(
     Query(query): Query<SessionInspectQuery>,
 ) -> Result<Json<Value>> {
     host.auth.require(&headers, Scope::Read)?;
-    let view = parse_session_view(query.view.as_deref())?;
+    let view: SessionInspectView = parse_query_enum(query.view.as_deref(), "session inspect view")?;
     match view {
         SessionInspectView::Summary => {
             let session = session_state(&host, &id).await?;
@@ -835,32 +826,6 @@ async fn branch(
     Ok(Json(project_session_receipt(receipt)?))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SessionMutateWire {
-    #[serde(default)]
-    session_id: Option<String>,
-    action: SessionMutateAction,
-    #[serde(default)]
-    display_name: Option<String>,
-    #[serde(default)]
-    clear_display_name: Option<bool>,
-    #[serde(default)]
-    labels: Option<BTreeMap<String, String>>,
-    #[serde(default)]
-    source_run_id: Option<String>,
-    #[serde(default)]
-    policy: Option<PolicySelectionDto>,
-    #[serde(default)]
-    pin_mode: Option<PinModeDto>,
-    #[serde(default)]
-    dry_run: Option<bool>,
-    #[serde(default)]
-    expected_revision: Option<ExactU64>,
-    #[serde(default)]
-    idempotency_key: Option<String>,
-}
-
 async fn selected_policy(host: &KernelHost, change: &SessionChange) -> Result<Option<Frozen>> {
     match change {
         SessionChange::Reconfigure { policy, .. } => {
@@ -879,12 +844,11 @@ async fn mutate(
     State(host): State<KernelHost>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(wire): Json<SessionMutateWire>,
+    Json(wire): Json<PathBody<SessionMutateInput>>,
 ) -> Result<Json<Value>> {
     host.auth.require(&headers, Scope::Execute)?;
-    if let Some(body_id) = &wire.session_id {
-        same_id(&id, body_id)?;
-    }
+    let wire = wire.into_with_path_id(id)?;
+    let id = wire.session_id;
     let current = session_state(&host, &id).await?;
     let change = match wire.action {
         SessionMutateAction::Metadata => {

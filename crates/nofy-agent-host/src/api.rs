@@ -24,6 +24,9 @@ mod runs;
 mod runtime_history;
 mod sessions;
 mod terminal;
+mod wire;
+
+use wire::*;
 
 pub(crate) use backpressure::acquire_management_work;
 pub(crate) use protocol::schema_for_request;
@@ -237,64 +240,6 @@ pub(super) fn resources_required(
         host.auth.require(headers, Scope::Resources)?;
     }
     Ok(())
-}
-
-pub(super) fn empty_str_as_none<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let opt = Option::<String>::deserialize(deserializer)?;
-    Ok(opt.filter(|s| !s.trim().is_empty()))
-}
-
-pub(super) fn empty_str_as_none_bool<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<bool>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let opt = Option::<String>::deserialize(deserializer)?;
-    match opt.as_deref().map(str::trim) {
-        None | Some("") => Ok(None),
-        Some("true") => Ok(Some(true)),
-        Some("false") => Ok(Some(false)),
-        Some(other) => Err(serde::de::Error::invalid_value(
-            serde::de::Unexpected::Str(other),
-            &"true or false",
-        )),
-    }
-}
-
-pub(super) fn empty_str_as_none_u64<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<u64>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let opt = Option::<String>::deserialize(deserializer)?;
-    match opt.as_deref().map(str::trim) {
-        None | Some("") => Ok(None),
-        Some(other) => other.parse::<u64>().map(Some).map_err(|_| {
-            serde::de::Error::invalid_value(serde::de::Unexpected::Str(other), &"u64")
-        }),
-    }
-}
-
-pub(super) fn empty_str_as_none_usize<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<usize>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let opt = Option::<String>::deserialize(deserializer)?;
-    match opt.as_deref().map(str::trim) {
-        None | Some("") => Ok(None),
-        Some(other) => other.parse::<usize>().map(Some).map_err(|_| {
-            serde::de::Error::invalid_value(serde::de::Unexpected::Str(other), &"usize")
-        }),
-    }
 }
 
 pub(super) fn deterministic_id(prefix: &str, domain: &str, key: &str) -> Result<String> {
