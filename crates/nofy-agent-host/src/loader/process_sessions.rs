@@ -1450,11 +1450,30 @@ mod tests {
     }
 
     // This exercises the actual Unix socket protocol against an in-process
-    // daemon stub, not Linux confinement. It also runs on macOS. Non-Unix
-    // Host lifecycle/capability behavior has a separate portable regression.
+    // daemon stub through `Manager::start()`, which enforces fail-closed
+    // namespace tree admission before talking to the daemon. Platforms without
+    // namespace isolation (such as macOS seatbelt) skip cleanly unless
+    // `NOFY_REQUIRE_SANDBOX=1` is set.
     #[cfg(unix)]
     #[tokio::test]
     async fn lost_start_ack_keeps_identity_and_reconciles_without_a_second_start() {
+        let profile = nofy_sandbox::ProcessSandboxConfig {
+            backend: nofy_sandbox::SandboxBackend::Namespace,
+            processes: nofy_sandbox::SandboxProcesses::Tree,
+            ..Default::default()
+        };
+        if let Err(err) = nofy_sandbox::admit_sandbox(&profile) {
+            assert_ne!(
+                std::env::var("NOFY_REQUIRE_SANDBOX").as_deref(),
+                Ok("1"),
+                "{err}"
+            );
+            nofy_test_support::capability::skip(
+                "process session namespace isolation",
+                &err.to_string(),
+            );
+            return;
+        }
         use nofy_sandbox::protocol::{
             DaemonErrorKind, DaemonRequest, DaemonResponse, read_frame, write_frame,
         };

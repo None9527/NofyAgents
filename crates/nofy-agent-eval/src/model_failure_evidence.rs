@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 const MAX_RECEIPTS: usize = 32;
+const MAX_LINEAGE: usize = MAX_RECEIPTS * 4;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfirmedFailedResponseUsage {
     pub input_tokens: u64,
@@ -100,6 +101,17 @@ struct FailedUsageObservation {
     output_tokens: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecordedFailureLineage {
+    category: &'static str,
+    code: Option<&'static str>,
+    status: Option<u16>,
+    retryable: bool,
+    proof: Option<RuntimeConfirmedFailure>,
+    legacy_usage: Option<ConfirmedFailedResponseUsage>,
+    partial_usage: Option<PartialFailedResponseUsage>,
+}
+
 #[derive(Default)]
 pub(crate) struct Tracker {
     receipts: Vec<ModelFailureReceipt>,
@@ -107,9 +119,10 @@ pub(crate) struct Tracker {
     // Bounded, most recent runtime-owned usage for each live run. A missing
     // match is unknown, never a reason to synthesize a settlement.
     failed_usage: BTreeMap<String, FailedUsageObservation>,
-    // Parent terminal projections can retain a child proof: they are not
-    // another physical request. Keep a bounded exact lineage index.
-    verified_failure: BTreeMap<String, RuntimeConfirmedFailure>,
+    // Ancestor terminal projections can propagate a child failure up through
+    // workflow/composition scopes (`leaf -> wrapper -> root`): they are not
+    // additional physical requests. Keep a bounded exact lineage index.
+    recorded_failures: BTreeMap<String, RecordedFailureLineage>,
 }
 
 fn matched_runtime_usage(
@@ -240,33 +253,90 @@ impl Tracker {
         let Some(retryable) = raw.get("retryable").and_then(serde_json::Value::as_bool) else {
             return;
         };
+        let cat = category(category_raw);
+        let code_norm = raw
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .map(code);
+        let status_norm = raw
+            .get("status")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u16::try_from(v).ok())
+            .filter(|v| (100..=599).contains(v));
+        let has_proof_key = raw
+            .get("details")
+            .and_then(|d| d.get(nofy_agent_runtime::model::CONFIRMED_FAILED_USAGE_KEY))
+            .is_some();
         let proof = raw
             .get("details")
             .and_then(|d| d.get(nofy_agent_runtime::model::CONFIRMED_FAILED_USAGE_KEY))
             .and_then(|v| serde_json::from_value::<RuntimeConfirmedFailure>(v.clone()).ok());
         let matched = matched_runtime_usage(raw, observation);
-        if let Some(proof) = &proof {
-            // A wrapper may copy the exact failure of its child. Only an
-            // already-verified original proof and explicit runtime lineage
-            // qualify as the same observed failure; an unmatched projection
-            // remains a separate unknown observation.
-            let propagated = raw
+        let legacy_usage = if !has_proof_key
+            && category_raw == "protocol"
+            && raw.get("code").and_then(serde_json::Value::as_str) == Some("completion_length")
+        {
+            raw.get("details")
+                .and_then(|d| d.get("_model_runtime_failure_usage"))
+                .and_then(|u| {
+                    serde_json::from_value::<ConfirmedFailedResponseUsage>(u.clone()).ok()
+                })
+                .filter(|u| {
+                    (1..=8).contains(&u.physical_requests)
+                        && u.input_tokens.checked_add(u.output_tokens).is_some()
+                })
+        } else {
+            None
+        };
+        let partial_usage = if !has_proof_key
+            && raw
+                .get("details")
+                .and_then(|d| d.get("_model_runtime_failure_usage"))
+                .is_none()
+        {
+            raw.get("details")
+                .and_then(|d| d.get("_model_runtime_partial_usage"))
+                .and_then(|u| serde_json::from_value::<PartialFailedResponseUsage>(u.clone()).ok())
+                .filter(PartialFailedResponseUsage::valid)
+        } else {
+            None
+        };
+
+        let lineage = RecordedFailureLineage {
+            category: cat,
+            code: code_norm,
+            status: status_norm,
+            retryable,
+            proof: proof.clone(),
+            legacy_usage: legacy_usage.clone(),
+            partial_usage: partial_usage.clone(),
+        };
+        // A wrapper/ancestor may propagate the exact failure of its child via
+        // runtime-assigned `details._nofy_child_scope.run_id`. Only an exact
+        // match against an already-recorded child failure qualifies as the
+        // same observed failure; an unmatched proof or differing signature
+        // remains a separate observation (fail-closed).
+        let propagated = (!has_proof_key || proof.is_some())
+            && raw
                 .pointer("/details/_nofy_child_scope/run_id")
                 .and_then(Value::as_str)
                 .filter(|child| *child != event.scope.run_id)
-                .and_then(|child| self.verified_failure.get(child))
-                == Some(proof);
-            if propagated || matched.is_some() {
-                if self.verified_failure.len() < MAX_RECEIPTS
-                    || self.verified_failure.contains_key(&event.scope.run_id)
-                {
-                    self.verified_failure
-                        .insert(event.scope.run_id.clone(), proof.clone());
-                }
-                if propagated && matched.is_none() {
-                    return;
-                }
-            }
+                .and_then(|child| self.recorded_failures.get(child))
+                == Some(&lineage);
+        let qualifies_to_record = if has_proof_key {
+            proof.is_some() && (propagated || matched.is_some())
+        } else {
+            true
+        };
+        if qualifies_to_record
+            && (self.recorded_failures.len() < MAX_LINEAGE
+                || self.recorded_failures.contains_key(&event.scope.run_id))
+        {
+            self.recorded_failures
+                .insert(event.scope.run_id.clone(), lineage);
+        }
+        if propagated && matched.is_none() {
+            return;
         }
         if self.receipts.len() >= MAX_RECEIPTS {
             self.omitted = self.omitted.saturating_add(1);
@@ -275,56 +345,12 @@ impl Tracker {
         self.receipts.push(ModelFailureReceipt {
             run_id: event.scope.run_id.clone(),
             cursor: event.cursor,
-            category: category(category_raw).into(),
-            code: raw
-                .get("code")
-                .and_then(serde_json::Value::as_str)
-                .map(|v| code(v).into()),
-            status: raw
-                .get("status")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|v| u16::try_from(v).ok())
-                .filter(|v| (100..=599).contains(v)),
+            category: cat.into(),
+            code: code_norm.map(str::to_owned),
+            status: status_norm,
             retryable,
-            confirmed_response_usage: if raw
-                .get("details")
-                .and_then(|d| d.get(nofy_agent_runtime::model::CONFIRMED_FAILED_USAGE_KEY))
-                .is_some()
-            {
-                matched
-            } else if category_raw == "protocol"
-                && raw.get("code").and_then(serde_json::Value::as_str) == Some("completion_length")
-            {
-                raw.get("details")
-                    .and_then(|d| d.get("_model_runtime_failure_usage"))
-                    .and_then(|u| {
-                        serde_json::from_value::<ConfirmedFailedResponseUsage>(u.clone()).ok()
-                    })
-                    .filter(|u| {
-                        (1..=8).contains(&u.physical_requests)
-                            && u.input_tokens.checked_add(u.output_tokens).is_some()
-                    })
-            } else {
-                None
-            },
-            partial_response_usage: if raw
-                .get("details")
-                .and_then(|d| d.get("_model_runtime_failure_usage"))
-                .is_none()
-                && raw
-                    .get("details")
-                    .and_then(|d| d.get(nofy_agent_runtime::model::CONFIRMED_FAILED_USAGE_KEY))
-                    .is_none()
-            {
-                raw.get("details")
-                    .and_then(|d| d.get("_model_runtime_partial_usage"))
-                    .and_then(|u| {
-                        serde_json::from_value::<PartialFailedResponseUsage>(u.clone()).ok()
-                    })
-                    .filter(PartialFailedResponseUsage::valid)
-            } else {
-                None
-            },
+            confirmed_response_usage: if has_proof_key { matched } else { legacy_usage },
+            partial_response_usage: partial_usage,
         });
     }
     pub(crate) fn finish(self, root_digest: &str) -> ModelFailureEvidence {
@@ -511,5 +537,241 @@ mod tests {
         assert_eq!(proof.receipts[0].code.as_deref(), Some("completion_length"));
         assert_eq!(proof.receipts[1].code.as_deref(), Some("other"));
         assert!(!serde_json::to_string(&proof).unwrap().contains("secret"));
+    }
+
+    fn make_terminated(
+        cursor: u64,
+        run_id: &str,
+        parent_run_id: Option<&str>,
+        failure: Value,
+    ) -> EventEnvelope {
+        EventEnvelope {
+            version: 1,
+            cursor,
+            timestamp_ms: 0,
+            scope: EventScope {
+                root_run_id: "root".into(),
+                run_id: run_id.into(),
+                thread_id: run_id.into(),
+                parent_run_id: parent_run_id.map(str::to_owned),
+                node_id: None,
+                agent: run_id.into(),
+            },
+            event: RunEvent::Terminated {
+                status: RunStatus::Failed,
+                reason: Some(json!({ "model_failure": failure })),
+            },
+        }
+    }
+
+    #[test]
+    fn multi_hop_lineage_deduplicates_usage_absent_and_usage_proven_failures_fail_closed() {
+        // 1. 3-hop propagation (leaf -> wrapper -> root) without usage (`usage_unavailable`)
+        let mut tracker = Tracker::default();
+        tracker.observe(&make_terminated(
+            1,
+            "leaf",
+            Some("wrapper"),
+            json!({
+                "category": "protocol",
+                "code": "usage_unavailable",
+                "retryable": false,
+                "details": {}
+            }),
+        ));
+        tracker.observe(&make_terminated(
+            2,
+            "wrapper",
+            Some("root"),
+            json!({
+                "category": "protocol",
+                "code": "usage_unavailable",
+                "retryable": false,
+                "details": { "_nofy_child_scope": { "run_id": "leaf", "thread_id": "leaf" } }
+            }),
+        ));
+        tracker.observe(&make_terminated(
+            3,
+            "root",
+            None,
+            json!({
+                "category": "protocol",
+                "code": "usage_unavailable",
+                "retryable": false,
+                "details": { "_nofy_child_scope": { "run_id": "wrapper", "thread_id": "wrapper" } }
+            }),
+        ));
+        let evidence = tracker.finish("digest");
+        assert_eq!(evidence.receipts.len(), 1);
+        assert_eq!(evidence.receipts[0].run_id, "leaf");
+        assert_eq!(evidence.receipts[0].category, "protocol");
+        assert_eq!(
+            evidence.receipts[0].code.as_deref(),
+            Some("usage_unavailable")
+        );
+        assert!(!evidence.receipts[0].retryable);
+
+        // 2. 3-hop propagation (leaf -> wrapper -> root) with verified usage proof
+        let operation = json!(["model", "leaf", "leaf", 1]).to_string();
+        let proof = json!({
+            "version": 1,
+            "operation_id": operation,
+            "attempt": 0,
+            "generation": 0,
+            "input_tokens": 12,
+            "output_tokens": 6,
+            "physical_requests": 1
+        });
+        let mut proven = Tracker::default();
+        proven.observe(&EventEnvelope {
+            version: 1,
+            cursor: 10,
+            timestamp_ms: 0,
+            scope: EventScope {
+                root_run_id: "root".into(),
+                run_id: "leaf".into(),
+                thread_id: "leaf".into(),
+                parent_run_id: Some("wrapper".into()),
+                node_id: None,
+                agent: "runtime.model".into(),
+            },
+            event: RunEvent::ModelUsage {
+                input_tokens: 12,
+                output_tokens: 6,
+                info: nofy_agent_runtime::CompletionInfo {
+                    provider: json!({
+                        "purpose": "failed_model_response",
+                        "governance": {
+                            "operation_id": operation,
+                            "attempts": 1,
+                            "user_retry_generation": 0
+                        }
+                    }),
+                    ..Default::default()
+                },
+            },
+        });
+        proven.observe(&make_terminated(
+            11,
+            "leaf",
+            Some("wrapper"),
+            json!({
+                "category": "protocol",
+                "code": "empty_response",
+                "retryable": false,
+                "details": { (nofy_agent_runtime::model::CONFIRMED_FAILED_USAGE_KEY): proof }
+            }),
+        ));
+        proven.observe(&make_terminated(
+            12,
+            "wrapper",
+            Some("root"),
+            json!({
+                "category": "protocol",
+                "code": "empty_response",
+                "retryable": false,
+                "details": {
+                    (nofy_agent_runtime::model::CONFIRMED_FAILED_USAGE_KEY): proof,
+                    "_nofy_child_scope": { "run_id": "leaf", "thread_id": "leaf" }
+                }
+            }),
+        ));
+        proven.observe(&make_terminated(
+            13,
+            "root",
+            None,
+            json!({
+                "category": "protocol",
+                "code": "empty_response",
+                "retryable": false,
+                "details": {
+                    (nofy_agent_runtime::model::CONFIRMED_FAILED_USAGE_KEY): proof,
+                    "_nofy_child_scope": { "run_id": "wrapper", "thread_id": "wrapper" }
+                }
+            }),
+        ));
+        let proven_ev = proven.finish("digest");
+        assert_eq!(proven_ev.receipts.len(), 1);
+        assert_eq!(proven_ev.receipts[0].run_id, "leaf");
+        assert_eq!(
+            proven_ev.receipts[0].confirmed_response_usage,
+            Some(ConfirmedFailedResponseUsage {
+                input_tokens: 12,
+                output_tokens: 6,
+                physical_requests: 1
+            })
+        );
+
+        // 3. Negative fail-closed cases:
+        // (a) Unverified proof (no ModelUsage) must NOT deduplicate ancestor projections.
+        let mut unverified = Tracker::default();
+        unverified.observe(&make_terminated(
+            1,
+            "leaf",
+            Some("root"),
+            json!({
+                "category": "protocol",
+                "code": "empty_response",
+                "retryable": false,
+                "details": { (nofy_agent_runtime::model::CONFIRMED_FAILED_USAGE_KEY): proof }
+            }),
+        ));
+        unverified.observe(&make_terminated(
+            2,
+            "root",
+            None,
+            json!({
+                "category": "protocol",
+                "code": "empty_response",
+                "retryable": false,
+                "details": {
+                    (nofy_agent_runtime::model::CONFIRMED_FAILED_USAGE_KEY): proof,
+                    "_nofy_child_scope": { "run_id": "leaf", "thread_id": "leaf" }
+                }
+            }),
+        ));
+        assert_eq!(unverified.finish("digest").receipts.len(), 2);
+
+        // (b) Differing failure signature (code/retryable mismatch), missing `_nofy_child_scope`,
+        //     and self-referential `_nofy_child_scope` must NOT deduplicate.
+        let mut neg = Tracker::default();
+        neg.observe(&make_terminated(
+            1,
+            "leaf-a",
+            Some("root"),
+            json!({ "category": "protocol", "code": "usage_unavailable", "retryable": false, "details": {} }),
+        ));
+        // Independent sibling without `_nofy_child_scope`
+        neg.observe(&make_terminated(
+            2,
+            "leaf-b",
+            Some("root"),
+            json!({ "category": "protocol", "code": "usage_unavailable", "retryable": false, "details": {} }),
+        ));
+        // Ancestor with mismatched code despite pointing to `leaf-a`
+        neg.observe(&make_terminated(
+            3,
+            "wrapper-diff",
+            Some("root"),
+            json!({
+                "category": "protocol",
+                "code": "empty_response",
+                "retryable": false,
+                "details": { "_nofy_child_scope": { "run_id": "leaf-a" } }
+            }),
+        ));
+        // Self-referential `_nofy_child_scope` pointing to itself
+        neg.observe(&make_terminated(
+            4,
+            "leaf-a",
+            Some("root"),
+            json!({
+                "category": "protocol",
+                "code": "usage_unavailable",
+                "retryable": false,
+                "details": { "_nofy_child_scope": { "run_id": "leaf-a" } }
+            }),
+        ));
+        assert_eq!(neg.finish("digest").receipts.len(), 4);
     }
 }
